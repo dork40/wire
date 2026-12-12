@@ -4662,6 +4662,12 @@ class Wire:
         reading it then fails and starts the reconnect."""
         sock = self.server
         if sock is not None:
+            # close() alone does not wake a recv() blocked in server_loop on
+            # Linux; shutdown() does, so the reconnect actually starts.
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 sock.close()
             except OSError:
