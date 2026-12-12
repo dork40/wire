@@ -1,7 +1,7 @@
-FROM python:3.11-slim
+FROM python:3.14-slim
 
 WORKDIR /app
-RUN pip install --no-cache-dir cryptography==50.0.2
+RUN pip install --no-cache-dir cryptography==51.0.1
 COPY wire-server.py /app/wire-server.py
 COPY wire-web.py /app/wire-web.py
 
