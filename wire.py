@@ -2312,7 +2312,7 @@ class Wire:
                                 self.transfer_status("downloading", name, written, size, started)
                                 last_status = time.monotonic()
                     break
-                except (ConnectionError, OSError, socket.timeout) as exc:
+                except (ConnectionError, OSError, socket.timeout):
                     if attempt == 3:
                         raise
                     say(f"download interrupted at {written / 1024 / 1024:.1f} MB; resuming...")
