@@ -4,23 +4,23 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wire-messenger"
-version = "1.4.70"
+version = "1.5.0"
 description = "Encrypted terminal messenger with WebRTC screen sharing"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-  "cryptography==50.0.2",
+  "cryptography==51.0.1",
   "Pillow==12.3.0",
-  "sounddevice==0.5.5",
+  "sounddevice==0.5.6",
   "soundcard==0.4.6; platform_system == 'Windows'",
-  "pynput==1.8.1",
+  "pynput==1.8.2",
   "pywebrtc-audio==0.2.0",
-  "prompt_toolkit==3.0.52",
-  "mss==10.1.0",
+  "prompt_toolkit==3.0.53",
+  "mss==10.2.0",
   "dxcam==0.3.0; platform_system == 'Windows'",
   "windows-capture==2.0.1; platform_system == 'Windows'",
   "pygame-ce==2.5.8; platform_system == 'Windows'",
-  "aiortc==1.15.0",
+  "aiortc==1.17.2",
   "psutil==7.2.2",
 ]
 

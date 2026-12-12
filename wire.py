@@ -865,6 +865,37 @@ def peer_hello_bytes(name: str, public: bytes, sign_public: bytes, nonce: bytes,
             + sign_public + nonce + struct.pack("!q", timestamp))
 
 
+def peer_hello_v3_bytes(name: str, public: bytes, sign_public: bytes, ephemeral: bytes,
+                        nonce: bytes, timestamp: int) -> bytes:
+    """v3 also signs a fresh X25519 key used only for this one connection."""
+    return (b"wire-peer-hello-v3\0" + name.lower().encode("utf-8") + b"\0" + public
+            + sign_public + ephemeral + nonce + struct.pack("!q", timestamp))
+
+
+def session_key(static_shared: bytes, ephemeral_shared: Optional[bytes], nonces: list[bytes],
+                ephemerals: list[bytes]) -> bytes:
+    """Derive one connection's AEAD key.
+
+    v1 (old peers): HKDF of the long-term X25519 secret only, the same key for
+    every session. v3: HKDF of long-term + per-connection ephemeral secrets,
+    salted with both handshake nonces. Deleting the ephemeral keys when the
+    connection ends gives forward secrecy, and packets captured in one session
+    fail authentication in every other one (no cross-session replay)."""
+    if ephemeral_shared is None:
+        return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"wire-v1").derive(static_shared)
+    salt = hashlib.sha256(b"".join(sorted(nonces)) + b"".join(sorted(ephemerals))).digest()
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=salt,
+                info=b"wire-v3-session").derive(static_shared + ephemeral_shared)
+
+
+def safety_number(public_a: bytes, sign_a: bytes, public_b: bytes, sign_b: bytes) -> str:
+    """One number both friends see the same, to compare in person or on a call."""
+    sides = sorted([public_a + sign_a, public_b + sign_b])
+    digest = hashlib.sha256(b"wire-safety-number-v1\0" + sides[0] + sides[1]).digest()
+    numbers = [int.from_bytes(digest[i:i + 5], "big") % 100000 for i in range(0, 30, 5)]
+    return " ".join(f"{n:05d}" for n in numbers)
+
+
 @dataclass
 class Peer:
     name: str
@@ -878,6 +909,8 @@ class Peer:
     send_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     seen_nonces: set[str] = field(default_factory=set, repr=False)
     nonce_order: list[str] = field(default_factory=list, repr=False)
+    sign_public: bytes = b""
+    forward_secret: bool = False  # True when the session key used per-connection ephemeral keys
 
     def accept_nonce(self, packet: dict) -> bool:
         encoded = packet.get("nonce")
@@ -1037,6 +1070,7 @@ class Wire:
     def __init__(self) -> None:
         self.name: Optional[str] = None
         self.private: Optional[x25519.X25519PrivateKey] = None
+        self.hello_ephemerals: dict[str, x25519.X25519PrivateKey] = {}
         self.public: Optional[bytes] = None
         self.sign_private: Optional[ed25519.Ed25519PrivateKey] = None
         self.sign_public: Optional[bytes] = None
@@ -1302,7 +1336,8 @@ class Wire:
         self.verify_peer_identity(name, peer_public, peer_sign_public)
         return peer_public, peer_sign_public
 
-    def make_peer(self, sock: socket.socket, hello: dict, expected: Optional[str] = None) -> Peer:
+    def make_peer(self, sock: socket.socket, hello: dict, expected: Optional[str] = None,
+                  mine: Optional[dict] = None) -> Peer:
         self.require_login()
         if hello.get("type") != "hello" or not isinstance(hello.get("name"), str) or not isinstance(hello.get("public"), str):
             raise ValueError("bad handshake")
@@ -1318,20 +1353,45 @@ class Wire:
         timestamp = hello.get("timestamp")
         if len(sign_public) != 32 or len(nonce) != 16 or not isinstance(timestamp, int) or abs(time.time() - timestamp) > 120:
             raise ValueError("bad signed peer handshake")
-        ed25519.Ed25519PublicKey.from_public_bytes(sign_public).verify(
-            signature, peer_hello_bytes(peer_name, peer_public, sign_public, nonce, timestamp)
-        )
+        verifier = ed25519.Ed25519PublicKey.from_public_bytes(sign_public)
+        peer_ephemeral = unb64(str(hello["ephemeral"])) if isinstance(hello.get("ephemeral"), str) else b""
+        if peer_ephemeral:
+            if len(peer_ephemeral) != 32:
+                raise ValueError("bad peer session key")
+            verifier.verify(signature, peer_hello_v3_bytes(peer_name, peer_public, sign_public,
+                                                           peer_ephemeral, nonce, timestamp))
+        else:
+            verifier.verify(signature, peer_hello_bytes(peer_name, peer_public, sign_public, nonce, timestamp))
         self.verify_peer_identity(peer_name, peer_public, sign_public)
         shared = self.private.exchange(x25519.X25519PublicKey.from_public_bytes(peer_public))
-        key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"wire-v1").derive(shared)
-        return Peer(peer_name, sock, key, peer_public)
+        my_ephemeral = self.hello_ephemerals.pop(mine["nonce"], None) if mine else None
+        if peer_ephemeral and my_ephemeral is not None:
+            ephemeral_shared = my_ephemeral.exchange(x25519.X25519PublicKey.from_public_bytes(peer_ephemeral))
+            key = session_key(shared, ephemeral_shared, [nonce, unb64(mine["nonce"])],
+                              [peer_ephemeral, unb64(mine["ephemeral"])])
+            forward_secret = True
+        else:
+            key = session_key(shared, None, [], [])
+            forward_secret = False
+            say(f"{peer_name} runs an older Wire: this connection has no forward secrecy; ask them to /update")
+        peer = Peer(peer_name, sock, key, peer_public)
+        peer.sign_public = sign_public
+        peer.forward_secret = forward_secret
+        return peer
 
     def hello(self) -> dict:
         self.require_login()
         nonce, timestamp = os.urandom(16), int(time.time())
-        signature = self.sign_private.sign(peer_hello_bytes(self.name, self.public, self.sign_public, nonce, timestamp))
+        ephemeral = x25519.X25519PrivateKey.generate()
+        ephemeral_public = ephemeral.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        signature = self.sign_private.sign(peer_hello_v3_bytes(self.name, self.public, self.sign_public,
+                                                               ephemeral_public, nonce, timestamp))
+        if len(self.hello_ephemerals) > 64:  # handshakes that never finished
+            self.hello_ephemerals.clear()
+        self.hello_ephemerals[b64(nonce)] = ephemeral
         return {"type": "hello", "name": self.name, "public": b64(self.public), "sign_public": b64(self.sign_public),
-                "nonce": b64(nonce), "timestamp": timestamp, "signature": b64(signature)}
+                "ephemeral": b64(ephemeral_public), "nonce": b64(nonce), "timestamp": timestamp,
+                "signature": b64(signature)}
 
     def history_path(self, peer_name: str) -> Path:
         self.require_login()
@@ -3295,8 +3355,9 @@ class Wire:
         try:
             sock.settimeout(15)
             hello = recv_frame(sock)
-            send_frame(sock, self.hello())
-            peer = self.make_peer(sock, hello)
+            mine = self.hello()
+            send_frame(sock, mine)
+            peer = self.make_peer(sock, hello, mine=mine)
             sock.settimeout(None)
             say(f"incoming connection from {address[0]}")
             self.attach(peer)
@@ -3316,8 +3377,9 @@ class Wire:
         self.require_login()
         sock = socket.create_connection((host, port), timeout=12)
         try:
-            send_frame(sock, self.hello())
-            peer = self.make_peer(sock, recv_frame(sock), expected)
+            mine = self.hello()
+            send_frame(sock, mine)
+            peer = self.make_peer(sock, recv_frame(sock), expected, mine=mine)
             # create_connection sets a timeout. Chat sockets must stay open while idle.
             sock.settimeout(None)
             self.attach(peer)
@@ -3453,6 +3515,7 @@ SETTINGS AND UTILITIES
                                       Includes Do Not Disturb and Allow group invites.
   /settings delete                   Delete this PC's local account data.
   /identity / /fingerprint <name>    Show safety fingerprints.
+  /safety <name>                     Show the safety number you and a connected friend share.
   /ping / /testnotify / /diagnose   Connection, notification, and capability checks.
   /diagnose network                 Test real ICE, STUN, and TURN candidates.
   /update                            Close Wire and install the newest version.
@@ -3816,6 +3879,14 @@ def main() -> None:
                     if not peer:
                         raise ValueError("not connected to that user")
                     print(fingerprint(peer.public_key))
+                elif command == "safety":
+                    peer = app.peers.get(argument.lower())
+                    if not peer or not peer.sign_public:
+                        raise ValueError("open a direct room with that user first")
+                    print(f"safety number with {peer.name}: "
+                          f"{safety_number(app.public, app.sign_public, peer.public_key, peer.sign_public)}")
+                    print("they should see the same number; if not, someone is in the middle")
+                    print("forward secrecy: " + ("on" if peer.forward_secret else "off (old Wire on their side)"))
                 elif command == "exit":
                     app.close_active_chat()
                 elif command == "quit":
