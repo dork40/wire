@@ -1071,6 +1071,7 @@ class Wire:
         self.name: Optional[str] = None
         self.private: Optional[x25519.X25519PrivateKey] = None
         self.hello_ephemerals: dict[str, x25519.X25519PrivateKey] = {}
+        self.hello_ephemerals_lock = threading.Lock()
         self.public: Optional[bytes] = None
         self.sign_private: Optional[ed25519.Ed25519PrivateKey] = None
         self.sign_public: Optional[bytes] = None
@@ -1364,7 +1365,12 @@ class Wire:
             verifier.verify(signature, peer_hello_bytes(peer_name, peer_public, sign_public, nonce, timestamp))
         self.verify_peer_identity(peer_name, peer_public, sign_public)
         shared = self.private.exchange(x25519.X25519PublicKey.from_public_bytes(peer_public))
-        my_ephemeral = self.hello_ephemerals.pop(mine["nonce"], None) if mine else None
+        with self.hello_ephemerals_lock:
+            my_ephemeral = self.hello_ephemerals.pop(mine["nonce"], None) if mine else None
+        if peer_ephemeral and my_ephemeral is None:
+            # The peer derives a v3 key; falling back here would only give two
+            # different keys and a room that silently fails to decrypt.
+            raise ValueError("handshake expired; try again")
         if peer_ephemeral and my_ephemeral is not None:
             ephemeral_shared = my_ephemeral.exchange(x25519.X25519PublicKey.from_public_bytes(peer_ephemeral))
             key = session_key(shared, ephemeral_shared, [nonce, unb64(mine["nonce"])],
@@ -1386,9 +1392,10 @@ class Wire:
         ephemeral_public = ephemeral.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
         signature = self.sign_private.sign(peer_hello_v3_bytes(self.name, self.public, self.sign_public,
                                                                ephemeral_public, nonce, timestamp))
-        if len(self.hello_ephemerals) > 64:  # handshakes that never finished
-            self.hello_ephemerals.clear()
-        self.hello_ephemerals[b64(nonce)] = ephemeral
+        with self.hello_ephemerals_lock:
+            while len(self.hello_ephemerals) >= 64:  # handshakes that never finished: drop the oldest
+                self.hello_ephemerals.pop(next(iter(self.hello_ephemerals)))
+            self.hello_ephemerals[b64(nonce)] = ephemeral
         return {"type": "hello", "name": self.name, "public": b64(self.public), "sign_public": b64(self.sign_public),
                 "ephemeral": b64(ephemeral_public), "nonce": b64(nonce), "timestamp": timestamp,
                 "signature": b64(signature)}

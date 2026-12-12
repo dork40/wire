@@ -87,6 +87,17 @@ class SessionCryptoTests(unittest.TestCase):
         self.assertEqual(wire.session_key(bytes(32), bytes(32), [b"a"], [b"b"]).hex(),
                          "70ce376f81c1f32bc284b3c1648d2dc128dcc56717b52d90e57b9f67eac81795")
 
+    def test_new_peer_with_a_lost_handshake_key_is_refused_not_downgraded(self):
+        with self.assertRaises(ValueError):
+            self.alice.make_peer(None, self.bob.hello(), "bob", mine=None)
+
+    def test_unfinished_handshakes_are_bounded(self):
+        for _ in range(200):
+            self.alice.hello()
+        self.assertLessEqual(len(self.alice.hello_ephemerals), 64)
+        a_peer, b_peer = handshake(self.alice, self.bob)  # newest one still works
+        self.assertEqual(a_peer.key, b_peer.key)
+
     def test_safety_number_is_symmetric_and_changes_with_keys(self):
         a = wire.safety_number(self.alice.public, self.alice.sign_public, self.bob.public, self.bob.sign_public)
         b = wire.safety_number(self.bob.public, self.bob.sign_public, self.alice.public, self.alice.sign_public)
