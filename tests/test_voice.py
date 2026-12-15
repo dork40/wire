@@ -63,6 +63,21 @@ class JitterBufferTests(unittest.TestCase):
         jb.push(4, 50, wv.FLAG_SPEECH, b"y", now=1.0)
         self.assertEqual(jb.pop(), ("audio", b"y"))
 
+    def test_speech_after_dtx_is_not_dropped_as_late(self):
+        jb = wv.JitterBuffer()
+        jb.push(1, 1, 0, b"\x08", now=0.0)          # 1-byte DTX packet
+        self.assertEqual(jb.pop()[0], "audio")
+        for _ in range(5):
+            jb.pop()                                 # receiver clock runs on (ahead of sender)
+        jb.push(2, 3, wv.FLAG_SPEECH, b"speech", now=0.12)
+        self.assertEqual(jb.pop(), ("audio", b"speech"))
+
+    def test_short_spurt_plays_after_target_wait(self):
+        jb = wv.JitterBuffer(min_frames=4)
+        jb.push(1, 1, wv.FLAG_SPEECH, b"one", now=0.0)
+        kinds = [jb.pop()[0] for _ in range(4)]
+        self.assertEqual(kinds, ["silence"] * 3 + ["audio"])
+
     def test_backlog_is_trimmed(self):
         jb = wv.JitterBuffer()
         for i in range(1, 15):     # burst after a stall

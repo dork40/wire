@@ -220,8 +220,9 @@ class JitterBuffer:
         self.playing = False
         self.misses = 0
         self.excess = 0
+        self.waiting = 0
         self.in_dtx = False
-        self.transits: deque[float] = deque(maxlen=150)
+        self.transits: deque[tuple[float, float]] = deque(maxlen=400)
         self.jitter = 0.0          # RFC 3550 interarrival jitter, ms
         self.last_transit: Optional[float] = None
         self.target = min_frames
@@ -249,7 +250,11 @@ class JitterBuffer:
             if self.last_transit is not None:
                 self.jitter += (abs(transit - self.last_transit) - self.jitter) / 16.0
             self.last_transit = transit
-            self.transits.append(transit)
+            # Judge jitter over the last few seconds only: sound-card clocks
+            # drift against ours, so an old minimum would inflate the spread.
+            self.transits.append((now, transit))
+            while self.transits and now - self.transits[0][0] > 4.0:
+                self.transits.popleft()
             if flags & FLAG_SPEECH:
                 self.speaking_until = now + 0.3
             if flags & FLAG_END:
@@ -260,7 +265,14 @@ class JitterBuffer:
                 self.ended = False
             if not payload:
                 return
-            if self.next_ts is not None and self.playing and ts < self.next_ts:
+            if self.playing and self.in_dtx and ts != self.next_ts:
+                # First packet after a DTX pause: our clock ran on through the
+                # silence and the sender's frame counter jumped, so start a
+                # fresh talk spurt here instead of walking the gap with PLC.
+                self.playing = False
+                for old in [t for t in self.packets if t < ts]:
+                    del self.packets[old]
+            elif self.next_ts is not None and self.playing and ts < self.next_ts:
                 self.late += 1
                 return
             self.packets[ts] = (payload, flags)
@@ -273,7 +285,7 @@ class JitterBuffer:
     def _update_target(self) -> None:
         if len(self.transits) < 5:
             return
-        values = sorted(self.transits)
+        values = sorted(t for _, t in self.transits)
         spread = values[int(0.97 * (len(values) - 1))] - values[0]
         # Late packets are worse than 20 ms of extra delay: once the path is
         # visibly jittery, keep one spare frame on top of the 97th percentile.
@@ -293,11 +305,16 @@ class JitterBuffer:
         with self.lock:
             if not self.playing:
                 if not self.packets:
+                    self.waiting = 0
                     return "silence", None
                 first = min(self.packets)
                 newest = max(self.packets)
-                if newest - first + 1 < self.target:
+                # Start once `target` frames are buffered OR the first packet
+                # has waited that long (short spurts, e.g. one word, still play).
+                self.waiting += 1
+                if newest - first + self.waiting < self.target:
                     return "silence", None
+                self.waiting = 0
                 self.next_ts, self.playing, self.misses = first, True, 0
             # Too much backlog (clock drift, burst after a stall): drop one
             # frame per tick so latency shrinks back without a big jump.
@@ -546,24 +563,40 @@ class VoiceEngine:
             self.received_frames += 1
 
     # -- devices
+    def default_device(self, direction: str) -> Optional[int]:
+        """On Windows prefer WASAPI: the MME default delivers audio in ~100 ms
+        bursts, which costs a 100+ ms jitter buffer on the far side."""
+        if os.name != "nt":
+            return None
+        try:
+            for api in self.sd.query_hostapis():
+                if "WASAPI" in api["name"]:
+                    index = api[f"default_{direction}_device"]
+                    return index if index >= 0 else None
+        except Exception:
+            pass
+        return None
+
     def open_streams(self) -> None:
         sd = self.sd
         with self.stream_lock:
             self._close_streams()
             for direction in ("input", "output"):
                 device = self.settings.get(f"voice_{direction}")
+                if device is None:
+                    device = self.default_device(direction)
                 kind = sd.RawInputStream if direction == "input" else sd.RawOutputStream
                 callback = self._capture if direction == "input" else self._playback
-                try:
-                    stream = kind(samplerate=RATE, channels=1, dtype="int16", blocksize=FRAME,
-                                  latency="low", device=device, callback=callback)
-                except Exception as exc:
-                    if device is None:
-                        raise
-                    self.notify(f"voice {direction} device {device} unavailable ({exc}); using the default device")
-                    stream = kind(samplerate=RATE, channels=1, dtype="int16", blocksize=FRAME,
-                                  latency="low", device=None, callback=callback)
-                stream.start()
+                stream = None
+                for candidate in ([device, None] if device is not None else [None]):
+                    try:
+                        stream = self._start_stream(kind, candidate, callback)
+                        break
+                    except Exception as exc:
+                        if candidate is None:
+                            raise
+                        if self.settings.get(f"voice_{direction}") is not None:
+                            self.notify(f"voice {direction} device {candidate} unavailable ({exc}); using the default device")
                 setattr(self, direction, stream)
             self.input_latency = float(getattr(self.input, "latency", 0.0) or 0.0)
             self.output_latency = float(getattr(self.output, "latency", 0.0) or 0.0)
@@ -574,6 +607,23 @@ class VoiceEngine:
                     self.processor.stream_delay_ms = delay
                 except Exception:
                     pass
+
+    def _start_stream(self, kind, device, callback):
+        extra = None
+        try:
+            if device is not None and "WASAPI" in self.sd.query_hostapis(self.sd.query_devices(device)["hostapi"])["name"]:
+                # Shared-mode WASAPI only runs at the mixer rate (often 44.1/96 kHz).
+                extra = self.sd.WasapiSettings(auto_convert=True)
+        except Exception:
+            extra = None
+        stream = kind(samplerate=RATE, channels=1, dtype="int16", blocksize=FRAME, latency="low",
+                      device=device, callback=callback, extra_settings=extra)
+        try:
+            stream.start()
+        except Exception:
+            stream.close()
+            raise
+        return stream
 
     def _close_streams(self) -> None:
         for name in ("input", "output"):
