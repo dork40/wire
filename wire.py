@@ -2556,7 +2556,8 @@ class Wire:
 
     def start_share(self, peer: Peer, options: Optional[dict] = None) -> None:
         options = options or {}
-        if os.name != "nt" and os.environ.get("WAYLAND_DISPLAY") and not wayland_capture_available():
+        native = (options.get("engine") or self.settings.get("stream_engine", "legacy")) == "native"
+        if not native and os.name != "nt" and os.environ.get("WAYLAND_DISPLAY") and not wayland_capture_available():
             raise ValueError("Wayland screen sharing needs wf-recorder (wlroots/Hyprland/Sway); install it and try again")
         if self.webrtc_shares:
             raise ValueError("you are already sharing a screen")
@@ -2582,7 +2583,7 @@ class Wire:
             window_hwnd = None  # Linux capture looks the window up by title
         if self.settings.get("stream_source") == "window" and not window_name and "monitor" not in options:
             raise ValueError("choose an application window in /setting before sharing")
-        media = WebRTCShare(lambda _: None, lambda _: None, lambda state: say(f"screen share: {state}"), *resolution, fps, monitor, self.settings["stream_codec"], STREAM_BITRATES[self.settings["stream_bitrate"]] * 1_000_000, self.settings["stream_hardware"], quality == "auto", system_audio, window_name, window_hwnd)
+        media = WebRTCShare(lambda _: None, lambda _: None, lambda state: say(f"screen share: {state}"), *resolution, fps, monitor, self.settings["stream_codec"], STREAM_BITRATES[self.settings["stream_bitrate"]] * 1_000_000, self.settings["stream_hardware"], quality == "auto", system_audio, window_name, window_hwnd, options.get("engine") or self.settings.get("stream_engine", "legacy"))
         self.webrtc_shares[share_id] = media
         self.share_peers[share_id] = peer.name
         try:
@@ -2655,11 +2656,18 @@ class Wire:
         media = WebRTCShare(lambda _: None, on_frame, on_state, *(offer.get("resolution") or [1280, 720]), int(offer.get("fps", 30)), codec=offer.get("codec", "auto"))
         self.webrtc_shares[share_id] = media
         self.share_peers[share_id] = peer.name
+        if offer.get("engine") == "native" and os.environ.get("WIRE_SHARE_VIEWER", "auto") != "python":
+            try: media.start_native_viewer(f"Wire screen share - {peer.name}")
+            except Exception as exc: say(f"native viewer unavailable ({exc}); using the built-in viewer")
         try:
             answer = media.call(media.answer(offer)).result(timeout=35)
             # Relay the answer end-to-end so the deployed directory never sees SDP
             # and older directories do not need a protocol upgrade.
             peer.send_control({"kind": "webrtc_answer", "id": share_id, "answer": answer})
+            if media.native_viewer:
+                # GPU decode + render in mpv/ffplay; no per-frame Python work.
+                while media.native_viewer.alive() and not stream_ended.wait(0.2): pass
+                return
             viewer_stop = mp.Event()
             viewer = mp.Process(target=screen_viewer_process, args=(frames, f"Wire screen share - {peer.name}", viewer_stop), daemon=True)
             self.share_viewers[share_id] = viewer
@@ -4065,10 +4073,14 @@ def parse_share_options(text: str, windows=lambda: []) -> dict:
             options["audio"] = word == "--audio"
             index += 1
             continue
-        if word not in ("--fps", "--window", "--monitor", "--quality", "--res") or index + 1 >= len(words):
-            raise ValueError("use: /share [--quality auto|manual] [--res 720p|1080p|1440p|WxH] [--fps 15|24|30|60] [--window <n|title>] [--monitor <n>] [--audio|--no-audio]")
+        if word not in ("--fps", "--window", "--monitor", "--quality", "--res", "--engine") or index + 1 >= len(words):
+            raise ValueError("use: /share [--engine native|legacy] [--quality auto|manual] [--res 720p|1080p|1440p|WxH] [--fps 15|24|30|60] [--window <n|title>] [--monitor <n>] [--audio|--no-audio]")
         value = words[index + 1]
-        if word == "--quality":
+        if word == "--engine":
+            if value.lower() not in ("native", "legacy"):
+                raise ValueError("--engine must be native or legacy")
+            options["engine"] = value.lower()
+        elif word == "--quality":
             if value.lower() not in ("auto", "manual"):
                 raise ValueError("--quality must be auto or manual")
             options["quality"] = value.lower()
@@ -4129,6 +4141,7 @@ HELP_SECTIONS = [
         ("/share accept|decline <code>", "Answer a screen-share request."),
         ("/share pause|resume", "Freeze or continue your outgoing picture."),
         ("/share stats", "fps, encoder, bitrate, loss and latency."),
+        ("/share --engine native", "GPU capture+encode (FFmpeg ddagrab / gpu-screen-recorder)."),
         ("/share stop", "End the share (/share close works too)."),
     ]),
     ("GROUPS", [
@@ -4181,6 +4194,8 @@ HELP_DETAILS = {
   /share --monitor 2             share display 2
   /share --audio                 send system sound with the picture
   /share --no-audio              leave system sound out
+  /share --engine native         zero-copy GPU capture+encode (FFmpeg ddagrab on Windows,
+                                 gpu-screen-recorder on Linux); viewer decodes in mpv/ffplay
   /share stats                   capture/encode fps, encoder, bitrate, loss, RTT, latency
   /share pause | resume | stop
 
