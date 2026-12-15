@@ -207,10 +207,16 @@ def vaapi_render_node():
 
 
 def encoder_input(name, frame):
-    """VAAPI takes NV12; every other encoder here takes the capture's yuv420p."""
-    if name != "h264_vaapi" or frame.format.name == "nv12":
+    """VAAPI takes NV12; every other encoder here takes yuv420p.
+
+    Captures hand over whichever the backend produces cheaply (the PipeWire
+    portal path already delivers GPU-converted NV12), so only a mismatch
+    costs a CPU conversion.
+    """
+    wanted = "nv12" if name == "h264_vaapi" else "yuv420p"
+    if frame.format.name == wanted:
         return frame
-    converted = frame.reformat(format="nv12")
+    converted = frame.reformat(format=wanted)
     converted.pts, converted.time_base = frame.pts, frame.time_base
     converted.pict_type = frame.pict_type  # keep forced keyframes (PLI)
     return converted
@@ -263,7 +269,7 @@ def _wire_h264_encode_frame(self, frame, force_keyframe):
         # A driver can disappear or reject a resolution after the initial
         # probe. Keep the share alive by switching to aiortc's x264 path.
         self.codec = _configure_h264_context("libx264", frame.width, frame.height, self.target_bitrate)
-        data = b"".join(bytes(packet) for packet in self.codec.encode(frame))
+        data = b"".join(bytes(packet) for packet in self.codec.encode(encoder_input("libx264", frame)))
     global _ENCODE_MS
     _ENCODE_MS = (time.monotonic() - began) * 1000 if _ENCODE_MS is None else _ENCODE_MS * 0.9 + (time.monotonic() - began) * 100
     if data:
@@ -553,6 +559,14 @@ def wayland_capture_available():
     return bool(os.environ.get("WAYLAND_DISPLAY")) and shutil.which("wf-recorder") is not None
 
 
+def portal_capture_available():
+    try:
+        import wire_portal
+    except ImportError:
+        return False
+    return wire_portal.available()
+
+
 class _WindowsCursor:
     """Real cursor image (with alpha) rendered through GDI and cached per handle.
 
@@ -709,6 +723,69 @@ class LatestFrameCapture:
             self.captured_at = began
             self.ready.set()
         self.stats.record_capture(time.monotonic() - began)
+
+    def _publish_frame(self, frame, began):
+        """Publish an already converted frame (the portal path's GPU NV12)."""
+        with self.lock:
+            self.sequence += 1
+            self.frame = (frame, self.sequence)
+            self.captured_at = began
+            self.ready.set()
+        self.stats.record_capture(time.monotonic() - began)
+
+    def _run_portal(self):
+        """xdg-desktop-portal ScreenCast: PipeWire DMA-BUFs scaled to NV12 on the GPU.
+
+        Much lighter on the sharer than wlroots screencopy (wf-recorder): the
+        compositor hands over GPU buffers, the VA-API post-processor resizes
+        and converts them, and only the share-sized NV12 image is read back.
+        The portal also embeds the real pointer (cursor_mode=embedded).
+        """
+        import wire_portal
+        cast = wire_portal.PortalScreenCast()
+        self.portal = cast
+        remote = cast.open_pipewire_remote()
+        target = wire_portal.stream_target(*cast.streams[0])
+        postproc = None if os.environ.get("WIRE_PORTAL_CPU") else wire_portal.va_postproc_element(vaapi_render_node())
+        self.backend = "pipewire-portal" + ("/va" if postproc else "/cpu")
+        try:
+            while not self.stop.is_set():
+                with self.lock:
+                    width, height, fps = self.width, self.height, self.fps
+                command = wire_portal.gst_command(remote, target, width, height, fps, postproc)
+                if shutil.which("nice"):
+                    command = ["nice", "-n", "5", *command]
+                process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                           pass_fds=(remote,), bufsize=0)
+                size = width * height * 3 // 2
+                try:
+                    while not self.stop.is_set():
+                        with self.lock:
+                            if (self.width, self.height, self.fps) != (width, height, fps):
+                                break  # restart at the new adaptive size
+                        buffer = bytearray(size)
+                        view = memoryview(buffer)
+                        filled = 0
+                        while filled < size:
+                            count = process.stdout.readinto(view[filled:])
+                            if not count:
+                                raise RuntimeError("the PipeWire screen-cast stream stopped")
+                            filled += count
+                        began = time.monotonic()
+                        if self.paused.is_set():
+                            continue
+                        # The frame owns its buffer, so the next read can't
+                        # overwrite a frame the encoder is still using.
+                        frame = VideoFrame.from_ndarray(
+                            np.frombuffer(buffer, dtype=np.uint8).reshape(height * 3 // 2, width), format="nv12")
+                        self._publish_frame(frame, began)
+                finally:
+                    process.terminate()
+                    try: process.wait(timeout=2)
+                    except subprocess.TimeoutExpired: process.kill()
+        finally:
+            os.close(remote)
+            cast.close()
 
     def _run_wgc(self):
         """Capture one application through Windows.Graphics.Capture."""
@@ -896,6 +973,21 @@ class LatestFrameCapture:
 
     def _run(self):
         lower_current_thread_priority()
+        if os.name != "nt" and not self.window_name and portal_capture_available():
+            try:
+                self._run_portal()
+                return
+            except Exception as exc:
+                # A cancelled dialog means the user said no: don't silently
+                # fall back to a capture path that needs no consent.
+                if "cancelled" in str(exc):
+                    self.backend_error = str(exc)
+                    self.stop.set()
+                    self.ready.set()
+                    return
+                self.backend_error = f"portal capture failed: {exc}"
+                if self.stop.is_set():
+                    return
         if os.name != "nt" and wayland_capture_available():
             try:
                 self._run_wayland()

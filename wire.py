@@ -52,7 +52,7 @@ Image.MAX_IMAGE_PIXELS = 50_000_000
 import numpy as np
 from pywebrtc_audio import AudioProcessor
 import mss
-from wire_webrtc import WebRTCShare, configure_turn, ice_configuration, network_diagnostics, probe_h264_hardware, wayland_capture_available, wayland_windows
+from wire_webrtc import WebRTCShare, configure_turn, ice_configuration, network_diagnostics, portal_capture_available, probe_h264_hardware, wayland_capture_available, wayland_windows
 import wire_p2p
 
 try:
@@ -2243,8 +2243,10 @@ class Wire:
 
     def start_share(self, peer: Peer, options: Optional[dict] = None) -> None:
         options = options or {}
-        if os.name != "nt" and os.environ.get("WAYLAND_DISPLAY") and not wayland_capture_available():
-            raise ValueError("Wayland screen sharing needs wf-recorder (wlroots/Hyprland/Sway); install it and try again")
+        if (os.name != "nt" and os.environ.get("WAYLAND_DISPLAY") and not wayland_capture_available()
+                and not portal_capture_available()):
+            raise ValueError("Wayland screen sharing needs xdg-desktop-portal with GStreamer's PipeWire plugin, "
+                             "or wf-recorder (wlroots/Hyprland/Sway); install one and try again")
         if self.webrtc_shares:
             raise ValueError("you are already sharing a screen")
         share_id = uuid.uuid4().hex
@@ -3672,7 +3674,9 @@ The GPU encoder (NVENC, AMF, Quick Sync or VAAPI) is used when it works,
 otherwise x264. On a weak connection the bitrate drops first, then the
 resolution, so the picture gets softer instead of freezing.
 System audio: Windows WASAPI loopback; Linux records the default output's
-monitor through PipeWire or PulseAudio. Wayland needs wf-recorder.""",
+monitor through PipeWire or PulseAudio. Wayland monitors are captured
+through xdg-desktop-portal + PipeWire (the portal asks once which screen;
+the choice is remembered), windows and older setups through wf-recorder.""",
     "send": """/send <path> - send an image, video, file or folder
 
   /send ~/Pictures/cat.png       images go through the image flow
