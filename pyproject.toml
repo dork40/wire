@@ -19,7 +19,7 @@ dependencies = [
   "mss==10.2.0",
   "dxcam==0.3.0; platform_system == 'Windows'",
   "windows-capture==2.0.1; platform_system == 'Windows'",
-  "pygame-ce==2.5.8; platform_system == 'Windows'",
+  "pygame-ce==2.5.8",
   "aiortc==1.17.2",
   "psutil==7.2.2",
 ]
