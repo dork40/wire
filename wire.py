@@ -8,6 +8,7 @@ import ctypes
 import multiprocessing as mp
 import queue
 import getpass
+import glob
 import hashlib
 import hmac
 import ipaddress
@@ -793,6 +794,69 @@ def toast(text: str) -> None:
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:
         pass
+
+
+def vaapi_media_status() -> dict:
+    """What `wire --fix-media` would change on this machine (Linux VA-API)."""
+    status = {"system": os.name, "render_node": bool(glob.glob("/dev/dri/renderD*")),
+              "ffmpeg_vaapi": False, "pyav_vaapi": False, "pyav_version": None}
+    try:
+        import av
+        status["pyav_version"] = av.__version__
+        status["pyav_vaapi"] = "h264_vaapi" in av.codecs_available
+    except Exception:
+        pass
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        try:
+            encoders = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=10).stdout
+            status["ffmpeg_vaapi"] = "h264_vaapi" in encoders
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return status
+
+
+def vaapi_rebuild_needed(status: Optional[dict] = None) -> bool:
+    status = status or vaapi_media_status()
+    return (status["system"] != "nt" and status["render_node"] and status["ffmpeg_vaapi"]
+            and not status["pyav_vaapi"] and bool(status["pyav_version"]))
+
+
+def fix_media_command(version: str) -> list:
+    """Rebuild PyAV against the system FFmpeg inside Wire's own environment.
+
+    pipx venvs have no pip of their own, so go through `pipx runpip` when
+    Wire runs from one; any other venv uses its own pip.
+    """
+    args = ["install", "--no-binary", "av", "--force-reinstall", "--no-deps", f"av=={version}"]
+    venv = Path(sys.prefix)
+    if venv.parent.name == "venvs" and "pipx" in str(venv).lower() and shutil.which("pipx"):
+        return ["pipx", "runpip", venv.name, *args]
+    return [sys.executable, "-m", "pip", *args]
+
+
+def fix_media() -> int:
+    """`wire --fix-media`: restore VA-API screen-share encoding after a reinstall."""
+    status = vaapi_media_status()
+    if status["pyav_vaapi"]:
+        print("VA-API hardware encoding is already available.")
+        return 0
+    if not vaapi_rebuild_needed(status):
+        reasons = ("Windows uses NVENC/AMF/Quick Sync from the standard build" if status["system"] == "nt"
+                   else "no GPU render node (/dev/dri/renderD*)" if not status["render_node"]
+                   else "the system FFmpeg has no h264_vaapi encoder (install ffmpeg with VA-API)" if not status["ffmpeg_vaapi"]
+                   else "PyAV is not installed")
+        print(f"Nothing to rebuild: {reasons}.")
+        return 0
+    command = fix_media_command(status["pyav_version"])
+    print(f"Building PyAV {status['pyav_version']} against the system FFmpeg for VA-API (needs ffmpeg headers and a C compiler)...")
+    print("$ " + " ".join(command))
+    result = subprocess.run(command)
+    if result.returncode:
+        print("The VA-API build failed; screen sharing keeps using software x264.")
+        return result.returncode
+    print("Done. Screen sharing will use the GPU (h264_vaapi) from the next Wire start.")
+    return 0
 
 
 def start_update_after_exit() -> None:
@@ -2275,6 +2339,10 @@ class Wire:
                              "or wf-recorder (wlroots/Hyprland/Sway); install one and try again")
         if self.webrtc_shares:
             raise ValueError("you are already sharing a screen")
+        if os.name != "nt" and not getattr(self, "_media_hint_shown", False):
+            self._media_hint_shown = True
+            if vaapi_rebuild_needed():
+                say("tip: this Wire install encodes on the CPU; run `wire --fix-media` once to use the GPU (VA-API)")
         share_id = uuid.uuid4().hex
         resolution = options.get("res") or STREAM_RESOLUTIONS[self.settings["stream_resolution"]]
         fps = options.get("fps") or STREAM_FPS[self.settings["stream_fps"]]
@@ -3865,6 +3933,8 @@ def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] in ("--help", "-h"):
         print(render_help(" ".join(sys.argv[2:])))
         return
+    if len(sys.argv) > 1 and sys.argv[1] == "--fix-media":
+        sys.exit(fix_media())
     enable_terminal_color()
     if local_directory_requested():
         ensure_local_directory()

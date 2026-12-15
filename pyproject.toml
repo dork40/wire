@@ -22,10 +22,11 @@ dependencies = [
   "pygame-ce==2.5.8",
   "aiortc==1.17.2",
   "psutil==7.2.2",
+  "jeepney==0.9.0; platform_system == 'Linux'",
 ]
 
 [project.scripts]
 wire = "wire:main"
 
 [tool.setuptools]
-py-modules = ["wire", "wire_voice", "wire_webrtc", "wire_p2p", "wire-server"]
+py-modules = ["wire", "wire_voice", "wire_webrtc", "wire_portal", "wire_p2p", "wire-server"]
