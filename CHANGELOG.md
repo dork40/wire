@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.6.0
+
+- **Breaking:** no compatibility with Wire 1.4.x/1.5.x. The directory refuses
+  clients older than 1.6.0 at login ("this server needs Wire 1.6.0 or newer;
+  run /update"), and peers without the v3 handshake are refused.
+- Peer-to-peer: rooms, chat, images, files, video, voice and screen share use
+  WebRTC data channels (aiortc). STUN for NAT traversal; TURN only as a last
+  resort, announced in the terminal, carrying DTLS it cannot read.
+- Wire's v3 end-to-end encryption runs on top of DTLS unchanged.
+- Server: presence, rendezvous and SDP signaling (`p2p_signal`) only. Removed
+  the payload relay, group fan-out, offline queue, file-offer forwarding and
+  message-history sync storage. Settings sync and identity backup remain.
+- Files: 128 KiB chunks with per-chunk SHA-256, final SHA-256, `/file resume`
+  after a dropped connection, backpressure via `bufferedAmount`.
+- Images over 256 KiB are re-encoded to WebP when that is at least 10% smaller;
+  `/send --original` skips it. Videos are sent untouched.
+- Groups: mesh with per-peer encrypted fan-out; offline members miss messages.
+- Tests: in-process two-client P2P suite with an instrumented directory that
+  asserts it never receives payload bytes. CI matrix: Python 3.11-3.14.
+
 ## 1.5.0
 
 - Direct rooms: each connection adds a fresh X25519 key, signed with the
