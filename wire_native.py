@@ -1,0 +1,513 @@
+"""Native (zero-copy) screen-share engine.
+
+Capture and H.264 encode run in a native helper process that keeps frames on
+the GPU: FFmpeg ``ddagrab`` (Desktop Duplication, cursor drawn by the GPU) into
+NVENC/AMF/QSV on Windows, gpu-screen-recorder (KMS/PipeWire dmabuf -> VA-API,
+cursor embedded) on Linux. Python only splits the Annex-B byte stream into
+access units and hands them to aiortc as pre-encoded packets, so no raw frame
+ever crosses into Python. The receiver pipes the depacketized H.264 straight
+into a native low-latency player (mpv or ffplay) that decodes on the GPU.
+"""
+from __future__ import annotations
+
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from fractions import Fraction
+from typing import Iterable, Iterator, Optional
+
+NAL_SLICE, NAL_IDR, NAL_SEI, NAL_SPS, NAL_PPS, NAL_AUD = 1, 5, 6, 7, 8, 9
+START = b"\x00\x00\x00\x01"
+VIDEO_CLOCK = 90_000
+
+
+def split_nals(data: bytes) -> list[bytes]:
+    """Split an Annex-B buffer into NAL units (without start codes)."""
+    nals, index, length = [], 0, len(data)
+    starts = []
+    while True:
+        pos = data.find(b"\x00\x00\x01", index)
+        if pos < 0:
+            break
+        starts.append(pos)
+        index = pos + 3
+    for number, pos in enumerate(starts):
+        begin = pos + 3
+        end = starts[number + 1] if number + 1 < len(starts) else length
+        if number + 1 < len(starts) and end > begin and data[end - 1] == 0:
+            end -= 1  # 4-byte start code of the next NAL
+        nal = data[begin:end]
+        if nal:
+            nals.append(nal)
+    return nals
+
+
+def nal_type(nal: bytes) -> int:
+    return nal[0] & 0x1F
+
+
+def first_slice(nal: bytes) -> bool:
+    """True for a VCL NAL whose first_mb_in_slice is 0 (ue(v) '1' bit)."""
+    return nal_type(nal) in (NAL_SLICE, NAL_IDR) and len(nal) > 1 and bool(nal[1] & 0x80)
+
+
+class AccessUnitParser:
+    """Turn an arbitrary chunked Annex-B stream into complete access units.
+
+    Every IDR is emitted with SPS/PPS in front (some encoders only write them
+    once, which leaves a late joiner or a receiver recovering from loss unable
+    to decode)."""
+
+    def __init__(self):
+        self.buffer = b""
+        self.current: list[bytes] = []
+        self.has_vcl = False
+        self.sps: Optional[bytes] = None
+        self.pps: Optional[bytes] = None
+
+    def _finish(self) -> Optional[tuple[bytes, bool]]:
+        if not self.has_vcl:
+            return None
+        nals = [nal for nal in self.current if nal_type(nal) != NAL_AUD]
+        types = {nal_type(nal) for nal in nals}
+        key = NAL_IDR in types
+        if key:
+            prefix = []
+            if NAL_SPS not in types and self.sps:
+                prefix.append(self.sps)
+            if NAL_PPS not in types and self.pps:
+                prefix.append(self.pps)
+            nals = prefix + nals
+        self.current, self.has_vcl = [], False
+        return b"".join(START + nal for nal in nals), key
+
+    def _push(self, nal: bytes) -> Optional[tuple[bytes, bool]]:
+        kind = nal_type(nal)
+        done = None
+        boundary = kind in (NAL_AUD, NAL_SPS, NAL_PPS, NAL_SEI) or first_slice(nal)
+        if boundary and self.has_vcl:
+            done = self._finish()
+        if kind == NAL_SPS:
+            self.sps = nal
+        elif kind == NAL_PPS:
+            self.pps = nal
+        self.current.append(nal)
+        if kind in (NAL_SLICE, NAL_IDR):
+            self.has_vcl = True
+        return done
+
+    def feed(self, chunk: bytes) -> list[tuple[bytes, bool]]:
+        self.buffer += chunk
+        # Keep the tail after the last start code: that NAL may be incomplete.
+        last = self.buffer.rfind(b"\x00\x00\x01")
+        if last <= 0:
+            return []
+        complete, self.buffer = self.buffer[:last], self.buffer[last:]
+        if complete.endswith(b"\x00"):
+            complete = complete[:-1]
+            self.buffer = b"\x00" + self.buffer
+        units = []
+        for nal in split_nals(complete):
+            unit = self._push(nal)
+            if unit:
+                units.append(unit)
+        return units
+
+    def flush(self) -> list[tuple[bytes, bool]]:
+        units = []
+        for nal in split_nals(self.buffer):
+            unit = self._push(nal)
+            if unit:
+                units.append(unit)
+        self.buffer = b""
+        unit = self._finish()
+        if unit:
+            units.append(unit)
+        return units
+
+
+# ---------------------------------------------------------------- capture
+
+def find_ffmpeg() -> Optional[str]:
+    found = shutil.which("ffmpeg")
+    if found or os.name != "nt":
+        return found
+    # winget's Gyan.FFmpeg links into %LOCALAPPDATA%\Microsoft\WinGet\Links,
+    # which older shells started before the install do not have on PATH.
+    base = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet")
+    link = os.path.join(base, "Links", "ffmpeg.exe")
+    if os.path.exists(link):
+        return link
+    packages = os.path.join(base, "Packages")
+    if os.path.isdir(packages):
+        for root, _dirs, files in os.walk(packages):
+            if "ffmpeg.exe" in files:
+                return os.path.join(root, "ffmpeg.exe")
+    return None
+
+
+def find_player() -> Optional[list[str]]:
+    """A native low-latency H.264 player reading raw Annex-B from stdin."""
+    mpv = shutil.which("mpv")
+    if mpv:
+        return [mpv, "--no-config", "--profile=low-latency", "--untimed", "--no-cache",
+                "--demuxer-lavf-format=h264", "--demuxer-lavf-o-add=fflags=+nobuffer",
+                # Raw H.264 has no timestamps; the demuxer assumes 25 fps and
+                # paced a 60 fps share down to ~25. A huge rate = show at once.
+                "--demuxer-lavf-o-add=framerate=1000",
+                "--demuxer-lavf-probe-info=nostreams", "--demuxer-lavf-analyzeduration=0",
+                "--hwdec=auto-safe", "--video-sync=desync", "--vd-lavc-threads=1",
+                "--keep-open=no", "--force-window=immediate", "--no-audio"]
+    ffmpeg = find_ffmpeg()
+    ffplay = shutil.which("ffplay") or (os.path.join(os.path.dirname(ffmpeg), "ffplay.exe") if ffmpeg else None)
+    if ffplay and os.path.exists(ffplay):
+        return [ffplay, "-hide_banner", "-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay",
+                "-framedrop", "-probesize", "32", "-analyzeduration", "0", "-sync", "ext", "-framerate", "1000", "-f", "h264"]
+    return None
+
+
+def windows_encoders(ffmpeg: str) -> list[str]:
+    try:
+        out = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [name for name in ("h264_nvenc", "h264_amf", "h264_qsv") if name in out]
+
+
+def windows_command(ffmpeg: str, encoder: str, monitor: int, width: int, height: int,
+                    fps: int, bitrate: int, scale: bool = True) -> list[str]:
+    """FFmpeg ddagrab -> GPU H.264 encoder; frames never leave the GPU."""
+    graph = f"ddagrab=output_idx={max(0, monitor - 1)}:framerate={fps}:draw_mouse=1"
+    if scale and width and height:
+        graph += f",scale_d3d11=w={width}:h={height}"
+    kbps = max(300, bitrate // 1000)
+    common = ["-b:v", f"{kbps}k", "-maxrate", f"{kbps}k", "-bufsize", f"{max(kbps // 4, 200)}k",
+              "-g", str(fps), "-bf", "0"]
+    if encoder == "h264_nvenc":
+        codec = ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-rc", "cbr", "-zerolatency", "1",
+                 "-delay", "0", "-forced-idr", "1", "-profile:v", "high"]
+    elif encoder == "h264_amf":
+        codec = ["-c:v", "h264_amf", "-usage", "ultralowlatency", "-quality", "speed", "-rc", "cbr"]
+    elif encoder == "h264_qsv":
+        graph += ",hwmap=derive_device=qsv,format=qsv"
+        codec = ["-c:v", "h264_qsv", "-preset", "veryfast", "-low_delay_brc", "1", "-async_depth", "1"]
+    else:
+        graph += ",hwdownload,format=bgra"
+        codec = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p"]
+    return [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-fflags", "nobuffer",
+            "-filter_complex", graph, *codec, *common,
+            "-bsf:v", "h264_metadata=aud=insert", "-flush_packets", "1", "-f", "h264", "-"]
+
+
+def linux_monitors() -> list[str]:
+    try:
+        out = subprocess.run(["gpu-screen-recorder", "--list-capture-options"], capture_output=True,
+                             text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [line.split("|", 1)[0] for line in out.splitlines()
+            if "|" in line and not line.startswith("/dev/")]
+
+
+def linux_command(monitor: int, width: int, height: int, fps: int, bitrate: int,
+                  source: Optional[str] = None) -> list[str]:
+    """gpu-screen-recorder: KMS/PipeWire dmabuf capture -> VA-API/NVENC, cursor embedded."""
+    if source is None:
+        monitors = linux_monitors()
+        source = monitors[min(max(monitor, 1), len(monitors)) - 1] if monitors else "portal"
+    command = ["gpu-screen-recorder", "-w", source, "-c", "h264", "-k", "h264", "-f", str(fps),
+               "-fm", "cfr", "-keyint", "1", "-cursor", "yes", "-bm", "cbr", "-q", str(max(300, bitrate // 1000)),
+               "-tune", "performance", "-encoder", "gpu", "-fallback-cpu-encoding", "yes", "-v", "no"]
+    if width and height:
+        command += ["-s", f"{width}x{height}"]
+    return command + ["-o", "/dev/stdout"]
+
+
+def native_available() -> Optional[str]:
+    """Return why the native engine cannot run, or None when it can."""
+    if os.name == "nt":
+        return None if find_ffmpeg() else "FFmpeg not found (winget install Gyan.FFmpeg)"
+    return None if shutil.which("gpu-screen-recorder") else "gpu-screen-recorder not installed"
+
+
+class NativeEncoderProcess:
+    """Run the native capture+encode helper and expose complete access units."""
+
+    def __init__(self, width, height, fps, bitrate, monitor=1, command=None):
+        self.width, self.height, self.fps, self.bitrate, self.monitor = width, height, fps, bitrate, monitor
+        self.units: "queue.Queue[tuple[bytes, bool, float]]" = queue.Queue(maxsize=fps * 2)
+        self.encoder = "pending"
+        self.frames = self.bytes = self.dropped = 0
+        self.started_at = time.monotonic()
+        self.error = ""
+        self.process: Optional[subprocess.Popen] = None
+        self.closed = threading.Event()
+        self.override = command
+        self.lock = threading.Lock()
+
+    def command(self) -> list[str]:
+        if self.override:
+            return list(self.override)
+        if os.name == "nt":
+            ffmpeg = find_ffmpeg()
+            if not ffmpeg:
+                raise RuntimeError("FFmpeg not found")
+            encoders = windows_encoders(ffmpeg)
+            self.encoder = encoders[0] if encoders else "libx264"
+            return windows_command(ffmpeg, self.encoder, self.monitor, self.width, self.height, self.fps, self.bitrate)
+        self.encoder = "gpu-screen-recorder (vaapi)"
+        return linux_command(self.monitor, self.width, self.height, self.fps, self.bitrate)
+
+    def start(self):
+        command = self.command()
+        flags = 0
+        if os.name == "nt":
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "ABOVE_NORMAL_PRIORITY_CLASS", 0)
+        self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        stdin=subprocess.DEVNULL, bufsize=0, creationflags=flags)
+        threading.Thread(target=self._read, args=(self.process,), daemon=True).start()
+        threading.Thread(target=self._errors, args=(self.process,), daemon=True).start()
+        return self
+
+    def restart(self, width=None, height=None, fps=None, bitrate=None):
+        """Apply new settings by restarting the helper (it cannot be reconfigured live)."""
+        with self.lock:
+            self.width = width or self.width; self.height = height or self.height
+            self.fps = fps or self.fps; self.bitrate = bitrate or self.bitrate
+            old = self.process
+            self.start()
+        if old:
+            stop_process(old)
+
+    def _errors(self, process):
+        for line in iter(process.stderr.readline, b""):
+            text = line.decode(errors="replace").strip()
+            if text:
+                self.error = text[-300:]
+
+    def _read(self, process):
+        parser = AccessUnitParser()
+        waiting_for_key = False
+        read = getattr(process.stdout, "read1", process.stdout.read)
+        while not self.closed.is_set():
+            chunk = read(1 << 16)
+            if not chunk:
+                break
+            now = time.monotonic()
+            for unit, key in parser.feed(chunk):
+                if process is not self.process:
+                    return
+                self.frames += 1
+                self.bytes += len(unit)
+                if waiting_for_key and not key:
+                    self.dropped += 1
+                    continue
+                waiting_for_key = False
+                try:
+                    self.units.put_nowait((unit, key, now))
+                except queue.Full:
+                    # The network side stalled: drop the backlog and resume at
+                    # the next keyframe so the picture stays live, not late.
+                    while True:
+                        try: self.units.get_nowait(); self.dropped += 1
+                        except queue.Empty: break
+                    waiting_for_key = not key
+                    if key:
+                        self.units.put_nowait((unit, key, now))
+
+    def get(self, timeout=0.5):
+        return self.units.get(timeout=timeout)
+
+    def snapshot(self) -> dict:
+        elapsed = max(time.monotonic() - self.started_at, 1e-6)
+        return {"encode_fps": round(self.frames / elapsed, 1), "bitrate_out": round(self.bytes * 8 / elapsed),
+                "dropped": self.dropped, "encoder": self.encoder, "error": self.error}
+
+    def reset_stats(self):
+        self.frames = self.bytes = self.dropped = 0
+        self.started_at = time.monotonic()
+
+    def close(self):
+        self.closed.set()
+        if self.process:
+            stop_process(self.process)
+
+
+def stop_process(process: subprocess.Popen):
+    if process.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            process.kill()
+        else:
+            process.send_signal(2)  # gpu-screen-recorder finalizes on SIGINT
+        process.wait(timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        process.kill()
+
+
+try:  # aiortc glue is optional so the parser stays unit-testable without it
+    import av
+    from aiortc.mediastreams import MediaStreamTrack, MediaStreamError
+
+    class NativeH264Track(MediaStreamTrack):
+        """Hands pre-encoded access units to aiortc's H.264 packetizer."""
+        kind = "video"
+
+        def __init__(self, source: NativeEncoderProcess):
+            super().__init__()
+            self.source = source
+            self.first_at: Optional[float] = None
+            self.sent = 0
+            self.last_pts = -1
+
+        async def recv(self):
+            import asyncio
+            loop = asyncio.get_running_loop()
+            while True:
+                if self.readyState != "live":
+                    raise MediaStreamError
+                try:
+                    unit, _key, at = await loop.run_in_executor(None, self.source.get, 0.5)
+                    break
+                except queue.Empty:
+                    continue
+            if self.first_at is None:
+                self.first_at = at
+            packet = av.Packet(unit)
+            # Several access units often arrive in one pipe read and would share
+            # an arrival time; equal RTP timestamps make the receiver merge
+            # them into one frame. Keep timestamps unique and roughly spaced.
+            pts = int((at - self.first_at) * VIDEO_CLOCK)
+            minimum = self.last_pts + VIDEO_CLOCK // (2 * max(1, self.source.fps)) if self.last_pts >= 0 else 0
+            packet.pts = self.last_pts = max(pts, minimum)
+            packet.time_base = Fraction(1, VIDEO_CLOCK)
+            self.sent += 1
+            return packet
+except ImportError:  # pragma: no cover
+    NativeH264Track = None  # type: ignore
+
+
+# ---------------------------------------------------------------- receiver
+
+class NativeViewer:
+    """Pipe received H.264 access units into a native GPU-decoding player."""
+
+    def __init__(self, title: str):
+        self.title = title
+        self.process: Optional[subprocess.Popen] = None
+        self.frames = self.received = 0
+        self.closed = threading.Event()
+        self.waiting_key = True
+
+    def start(self):
+        command = find_player()
+        if not command:
+            raise RuntimeError("no native player (install mpv or ffplay)")
+        if os.path.basename(command[0]).startswith("mpv"):
+            command += [f"--title={self.title}", "-"]
+        else:
+            command += ["-window_title", self.title, "-i", "-"]
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL)
+        return self
+
+    def write(self, data: bytes):
+        self.received += 1
+        if self.closed.is_set() or not self.process:
+            return
+        if self.waiting_key:
+            if not any(nal_type(n) == NAL_IDR for n in split_nals(data)):
+                return
+            self.waiting_key = False
+        try:
+            self.process.stdin.write(data)
+            self.process.stdin.flush()
+            self.frames += 1
+        except (OSError, ValueError):
+            self.closed.set()
+
+    def alive(self) -> bool:
+        return bool(self.process) and self.process.poll() is None
+
+    def close(self):
+        self.closed.set()
+        if self.process:
+            try: self.process.stdin.close()
+            except OSError: pass
+            stop_process(self.process)
+
+
+class PassthroughDecoder:
+    """aiortc decoder stand-in: forwards depacketized H.264 instead of decoding."""
+
+    def __init__(self, sink: NativeViewer):
+        self.sink = sink
+
+    def decode(self, encoded_frame) -> list:
+        self.sink.write(encoded_frame.data)
+        return []
+
+
+def enlarge_socket_buffers(pc, size=4 * 1024 * 1024) -> int:
+    """Give the ICE UDP sockets room for a keyframe burst.
+
+    aiortc sends every packet of a frame back to back; with the default
+    ~200 KB receive buffer a 1080p keyframe overflowed it even on loopback,
+    losing hundreds of packets per second. Returns the buffer size granted."""
+    import socket
+    granted = 0
+    for transceiver in pc.getTransceivers():
+        for side in (transceiver.sender, transceiver.receiver):
+            dtls = getattr(side, "transport", None)
+            ice = getattr(getattr(dtls, "transport", None), "_connection", None)
+            for protocol in getattr(ice, "_protocols", []) or []:
+                sock = getattr(getattr(protocol, "transport", None), "get_extra_info", lambda _n: None)("socket")
+                if sock is None:
+                    continue
+                for option in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+                    try:
+                        sock.setsockopt(socket.SOL_SOCKET, option, size)
+                    except OSError:
+                        pass
+                try:
+                    granted = max(granted, sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
+                except OSError:
+                    pass
+    return granted
+
+
+_SINKS: dict = {}
+_HOOK_LOCK = threading.Lock()
+
+
+def install_receiver_hook():
+    """Route H.264 decoding for registered receivers to a native viewer.
+
+    aiortc creates decoders inside its receiver thread via get_decoder(); we
+    wrap it once and consult a registry, so the legacy (Python decode) path is
+    untouched for every other connection."""
+    from aiortc import rtcrtpreceiver
+    with _HOOK_LOCK:
+        if getattr(rtcrtpreceiver.get_decoder, "_wire_native", False):
+            return
+        original = rtcrtpreceiver.get_decoder
+
+        def get_decoder(codec):
+            sink = _SINKS.get(threading.current_thread().ident) or _SINKS.get("next")
+            if sink is not None and codec.name.lower() == "h264":
+                return PassthroughDecoder(sink)
+            return original(codec)
+        get_decoder._wire_native = True
+        rtcrtpreceiver.get_decoder = get_decoder
+
+
+def register_sink(sink: Optional[NativeViewer]):
+    if sink is None:
+        _SINKS.pop("next", None)
+    else:
+        _SINKS["next"] = sink
