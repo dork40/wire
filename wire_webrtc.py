@@ -20,7 +20,7 @@ from av.video.reformatter import Interpolation, VideoReformatter
 
 try:
     import dxcam
-except ImportError:
+except Exception:  # COMError too: dxcam probes the GPU on import and fails without a desktop (SSH, services)
     dxcam = None
 else:
     # Access-loss warnings are handled by the bounded fallback below. DXcam
