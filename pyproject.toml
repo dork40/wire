@@ -28,4 +28,4 @@ dependencies = [
 wire = "wire:main"
 
 [tool.setuptools]
-py-modules = ["wire", "wire_voice", "wire_webrtc", "wire_p2p", "wire-server"]
+py-modules = ["wire", "wire_voice", "wire_webrtc", "wire_native", "wire_p2p", "wire-server"]

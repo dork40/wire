@@ -12,6 +12,7 @@ import mss
 import numpy as np
 from aiortc import AudioStreamTrack, RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription, VideoStreamTrack, MediaStreamError
 import aiortc.codecs.h264 as aiortc_h264
+import wire_native
 from aiortc.rtcrtpsender import RTCRtpSender
 from av import VideoFrame
 from av import AudioFrame
@@ -1250,7 +1251,9 @@ class SystemAudioPlayback:
 
 
 class WebRTCShare:
-    def __init__(self, signal, on_frame, on_state, width, height, fps, monitor_index=1, codec="auto", bitrate=8_000_000, hardware=True, adaptive=False, system_audio=False, window_name=None, window_hwnd=None):
+    def __init__(self, signal, on_frame, on_state, width, height, fps, monitor_index=1, codec="auto", bitrate=8_000_000, hardware=True, adaptive=False, system_audio=False, window_name=None, window_hwnd=None, engine="legacy"):
+        self.engine = engine if engine in ("native", "legacy") else "legacy"
+        self.native = None; self.native_viewer = None; self.pli_count = 0
         self.signal, self.on_frame, self.on_state = signal, on_frame, on_state
         self.width, self.height, self.fps = width, height, fps
         self.monitor_index = monitor_index
@@ -1324,6 +1327,9 @@ class WebRTCShare:
                 # ICE setup can take several seconds; /share stats should
                 # describe the active share, not the connection wait.
                 self.stats.reset()
+                if self.native: self.native.reset_stats()
+                self.socket_buffer = wire_native.enlarge_socket_buffers(self.pc)
+                if self.native_viewer: self.native_viewer.frames = 0
             self.on_state(self.pc.connectionState)
         @self.pc.on("track")
         def track(track):
@@ -1336,6 +1342,7 @@ class WebRTCShare:
                 frame = await track.recv()
                 self.stats.record_received()
                 self.on_frame(frame.to_ndarray(format="rgb24"))
+            # (native viewer: frames go straight to the player; recv() blocks)
         except (MediaStreamError, asyncio.CancelledError):
             self.on_state("stream ended")
     async def _receive_audio(self, track):
@@ -1361,9 +1368,26 @@ class WebRTCShare:
         global _PREFER_H264_HARDWARE, _SHARE_FPS
         _PREFER_H264_HARDWARE = self.hardware_requested
         _SHARE_FPS = self.fps
-        pc = await self._pc(); self.capture = LatestFrameCapture(self.width, self.height, self.fps, self.stats, self.monitor_index, self.window_name, self.window_hwnd); self.capture.start()
-        transceiver = pc.addTransceiver(ScreenTrack(self.capture), direction="sendonly")
+        pc = await self._pc()
+        if self.engine == "native" and (self.window_name or wire_native.native_available()):
+            self.engine = "legacy"  # window shares and missing helpers use the Python pipeline
+        if self.engine == "native":
+            self.codec_requested = "H264"
+            if self.ladder:
+                # The helper scales on the GPU only when asked; auto shares the
+                # display at its native size and 60 fps and adapts bitrate.
+                self.width = self.height = 0; self.fps = 60; self.adaptation = "native auto"
+            # Hardware H.264 at 1080p60 looks clean at ~12 Mbps (Discord Nitro
+            # uses ~6-8); more only adds keyframe bursts that cost loss on Wi-Fi.
+            self.target_bitrate = min(self.target_bitrate, int(os.environ.get("WIRE_NATIVE_MAX_BITRATE", 12_000_000)))
+            self.native = wire_native.NativeEncoderProcess(self.width, self.height, self.fps, self.target_bitrate, self.monitor_index).start()
+            self.encoder_used = self.native.encoder
+            transceiver = pc.addTransceiver(wire_native.NativeH264Track(self.native), direction="sendonly")
+        else:
+            self.capture = LatestFrameCapture(self.width, self.height, self.fps, self.stats, self.monitor_index, self.window_name, self.window_hwnd); self.capture.start()
+            transceiver = pc.addTransceiver(ScreenTrack(self.capture), direction="sendonly")
         self.sender = transceiver.sender
+        self._hook_keyframes()
         preferences = self.codec_preferences()
         if preferences:
             transceiver.setCodecPreferences(preferences)
@@ -1371,15 +1395,74 @@ class WebRTCShare:
             self.audio_capture = SystemAudioCapture()
             pc.addTransceiver(SystemAudioTrack(self.audio_capture), direction="sendonly")
         offer = await pc.createOffer(); await pc.setLocalDescription(offer)
-        return {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type, "resolution": [self.width, self.height], "fps": self.fps, "codec": self.codec_used, "bitrate": self.target_bitrate, "system_audio": self.system_audio, "source": "window" if self.window_name else "monitor"}
+        return {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type, "resolution": [self.width or 1920, self.height or 1080], "fps": self.fps, "codec": self.codec_used, "bitrate": self.target_bitrate, "system_audio": self.system_audio, "source": "window" if self.window_name else "monitor", "engine": self.engine}
+    def _hook_keyframes(self):
+        """Count PLI/FIR; the native helper answers with its 1 s GOP / forced IDR."""
+        sender, original = self.sender, getattr(self.sender, "_send_keyframe", None)
+        if not original:
+            return
+        def send_keyframe():
+            self.pli_count += 1
+            original()
+        sender._send_keyframe = send_keyframe
+
+    def start_native_viewer(self, title):
+        """Decode on the GPU in mpv/ffplay instead of converting frames in Python."""
+        if not wire_native.find_player():
+            return False
+        wire_native.install_receiver_hook()
+        self.native_viewer = wire_native.NativeViewer(title).start()
+        wire_native.register_sink(self.native_viewer)
+        return True
+
     async def answer(self, offer):
         pc = await self._pc(); await pc.setRemoteDescription(RTCSessionDescription(offer["sdp"], offer["type"]))
         answer = await pc.createAnswer(); await pc.setLocalDescription(answer)
         return {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type}
     async def remote(self, answer):
         await self.pc.setRemoteDescription(RTCSessionDescription(answer["sdp"], answer["type"]))
+        if self.native:
+            asyncio.create_task(self._adapt_native())
+            return
         asyncio.create_task(self._apply_encoder_bitrate())
         asyncio.create_task(self._adapt_network())
+
+    async def _adapt_native(self):
+        """Bitrate steps for the native helper: down fast on loss, up slowly."""
+        last_lost = last_sent = None
+        bad = good = 0
+        while not self.closed.is_set() and self.pc and self.native:
+            await asyncio.sleep(1)
+            try:
+                report = await self.pc.getStats()
+            except Exception:
+                continue
+            lost = sent = None; rtt = None; fraction_reported = 0.0
+            for entry in report.values():
+                if entry.type == "remote-inbound-rtp" and getattr(entry, "kind", None) == "video":
+                    lost = getattr(entry, "packetsLost", 0) or 0
+                    fraction_reported = getattr(entry, "fractionLost", 0) or 0
+                    rtt = (getattr(entry, "roundTripTime", 0) or 0) * 1000 or None
+                if entry.type == "outbound-rtp" and getattr(entry, "kind", None) == "video":
+                    sent = getattr(entry, "packetsSent", 0) or 0
+            fraction = 0.0
+            if lost is not None and last_lost is not None and sent and last_sent is not None:
+                fraction = interval_loss(lost - last_lost, sent - last_sent, fraction_reported)
+            if lost is not None: last_lost = lost
+            last_sent = sent
+            current = self.native.bitrate
+            self.network = {"loss": fraction, "rtt_ms": rtt, "bitrate": current, "scale": 1.0}
+            bad = bad + 1 if fraction > 0.03 else 0
+            good = good + 1 if fraction < 0.005 else 0
+            target = None
+            if bad >= 2 and current > 1_500_000:
+                target = max(1_500_000, int(current * 0.7)); bad = 0
+            elif good >= 15 and current < self.target_bitrate:
+                target = min(self.target_bitrate, int(current * 1.25)); good = 0
+            if target:
+                self.native.restart(bitrate=target)
+                self.adaptation = f"native {target / 1e6:.1f} Mbps"
+                self.on_state(f"network quality adjusted to {target / 1_000_000:.1f} Mbps")
 
     async def _adapt_network(self):
         """Follow receiver reports: lower bitrate, then resolution, on a bad link."""
@@ -1512,6 +1595,17 @@ class WebRTCShare:
         report = await self.pc.getStats()
         result["adaptation"] = self.adaptation
         result["audio_frames"] = self.audio_frames
+        result["engine"] = self.engine
+        result["pli"] = self.pli_count
+        result["socket_buffer"] = getattr(self, "socket_buffer", 0)
+        if self.native:
+            native = self.native.snapshot()
+            result.update({"encoder": native["encoder"], "encode_fps": native["encode_fps"], "send_fps": native["encode_fps"],
+                           "capture_fps": native["encode_fps"], "native_dropped": native["dropped"]})
+            if native["error"]: result["native_error"] = native["error"]
+        if self.native_viewer:
+            result["viewer"] = "native"; result["viewer_frames"] = self.native_viewer.frames; result["viewer_received"] = self.native_viewer.received
+            result["receive_fps"] = self.native_viewer.frames / max(result.get("seconds", 1), 0.001)
         if self.network:
             result["loss_pct"] = round(self.network["loss"] * 100, 1)
             result["live_bitrate"] = self.network["bitrate"]
@@ -1550,12 +1644,19 @@ class WebRTCShare:
             return self.stats.snapshot()
 
     def set_paused(self, paused):
+        if self.native and self.sender:
+            self.sender._enabled = not paused
+            return True
         if not self.capture:
             return False
         self.capture.set_paused(paused)
         return True
 
     async def _shutdown(self):
+        if self.native:
+            self.native.close()
+        if self.native_viewer:
+            wire_native.register_sink(None); self.native_viewer.close()
         if self.capture:
             self.capture.close()
         if self.audio_capture:
@@ -1573,6 +1674,8 @@ class WebRTCShare:
                 try: self.call(self._shutdown()).result(timeout=8)
                 except Exception: completed = False
             if self.capture: self.capture.close()
+            if self.native: self.native.close()
+            if self.native_viewer: wire_native.register_sink(None); self.native_viewer.close()
             # Do not tear down an event loop while aiortc is still draining its
             # ICE/DTLS tasks. That was the source of the pending-task warnings.
             if completed and not self.loop.is_closed(): self.loop.call_soon_threadsafe(self.loop.stop)
