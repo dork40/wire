@@ -243,6 +243,27 @@ def _wire_h264_encode_frame(self, frame, force_keyframe):
 # aiortc does not yet expose a public per-sender hardware encoder selector.
 # Patch only its H.264 frame hook, preserving the stock encoder as fallback.
 aiortc_h264.H264Encoder._encode_frame = _wire_h264_encode_frame
+def _h264_get_bitrate(self):
+    return getattr(self, "_wire_bitrate", None) or aiortc_h264.DEFAULT_BITRATE
+
+
+def _h264_set_bitrate(self, bitrate):
+    # aiortc pushes every REMB packet in here; a changed rate rebuilds the
+    # encoder (and forces a keyframe). Keep it as an estimate only and let
+    # WebRTCShare._adapt_network decide the real rate once per second.
+    self._wire_estimate = int(bitrate)
+
+
+aiortc_h264.H264Encoder.target_bitrate = property(_h264_get_bitrate, _h264_set_bitrate)
+
+
+def set_encoder_bitrate(encoder, bitrate):
+    if isinstance(encoder, aiortc_h264.H264Encoder):
+        encoder._wire_bitrate = max(aiortc_h264.MIN_BITRATE, min(int(bitrate), aiortc_h264.MAX_BITRATE))
+    else:
+        encoder.target_bitrate = int(bitrate)
+
+
 # aiortc clamps every encoder to 0.5-3 Mbps, which made 1080p60 targets
 # silently ineffective. The setters read these module globals at call time.
 aiortc_h264.MIN_BITRATE, aiortc_h264.MAX_BITRATE = 300_000, 50_000_000
@@ -322,7 +343,9 @@ class AdaptiveBitrate:
             self.bitrate *= 0.92
         else:
             self.bitrate *= 1.08
-        if estimate_bps:
+        # aiortc's REMB estimate starts low and ramps slowly even on a clean
+        # LAN, so it only caps the rate once the link shows real trouble.
+        if estimate_bps and (loss > 0.02 or congested):
             self.bitrate = min(self.bitrate, float(estimate_bps))
         self.bitrate = int(max(self.min_bitrate, min(self.max_bitrate, self.bitrate)))
         # Resolution follows the bitrate with hysteresis so it doesn't pump.
@@ -1185,7 +1208,9 @@ class WebRTCShare:
                 continue
             # aiortc writes REMB estimates straight into the encoder; anything
             # other than our last value is a fresh bandwidth estimate.
-            estimate = encoder.target_bitrate if encoder.target_bitrate != applied else None
+            estimate = getattr(encoder, "_wire_estimate", None)
+            if not isinstance(encoder, aiortc_h264.H264Encoder):
+                estimate = encoder.target_bitrate if encoder.target_bitrate != applied else None
             try:
                 report = await self.pc.getStats()
             except Exception:
@@ -1207,7 +1232,8 @@ class WebRTCShare:
                 last_lost = loss[0]
             last_sent = sent
             bitrate, scale = self.rate.update(fraction, rtt, estimate)
-            applied = encoder.target_bitrate = bitrate
+            set_encoder_bitrate(encoder, bitrate)
+            applied = encoder.target_bitrate
             self.network = {"loss": fraction, "rtt_ms": rtt, "bitrate": bitrate, "scale": scale}
             width, height = scaled_size(base_width, base_height, scale)
             if (width, height) != (self.capture.width, self.capture.height) and not self.adaptation.endswith("cpu"):
@@ -1258,7 +1284,7 @@ class WebRTCShare:
                 return
             encoder = getattr(self.sender, "_RTCRtpSender__encoder", None) if self.sender else None
             if encoder and hasattr(encoder, "target_bitrate"):
-                encoder.target_bitrate = self.target_bitrate
+                set_encoder_bitrate(encoder, self.target_bitrate)
                 self._update_encoder_name(encoder)
                 return
             await asyncio.sleep(0.05)
@@ -1287,7 +1313,7 @@ class WebRTCShare:
                 result["rtt_ms"] = round((getattr(entry, "roundTripTime", 0) or 0) * 1000)
             if entry.type == "remote-outbound-rtp" and getattr(entry, "kind", None) == "video":
                 result.setdefault("rtt_ms", round((getattr(entry, "roundTripTime", 0) or 0) * 1000))
-        if "rtt_ms" in result:
+        if "rtt_ms" in result and self.capture:
             # One-way glass-to-glass estimate: capture + queue + encode + half RTT
             # + one frame of receive/decode. Clocks are not shared, so this is
             # an estimate built from measured parts, not a wall-clock diff.

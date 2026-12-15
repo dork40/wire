@@ -53,7 +53,8 @@ class AdaptiveBitrateTests(unittest.TestCase):
 
     def test_bandwidth_estimate_caps_rate(self):
         rate = AdaptiveBitrate(8_000_000)
-        self.assertEqual(rate.update(0.0, 20, estimate_bps=2_000_000)[0], 2_000_000)
+        self.assertEqual(rate.update(0.0, 20, estimate_bps=2_000_000)[0], 8_000_000)  # clean link: ignored
+        self.assertEqual(rate.update(0.05, 20, estimate_bps=2_000_000)[0], 2_000_000)
 
     def test_rising_rtt_backs_off_before_loss(self):
         rate = AdaptiveBitrate(8_000_000)
