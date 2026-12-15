@@ -15,9 +15,9 @@ Encrypted chat for the terminal: usernames, rooms, groups, file transfer, voice 
 
 ## Install
 
-You need Python 3.11 or newer. The installers use [pipx](https://pipx.pypa.io/), so wire lives in its own isolated environment and becomes the `wire` command.
+One command installs wire 1.7.0 with voice and screen sharing, and runs again to update.
 
-**Linux** (Ubuntu, Fedora, Arch):
+**Linux** (Arch, Ubuntu/Debian, Fedora):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dork40/wire/main/install-wire.sh | sh
@@ -29,22 +29,19 @@ curl -fsSL https://raw.githubusercontent.com/dork40/wire/main/install-wire.sh | 
 irm https://raw.githubusercontent.com/dork40/wire/main/install-wire.ps1 | iex
 ```
 
-From plain Command Prompt:
+Like to read a script before running it? [install-wire.sh](install-wire.sh) and
+[install-wire.ps1](install-wire.ps1) are short and commented.
 
-```cmd
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/dork40/wire/main/install-wire.ps1 | iex"
-```
+They install Python 3.11+ and [pipx](https://pipx.pypa.io/) if needed (plus PortAudio and the
+audio/screen-capture helpers on Linux), then put wire in its own environment as the `wire`
+command. Your account and settings are kept when you update.
 
-**Prefer to read the script first?** Both installers are about 20 lines: open
-[install-wire.sh](install-wire.sh) or [install-wire.ps1](install-wire.ps1). Or skip them and
-install with pipx yourself:
+Other ways:
 
-```sh
-pipx install https://github.com/dork40/wire/archive/refs/heads/main.zip
-```
-
-(On Linux, also install PortAudio from your package manager for voice: `libportaudio2` or
-`portaudio`.)
+- From plain Command Prompt:
+  `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/dork40/wire/main/install-wire.ps1 | iex"`
+- With pipx yourself: `pipx install https://github.com/dork40/wire/archive/refs/heads/main.zip`
+  (on Linux, also install PortAudio: `libportaudio2` or `portaudio`)
 
 ## Getting started
 
