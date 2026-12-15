@@ -15,6 +15,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import socket
 import ssl
 import struct
@@ -51,7 +52,7 @@ Image.MAX_IMAGE_PIXELS = 50_000_000
 import numpy as np
 from pywebrtc_audio import AudioProcessor
 import mss
-from wire_webrtc import WebRTCShare, configure_turn, ice_configuration, network_diagnostics, probe_h264_hardware
+from wire_webrtc import WebRTCShare, configure_turn, ice_configuration, network_diagnostics, probe_h264_hardware, wayland_capture_available, wayland_windows
 import wire_p2p
 
 try:
@@ -1268,6 +1269,12 @@ class Wire:
                 line += f"; lost {stats['packets_lost']}"
             if "rtt_ms" in stats:
                 line += f"; RTT {stats['rtt_ms']} ms"
+            if "loss_pct" in stats:
+                line += f"; loss {stats['loss_pct']:.1f}%; live rate {stats['live_bitrate'] / 1_000_000:.1f} Mbps"
+            if "latency_ms" in stats:
+                line += f"; latency ~{stats['latency_ms']} ms"
+            if media.system_audio or stats.get("audio_frames"):
+                line += f"; audio {'receiving' if stats.get('audio_frames') else 'sending' if media.capture else 'waiting'}"
             say(line)
 
     def pause_screen_share(self, paused: bool) -> None:
@@ -1582,9 +1589,9 @@ class Wire:
             return 1
 
     def share_window_handles(self) -> dict[str, int]:
-        """Return visible top-level Windows titles and their current HWNDs."""
+        """Return visible top-level window titles and their HWNDs (Hyprland: geometry)."""
         if os.name != "nt":
-            return {}
+            return wayland_windows()
         windows = {}
         callback_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
         def collect(hwnd, _param):
@@ -1604,6 +1611,16 @@ class Wire:
 
     def share_windows(self) -> list[str]:
         return list(self.share_window_handles())
+
+    def list_share_windows(self) -> None:
+        windows = self.share_windows()
+        if not windows:
+            say("no shareable windows found")
+            return
+        say("windows you can share:")
+        for index, title in enumerate(windows, 1):
+            say(f"  {index:>2}  {title}")
+        say("share one with /share --window <number or part of the title>")
 
     def settings_menu(self) -> None:
         """Small keyboard-only menu for Windows, Linux, and macOS terminals."""
@@ -2206,21 +2223,32 @@ class Wire:
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         say(f"playing the first 5 seconds of {path.name}")
 
-    def start_share(self, peer: Peer) -> None:
-        if os.name != "nt" and os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland":
-            raise ValueError("Linux Wayland screen sharing needs the future PipeWire portal backend; chat and files are supported now")
+    def start_share(self, peer: Peer, options: Optional[dict] = None) -> None:
+        options = options or {}
+        if os.name != "nt" and os.environ.get("WAYLAND_DISPLAY") and not wayland_capture_available():
+            raise ValueError("Wayland screen sharing needs wf-recorder (wlroots/Hyprland/Sway); install it and try again")
         if self.webrtc_shares:
             raise ValueError("you are already sharing a screen")
         share_id = uuid.uuid4().hex
         resolution = STREAM_RESOLUTIONS[self.settings["stream_resolution"]]
-        fps = STREAM_FPS[self.settings["stream_fps"]]
-        window_name = self.settings.get("stream_window") if self.settings.get("stream_source") == "window" else None
-        window_hwnd = self.share_window_handles().get(window_name) if window_name else None
+        fps = options.get("fps") or STREAM_FPS[self.settings["stream_fps"]]
+        monitor = options.get("monitor") or self.settings["stream_monitor"]
+        system_audio = options.get("audio", self.settings["stream_system_audio"])
+        if "window" in options:
+            window_name = options["window"]
+        elif "monitor" in options:
+            window_name = None
+        else:
+            window_name = self.settings.get("stream_window") if self.settings.get("stream_source") == "window" else None
+        handles = self.share_window_handles() if window_name else {}
+        window_hwnd = handles.get(window_name) if window_name else None
         if window_name and window_hwnd is None:
-            raise ValueError("the selected share window is no longer open; choose another in /setting")
-        if self.settings.get("stream_source") == "window" and not window_name:
+            raise ValueError("the selected share window is no longer open; see /share windows")
+        if os.name != "nt":
+            window_hwnd = None  # Linux capture looks the window up by title
+        if self.settings.get("stream_source") == "window" and not window_name and "monitor" not in options:
             raise ValueError("choose an application window in /setting before sharing")
-        media = WebRTCShare(lambda _: None, lambda _: None, lambda state: say(f"screen share: {state}"), *resolution, fps, self.settings["stream_monitor"], self.settings["stream_codec"], STREAM_BITRATES[self.settings["stream_bitrate"]] * 1_000_000, self.settings["stream_hardware"], self.settings["stream_profile"] == "auto", self.settings["stream_system_audio"], window_name, window_hwnd)
+        media = WebRTCShare(lambda _: None, lambda _: None, lambda state: say(f"screen share: {state}"), *resolution, fps, monitor, self.settings["stream_codec"], STREAM_BITRATES[self.settings["stream_bitrate"]] * 1_000_000, self.settings["stream_hardware"], self.settings["stream_profile"] == "auto", system_audio, window_name, window_hwnd)
         self.webrtc_shares[share_id] = media
         self.share_peers[share_id] = peer.name
         try:
@@ -3107,10 +3135,11 @@ class Wire:
             self.server_send({"type": "group_list"})
             return
         say("\nGROUPS")
+        width = max(len(str(group["name"])) for group in self.groups.values())
         for group in self.groups.values():
             online = sum(1 for member in group.get("members", []) if member.get("online"))
             mine = next((member.get("role", "member") for member in group.get("members", []) if member.get("name", "").lower() == self.name.lower()), "member")
-            say(f"{group['name']}  [{online}/{len(group.get('members', []))} online]  {mine}")
+            say(f"  {group['name']:<{width}}  [{online}/{len(group.get('members', []))} online]  {mine}")
 
     def show_group_members(self, group: dict) -> None:
         """Show the people in a group when it is opened, without a new UI."""
@@ -3228,10 +3257,13 @@ class Wire:
                     say("\nFRIENDS")
                     if not users:
                         say("no friends yet; use /friend add <username>")
+                    users = sorted((user for user in users if isinstance(user, dict)),
+                                   key=lambda user: (not user.get("online"), str(user.get("name", "")).lower()))
+                    width = max([len(str(user.get("name", "?"))) for user in users] + [4])
                     for user in users:
                         marker = "online" if user.get("online") else "offline"
                         dnd = "; do not disturb" if user.get("dnd") else ""
-                        say(f"{user.get('name', '?')}  [{marker}{dnd}]")
+                        say(f"  {str(user.get('name', '?')):<{width}}  [{marker}{dnd}]")
                     for requester in requests:
                         say(f"friend request from {requester}: /friend accept {requester} or /friend decline {requester}")
                 elif kind == "friend_request":
@@ -3470,66 +3502,203 @@ class Wire:
         say("chat closed")
 
 
-HELP = """WIRE HELP
+def parse_share_options(text: str, windows=lambda: []) -> dict:
+    """Parse `/share --fps 60 --window 2 --monitor 1 --audio` style options."""
+    words = shlex.split(text) if text else []
+    options: dict = {}
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word in ("--audio", "--no-audio"):
+            options["audio"] = word == "--audio"
+            index += 1
+            continue
+        if word not in ("--fps", "--window", "--monitor") or index + 1 >= len(words):
+            raise ValueError("use: /share [--fps 15|24|30|60] [--window <n|title>] [--monitor <n>] [--audio|--no-audio]")
+        value = words[index + 1]
+        if word == "--fps":
+            if not value.isdigit() or int(value) not in STREAM_FPS:
+                raise ValueError(f"--fps must be one of {', '.join(map(str, STREAM_FPS))}")
+            options["fps"] = int(value)
+        elif word == "--monitor":
+            if not value.isdigit() or int(value) < 1:
+                raise ValueError("--monitor needs a display number, for example --monitor 2")
+            options["monitor"] = int(value)
+        else:
+            titles = list(windows())
+            if value.isdigit() and 1 <= int(value) <= len(titles):
+                options["window"] = titles[int(value) - 1]
+            else:
+                matches = [title for title in titles if value.lower() in title.lower()]
+                if not matches:
+                    raise ValueError("no open window matches that; see /share windows")
+                options["window"] = next((title for title in matches if title.lower() == value.lower()), matches[0])
+        index += 2
+    return options
 
-ACCOUNT AND PEOPLE
-  signup [name] / login [name]       Create or sign in to an account.
-  /private <server-ip-or-name>       Use a self-hosted Wire server (port 47666 by default).
-  /public                            Return to Wire's public directory server.
-  discover [name]                    Find a Wire username.
-  open <name> / accept <name>        Open or accept a private chat.
-  friends                             Show friends, online state, and pending requests.
-  friend add|accept|decline|remove <name>
-                                      Send, answer, or remove a friend request.
-  block|unblock <name> / blocked     Manage blocked people.
 
-CHAT
-  Type normally in an open room to send a message.
-  /history <name>                    Show saved messages without cluttering chat with IDs.
-  /history <name> ids                Show saved messages with message codes for reply/edit/react.
-  /search <words>                    Search your saved messages locally.
-  /reply <code> <text>               Reply to a saved message.
-  /react <code> <emoji>              Add or replace your reaction.
-  /edit <code> <text> / /delete <code>
-                                      Change or delete one of your messages.
-  /room <name> / /leave              Switch or close the current room.
-  /peers                             Show connected people.
+HELP_SECTIONS = [
+    ("CHAT", [
+        ("open <name>", "Open a private chat (accept <name> answers a request)."),
+        ("<text>", "Inside a chat, anything without a / is sent as a message."),
+        ("/room <name>", "Switch to another connected chat."),
+        ("/leave", "Close the current chat or group."),
+        ("/peers", "People you are connected to right now."),
+        ("/history <name> [ids]", "Saved messages; add ids to see message codes."),
+        ("/search <words>", "Search your saved messages on this device."),
+        ("/reply <code> <text>", "Reply to a message."),
+        ("/react <code> <emoji>", "Add or change your reaction."),
+        ("/edit <code> <text>", "Change one of your messages."),
+        ("/delete <code>", "Delete one of your messages."),
+    ]),
+    ("FILES & MEDIA", [
+        ("/send <path>", "Send an image, video, file or folder (/sendfile works too)."),
+        ("/file accept|decline <code>", "Answer a file transfer."),
+        ("/image accept|decline <code>", "Answer an image."),
+        ("/preview <video>", "Play the first five seconds locally."),
+    ]),
+    ("CALLS & SCREEN SHARE", [
+        ("/call", "Voice call the person in the current chat."),
+        ("/acceptcall <name>", "Answer a call (/declinecall <name> to refuse)."),
+        ("/hangup", "End the call. /call stats shows call quality."),
+        ("/share", "Share your screen with the current chat."),
+        ("/share --fps 60", "Pick the frame rate: 15, 24, 30 or 60."),
+        ("/share windows", "List windows you can share, numbered."),
+        ("/share --window <n|title>", "Share one window instead of the whole screen."),
+        ("/share --monitor <n>", "Share another display."),
+        ("/share --audio", "Include system sound (--no-audio to leave it out)."),
+        ("/share accept|decline <code>", "Answer a screen-share request."),
+        ("/share pause|resume", "Freeze or continue your outgoing picture."),
+        ("/share stats", "fps, encoder, bitrate, loss and latency."),
+        ("/share stop", "End the share (/share close works too)."),
+    ]),
+    ("GROUPS", [
+        ("/group list", "Your groups and who is online."),
+        ("/group create <name> <people...>", "Start a group."),
+        ("/group open|members <name>", "Open a group or list its members."),
+        ("/group invite|accept|kick <group> <person>", "Manage who is in it."),
+        ("/group admin|member <group> <person>", "Change someone's role."),
+        ("/group pin|unpin <group> <code>", "Pin a message; /group pins <group> lists them."),
+        ("/group jump <group> <code>", "Show a message in context."),
+        ("/group leave <group>", "Leave a group."),
+    ]),
+    ("PEOPLE & SECURITY", [
+        ("discover [name]", "Find a Wire username."),
+        ("friends", "Friends, who is online, pending requests."),
+        ("friend add|accept|decline|remove <name>", "Manage friends."),
+        ("block|unblock <name>", "Block someone; blocked lists them."),
+        ("/identity", "Your own safety fingerprint."),
+        ("/fingerprint <name>", "Someone else's fingerprint."),
+        ("/safety <name>", "Safety number shared with a connected friend."),
+    ]),
+    ("ACCOUNT & SETTINGS", [
+        ("signup [name] / login [name]", "Create an account or sign in."),
+        ("/settings", "Arrow-key settings menu; changes save automatically."),
+        ("/settings delete", "Delete this device's local account data."),
+        ("/private <server>", "Use a self-hosted Wire server (port 47666)."),
+        ("/public", "Go back to the public directory."),
+        ("/ping", "Round trip to the directory server."),
+        ("/diagnose [network]", "Check audio, codecs, encoder, ICE/TURN."),
+        ("/testnotify", "Send a test notification."),
+        ("/server stats", "Directory health totals (no personal data)."),
+        ("/checkupdate / /update", "Look for, or install, a newer version."),
+        ("/exit", "Close the active chat but keep Wire open."),
+        ("/quit", "Close Wire."),
+    ]),
+]
 
-FILES AND MEDIA
-  /send <path>                       Send an image, video, file, or folder.
-                                      Images use the image flow; everything else uses file transfer.
-  /image accept|decline <code>       Answer an image offer.
-  /sendfile <path>                   Older alias for /send.
-  /file accept|decline <code>        Answer an encrypted file transfer.
-  /preview <video path>              Play the first five seconds locally.
-  /call / /call stats / /acceptcall <name> / /declinecall <name> / /hangup
-  /share                             Start sharing your selected monitor.
-  /share accept|decline <code>       Answer a screen-share request.
-  /share pause|resume               Temporarily pause or resume outgoing capture.
-  /share stop|close / /share stats   Stop sharing or show live share statistics.
+HELP_DETAILS = {
+    "share": """/share - share your screen with the person in the current chat
 
-GROUPS
-  /group list / create <name> <people...> / open|members <name>
-  /group invite|accept|kick <group> <person>
-  /group admin|member <group> <person>
-  /group pin|unpin <group> <message-code> / pins <group>
-  /group jump <group> <message-code> / leave <group>
+  /share                         use the defaults from /settings
+  /share --fps 60                15, 24, 30 or 60 frames per second (default 30)
+  /share windows                 numbered list of windows you can share
+  /share --window 3              share window number 3 from that list
+  /share --window "notepad"      or any part of its title
+  /share --monitor 2             share display 2
+  /share --audio                 send system sound with the picture
+  /share --no-audio              leave system sound out
+  /share stats                   capture/encode fps, encoder, bitrate, loss, RTT, latency
+  /share pause | resume | stop
 
-SETTINGS AND UTILITIES
-  /settings                          Open the one arrow-key settings menu; changes save automatically.
-                                      Includes Do Not Disturb and Allow group invites.
-  /settings delete                   Delete this PC's local account data.
-  /identity / /fingerprint <name>    Show safety fingerprints.
-  /safety <name>                     Show the safety number you and a connected friend share.
-  /ping / /testnotify / /diagnose   Connection, notification, and capability checks.
-  /diagnose network                 Test real ICE, STUN, and TURN candidates.
-  /update                            Close Wire and install the newest version.
-  /checkupdate                       Check whether a newer version exists.
-  /exit                              Close the active chat but keep Wire open.
-  /quit                              Close Wire.
-  /server stats                      Show privacy-safe directory health totals.
+Options can be combined: /share --window 2 --fps 60 --audio
+The GPU encoder (NVENC, AMF, Quick Sync or VAAPI) is used when it works,
+otherwise x264. On a weak connection the bitrate drops first, then the
+resolution, so the picture gets softer instead of freezing.
+System audio: Windows WASAPI loopback; Linux records the default output's
+monitor through PipeWire or PulseAudio. Wayland needs wf-recorder.""",
+    "send": """/send <path> - send an image, video, file or folder
 
-Typing indicators clear automatically five seconds after typing stops."""
+  /send ~/Pictures/cat.png       images go through the image flow
+  /send report.pdf               anything else is an encrypted file transfer
+  /file accept 3f2a              the receiver answers with the code shown""",
+    "group": """/group - group chats
+
+  /group list                    your groups
+  /group create band ann bob     create "band" with ann and bob
+  /group open band               chat in it; plain text goes to everyone
+  /group invite band carol       invite, accept, kick, admin, member
+  /group pin band 9c1e           pin a message; /group pins band lists them
+  /group leave band""",
+    "call": """/call - voice calls
+
+  /call                          call the person in the current chat
+  /acceptcall ann                answer; /declinecall ann refuses
+  /call stats                    jitter, loss and round trip
+  /hangup                        end the call
+Microphone, speaker, push-to-talk and noise removal are in /settings.""",
+    "history": """/history <name> [ids]
+
+  /history ann                   saved messages with ann
+  /history ann ids               same, with codes for /reply /react /edit /delete""",
+    "friend": """friend add|accept|decline|remove <name>
+
+  friend add ann                 send a request
+  friends                        see who is online and pending requests""",
+    "settings": """/settings - arrow-key menu, changes save automatically
+
+  Up/Down choose, Left/Right change, Enter or Esc leaves.
+  Screen share defaults live here: source (monitor or window), resolution,
+  frame rate, bitrate, codec, hardware encoding and system audio.
+  /settings delete removes this device's local account data.""",
+    "diagnose": """/diagnose [network]
+
+  /diagnose                      client, codecs, GPU encoder, audio devices
+  /diagnose network              also tests real ICE, STUN and TURN candidates""",
+}
+HELP_ALIASES = {"sendfile": "send", "file": "send", "image": "send", "acceptcall": "call", "declinecall": "call",
+                "hangup": "call", "friends": "friend", "setting": "settings"}
+
+
+def render_help(topic: str = "") -> str:
+    """Grouped command list with aligned columns, or details for one command."""
+    topic = topic.strip().lstrip("/").lower()
+    if topic:
+        key = HELP_ALIASES.get(topic, topic)
+        if key in HELP_DETAILS:
+            return HELP_DETAILS[key]
+        rows = [(usage, text) for _, entries in HELP_SECTIONS for usage, text in entries
+                if re.search(rf"(^|[ /|]){re.escape(topic)}\b", usage)]
+        if not rows:
+            return f"no help for {topic}; type help for the full list"
+        width = max(len(usage) for usage, _ in rows)
+        return "\n".join(f"  {usage:<{width}}  {text}" for usage, text in rows)
+    width = min(34, max(len(usage) for _, entries in HELP_SECTIONS for usage, _ in entries))
+    lines = ["WIRE HELP", ""]
+    for title, entries in HELP_SECTIONS:
+        lines.append(title)
+        for usage, text in entries:
+            if len(usage) > width:
+                lines.append(f"  {usage}")
+                lines.append(f"  {'':<{width}}  {text}")
+            else:
+                lines.append(f"  {usage:<{width}}  {text}")
+        lines.append("")
+    lines.append("help <command> shows examples, for example: help share")
+    return "\n".join(lines)
+
+
+HELP = render_help()
 
 
 def main() -> None:
@@ -3617,7 +3786,7 @@ def main() -> None:
             argument = rest[0] if rest else ""
             try:
                 if command == "help":
-                    print(HELP)
+                    print(render_help(argument))
                 elif command == "settings":
                     pieces = argument.split()
                     if not pieces:
@@ -3762,11 +3931,13 @@ def main() -> None:
                     app.preview_video(argument)
                 elif command == "share":
                     pieces = argument.split(maxsplit=1)
-                    if not pieces:
+                    if not pieces or pieces[0].startswith("--"):
                         room_peer = app.peers.get(app.room or "")
                         if not room_peer:
                             raise ValueError("open a room before sharing your screen")
-                        app.start_share(room_peer)
+                        app.start_share(room_peer, parse_share_options(argument, app.share_windows))
+                    elif pieces == ["windows"]:
+                        app.list_share_windows()
                     elif len(pieces) == 2 and pieces[0] in ("accept", "decline"):
                         app.answer_share_offer(pieces[1], accept=pieces[0] == "accept")
                     elif pieces in (["stop"], ["close"]):
@@ -3778,7 +3949,7 @@ def main() -> None:
                     elif pieces == ["resume"]:
                         app.pause_screen_share(False)
                     else:
-                        raise ValueError("use: /share | /share accept|decline <code> | /share pause|resume|stop|stats")
+                        raise ValueError("use: /share [--fps 60] [--window <n|title>] [--monitor <n>] [--audio|--no-audio] | /share windows | /share accept|decline <code> | /share pause|resume|stop|stats")
                 elif command == "ping":
                     ping_id = uuid.uuid4().hex
                     app.pending_pings[ping_id] = time.monotonic()
@@ -3861,7 +4032,11 @@ def main() -> None:
                         raise ValueError(f"not connected to {user}")
                     app.send_message(peer, text)
                 elif command == "peers":
-                    print("\n".join(peer.name for peer in app.peers.values()) or "no peers")
+                    if not app.peers:
+                        print("no peers")
+                    for peer in app.peers.values():
+                        here = "  (current chat)" if app.room == peer.name.lower() else ""
+                        print(f"  {peer.name}{here}")
                 elif command == "room":
                     peer = app.peers.get(argument.lower())
                     if not peer:
