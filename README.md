@@ -1,162 +1,79 @@
 # wire
 
-## Install (no Windows executable)
+Encrypted chat for the terminal: usernames, rooms, groups, file transfer, voice and screen sharing, sent directly between computers.
 
-Wire can be installed as the `wire` terminal command using Python's isolated
-package runner. On Windows, from this folder, run:
+## What it does
 
-```powershell
-irm https://raw.githubusercontent.com/dork40/wire/main/install-wire.ps1 | iex
-```
+- One-to-one rooms and group rooms, typed straight into your terminal
+- Files and images sent peer to peer, checked with SHA-256, resumable with `/file resume <code>`
+- Voice calls and screen sharing over WebRTC: a monitor or a single window, up to 60 fps,
+  with system audio, your real cursor, and hardware encoding (NVENC, AMF, QSV, VAAPI) when available
+- Friends, blocking, message history and search, safety numbers to confirm who you're talking to
+- Encrypted identity backup and settings sync, so you can sign in on another computer
+- Works with the public username directory out of the box, or with your own server
+- Talks to phones too: see [wire for Android](https://github.com/dork40/wire-android)
 
-From ordinary Command Prompt (`cmd.exe`), use this Windows-built-in command
-instead:
+## Install
 
-```cmd
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/dork40/wire/main/install-wire.ps1 | iex"
-```
+One command installs wire 1.7.0 with voice and screen sharing, and runs again to update.
 
-On Linux (Ubuntu, Fedora, or Arch), use:
+**Linux** (Arch, Ubuntu/Debian, Fedora):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dork40/wire/main/install-wire.sh | sh
 ```
 
-The installer adds Wire as the `wire` terminal command and installs its normal
-chat/voice/file dependencies. Chat, encrypted file transfers, groups, friends,
-and encrypted identity recovery are supported on Linux. X11 screen capture may
-work through MSS; Wayland screen capture is deliberately unavailable until a
-PipeWire/XDG Desktop Portal backend is implemented and tested.
+**Windows** (PowerShell):
 
-`wire` is a command-line encrypted chat with usernames and rooms.
-New installs automatically connect to the Wire username directory at
-`wirecmd.ddns.net`; no IP address or server command is needed for normal use.
-
-## What's new in Wire 1.6.0
-
-- Fully peer-to-peer. Chat, images, files, video, voice and screen share go
-  directly between the two computers over WebRTC (STUN finds the path). The
-  server only introduces people and passes the connection setup along.
-- If no direct path exists, Wire falls back to a TURN relay and tells you; the
-  relay only carries encrypted DTLS traffic.
-- Wire's own end-to-end encryption still runs on top of WebRTC's.
-- Files move in 128 KiB chunks, each hash-checked, with a final SHA-256 check.
-  An interrupted download continues with `/file resume <code>`.
-- Large images are sent as WebP when that is smaller; `/send --original <path>`
-  sends the file untouched. Videos are never re-encoded.
-- Groups are a mesh: each member gets their own encrypted copy directly.
-- Breaking: Wire 1.6.0 cannot talk to 1.4.x/1.5.x, and 1.6 servers refuse
-  older clients. Everyone needs to `/update`.
-
-## What's new in Wire 1.5.0
-
-- Direct rooms now use a fresh X25519 key for every connection, signed with
-  your Ed25519 identity, on top of the long-term key. Once the connection
-  closes that key is gone, so a stolen identity key cannot decrypt recorded
-  direct-room traffic, and packets from one connection are rejected in any other.
-- `/safety <name>` shows a safety number that you and a friend both see the
-  same. Compare it in person or on a call to rule out someone in the middle.
-- Talking to someone on an older Wire still works; Wire tells you that
-  connection has no forward secrecy.
-- Dependency updates (cryptography 51, aiortc 1.17, mss 10.2 and others).
-
-## Private self-hosted server
-
-The `truenas-app` folder is a TrueNAS Community Apps catalog definition with
-local-only defaults, persistent state, backups, and a clickable status web UI.
-Its install form can also enable a hardened authenticated Coturn relay without
-copying a permanent TURN secret into the client.
-After installing it, point each Wire client at the NAS:
-
-```text
-/private 192.168.1.50
+```powershell
+irm https://raw.githubusercontent.com/dork40/wire/main/install-wire.ps1 | iex
 ```
 
-Use the NAS Tailscale IP or MagicDNS name instead for private remote access.
-Nothing is automatically opened on the router. `/public` switches the client
-back to Wire's public directory. Private servers use a separate username and
-recovery namespace, and Wire pins each server identity independently.
+Like to read a script before running it? [install-wire.sh](install-wire.sh) and
+[install-wire.ps1](install-wire.ps1) are short and commented.
 
-In-app updates verify an Ed25519-signed release manifest before installing the
-exact authorized Git commit. A changed version, commit, or signature is rejected;
-the release signing key is kept outside the repository.
+They install Python 3.11+ and [pipx](https://pipx.pypa.io/) if needed (plus PortAudio and the
+audio/screen-capture helpers on Linux), then put wire in its own environment as the `wire`
+command. Your account and settings are kept when you update.
 
-## Start
+Other ways:
 
-Open Command Prompt and run:
+- From plain Command Prompt:
+  `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/dork40/wire/main/install-wire.ps1 | iex"`
+- With pipx yourself: `pipx install https://github.com/dork40/wire/archive/refs/heads/main.zip`
+  (on Linux, also install PortAudio: `libportaudio2` or `portaudio`)
 
-```cmd
+## Getting started
+
+```text
 wire
+signup kai          create an account (pick your own name)
+login kai           sign in next time
+open sam            ask sam to open a room
+accept kai          (sam) accept the request
 ```
 
-Wire connects to the shared Wire directory at `wirecmd.ddns.net` by default.
-Create an account with `signup kai`, then sign in using `login kai`. A local
-directory is only started for development when `WIRE_LOCAL_DIRECTORY=1` is set.
-It checks for a newer release in the background at startup; use `/update` to
-show the result manually.
+Once the room opens, everything you type is sent as a message. `/help` lists commands grouped
+by topic, and `help <command>` explains one. `/leave` and `/exit` get you out. `/update` checks
+for a new version, and `wire --version` shows the one you have.
 
-Every version tag publishes a GitHub release automatically. Client tags use
-`vX.Y.Z`, directory-server tags use `server-vX.Y.Z`, and TrueNAS package tags
-use `truenas-vX.Y.Z`. The release job refuses tags that do not match the
-version stored in the corresponding source, and each release includes update
-instructions plus a generated list of changes.
+By default wire connects to the public directory at `wirecmd.ddns.net`, so there's nothing to
+configure.
 
-Wire v1.4.70 requires directory server v1.4.22 or newer for authenticated TLS;
-server v1.4.35 is recommended for encrypted multi-device sync, server status,
-automatic verified state backups, and the hardened TrueNAS containers. The
-authenticated web dashboard verifies the newest backup checksum and probes the
-local TURN listener instead of merely reporting that those services were configured.
-Keep the server state volume because it contains the pinned server key.
+## Privacy & security
 
-## Commands
-
-```text
-open <username>                   ask that user to open a room
-accept <username>                 accept their room request
-```
-
-When the other person accepts, a room opens automatically. Type normally; every line is sent as a message. Use `/help`, `/leave`, and `/exit` while in a room.
-
-File transfers use end-to-end encryption, bounded relay chunks, and SHA-256
-verification. The recipient must be online while a transfer is active.
-
-During a screen share, `/share stats` shows measured capture, encode, receive,
-bitrate, packet-loss, and RTT data. `/share stop` tells the other Wire client to
-close the viewer as well. Wire uses STUN to discover public candidates for direct
-internet sharing while keeping media encrypted with DTLS-SRTP. Hosts can configure
-their own TURN relay with `WIRE_TURN_URL`, `WIRE_TURN_USERNAME`, and
-`WIRE_TURN_CREDENTIAL` when direct UDP cannot connect.
-
-Screen-share SDP and ICE signaling travels inside the room's end-to-end
-encrypted control channel. The directory only relays ciphertext.
-Windows probes and uses working H.264 NVENC, AMF, or QSV encoders when available,
-then falls back to software x264. DXGI capture automatically falls back to MSS
-if desktop duplication stops producing frames.
-
-`/setting` can share either a monitor or one visible application window. Window
-capture prefers isolated Windows.Graphics.Capture and safely falls back to a
-DXGI crop of that window; neither path silently exposes the full monitor. The System
-audio setting captures the selected default Windows output through WASAPI
-loopback and sends 48 kHz stereo audio in the same DTLS-SRTP WebRTC session.
-On Windows, the separate viewer process presents frames through an accelerated
-Direct3D 11 streaming texture with vsync; press F11 or Alt+Enter to toggle
-fullscreen. Unsupported graphics/RDP environments retain the Tk fallback.
-
-The directory address is saved after `server <host> [port]` is used once. In a normal release, the official directory address would be built in, so chat users never need to enter an IP address.
-
-## Security and current scope
-
-Passwords are never stored in plaintext. They derive a local key that encrypts
-the X25519 and Ed25519 private identities on disk. Wire does not store a copy of
-that derived key. New accounts use scrypt with OWASP-equivalent parameters.
-Messages use X25519, HKDF-SHA256, and AES-256-GCM, with a per-connection
-ephemeral X25519 key (forward secrecy) in every room.
-
-The directory stores public identity keys and relays connection setup only.
-Directory traffic uses TLS with trust-on-first-use key pinning. Peer identity
-records and direct handshakes are signed, and peer identities are pinned after
-first contact. If Wire reports that a directory or peer identity changed, stop
-and verify the fingerprints rather than bypassing the warning.
+- **Messages, files, voice and screen shares go directly between the two computers** over
+  WebRTC (DTLS), with wire's own end-to-end encryption on top: X25519 key exchange,
+  HKDF-SHA256 and AES-256-GCM.
+- **Forward secrecy.** Every connection uses a fresh X25519 key signed by your Ed25519
+  identity. When the connection ends, that key is gone.
+- **Your keys stay on your computer.** Your password is never stored; it derives (with scrypt)
+  the key that encrypts your private identity on disk. Local message history is encrypted too.
+- **Check who you're talking to.** `/safety <name>` shows a safety number you and your friend
+  can compare in person or on a call. Peer and directory identities are pinned after first
+  contact, and wire tells you if one ever changes.
+- **Signed updates.** In-app updates only install a release whose manifest is signed with the
+  wire release key (Ed25519). The public key is built into `wire.py`.
 
 ## What the server sees
 
@@ -174,3 +91,38 @@ with Wire's own AES-256-GCM encryption on top using keys only the two people
 have. It stores no messages and has no offline queue, so a message reaches
 someone only while they are online. When no direct path exists, a TURN
 relay forwards DTLS records it cannot decrypt.
+
+## Run your own server
+
+You can host the directory yourself, for example on a home NAS:
+
+- `truenas-app/` is a TrueNAS app with local-only defaults, persistent state, backups, a status
+  page and an optional TURN relay.
+- `compose.yaml` runs the same setup with plain Docker Compose.
+
+Then point each client at it with `/private <server address>` (a LAN or Tailscale address works
+fine). `/public` switches back to the public directory. Nothing is opened on your router
+unless you do it yourself.
+
+## Requirements
+
+- Python 3.11+
+- Linux or Windows
+- Screen sharing works on Windows and on Linux (X11 and Wayland).
+- wire 1.7 talks to 1.6 and newer clients and servers (and wire for Android). If a friend can't connect, have both of you run
+  `/update`.
+
+## FAQ
+
+**Do both people need to be online?** Yes. Nothing is stored on the server, so messages and
+files are delivered while both of you are connected.
+
+**It says a direct connection wasn't possible.** Some networks block peer-to-peer traffic.
+wire then uses a TURN relay, which only passes along encrypted data. Self-hosters can set
+`WIRE_TURN_URL`, `WIRE_TURN_USERNAME` and `WIRE_TURN_CREDENTIAL`.
+
+**wire says an identity changed.** Compare safety numbers with that person before carrying on.
+
+## License
+
+No license file has been added yet.
