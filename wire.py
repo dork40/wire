@@ -3703,7 +3703,10 @@ HELP = render_help()
 
 def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-V"):
-        print(f"wire {wire_version()}")
+        print(wire_version())
+        return
+    if len(sys.argv) > 1 and sys.argv[1] in ("--help", "-h"):
+        print(render_help(" ".join(sys.argv[2:])))
         return
     enable_terminal_color()
     if local_directory_requested():
