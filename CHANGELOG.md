@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.8.0
+
+- Voice: Opus 48 kHz (32-64 kbps, adapts to reported loss/jitter/RTT) with
+  in-band FEC and DTX, replacing 768 kbps raw PCM. libopus comes from the PyAV
+  wheel aiortc already installs: no new dependency. Older clients still get PCM.
+- Adaptive jitter buffer (20 ms on a clean LAN, grows with jitter, shrinks
+  back), FEC recovery and Opus packet-loss concealment.
+- Group voice: `/call ann bob` builds a mesh; audio is mixed on the receiver
+  with a soft limiter and per-person volume (`/voice volume ann 150`).
+- Speaking indicator in the status line; WebRTC APM speech probability + an
+  energy gate drive voice activity (always-on mode only sends while speaking).
+- `/voice mute|deafen|ptt <key>|devices|input <n>|output <n>|stats`.
+- Headset unplug/replug: streams reopen on the default device automatically.
+- Echo cancelling uses what was actually played; DSP/encoding runs on a
+  below-normal-priority thread, only the sound-card callbacks are real-time.
+- `scripts/voice_loopback.py`, `voice_realtime.py`, `voice_netem.sh` measure
+  latency (click track) and PESQ under simulated or tc-netem loss/jitter.
+
 ## Unreleased
 
 - Screen share: automatic quality (default, `/share --quality auto`) picks

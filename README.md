@@ -15,7 +15,7 @@ Encrypted chat for the terminal: usernames, rooms, groups, file transfer, voice 
 
 ## Install
 
-One command installs wire 1.7.0 with voice and screen sharing, and runs again to update.
+One command installs wire 1.8.0 with voice and screen sharing, and runs again to update.
 
 **Linux** (Arch, Ubuntu/Debian, Fedora):
 
