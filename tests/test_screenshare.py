@@ -2,7 +2,7 @@ import json
 import unittest
 
 import wire
-from wire_webrtc import AdaptiveBitrate, h264_encoder_candidates, parse_hyprland_clients, scaled_size, select_h264_encoder
+from wire_webrtc import QualityLadder, AdaptiveBitrate, capture_overloaded, h264_encoder_candidates, interval_loss, parse_hyprland_clients, scaled_size, select_h264_encoder
 
 
 class EncoderSelectionTests(unittest.TestCase):
@@ -106,3 +106,101 @@ class HelpTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ShareAdaptationNoiseTests(unittest.TestCase):
+    def test_static_desktop_loss_sample_is_ignored(self):
+        self.assertEqual(interval_loss(3, 10, 0.3), 0.0)
+        self.assertAlmostEqual(interval_loss(30, 300, 0.0), 0.1)
+
+    def test_sustainable_1080p60_capture_is_not_overloaded(self):
+        self.assertFalse(capture_overloaded(11.6, 59.9, 60))
+        self.assertTrue(capture_overloaded(25.0, 38.0, 60))
+
+
+class ShareViewerBackendTests(unittest.TestCase):
+    def test_accept_refuses_when_no_viewer_toolkit(self):
+        from unittest import mock
+        app = wire.Wire.__new__(wire.Wire)
+        app.pending_shares = {"abc123": {"from": "bob", "offer": {"id": "abc123"}}}
+        with mock.patch.object(wire, "screen_viewer_backend", return_value=None):
+            with self.assertRaisesRegex(ValueError, "pygame-ce"):
+                app.answer_share_offer("abc123", True)
+        self.assertIn("abc123", app.pending_shares)
+
+
+class QualityLadderTests(unittest.TestCase):
+    def test_initial_level_follows_bandwidth_and_encoder(self):
+        self.assertEqual(QualityLadder().initial(30_000_000, True)[:3], (2560, 1440, 60))
+        self.assertEqual(QualityLadder().initial(30_000_000, False)[:3], (1920, 1080, 60))
+        self.assertEqual(QualityLadder().initial(7_000_000, True)[:3], (1600, 900, 30))
+        self.assertEqual(QualityLadder().initial(100_000, True)[:3], (960, 540, 30))
+        # A slow software encoder (20 ms per 720p frame) cannot do 1080p60.
+        self.assertEqual(QualityLadder().initial(30_000_000, False, encode_ms=20)[:3], (1280, 720, 30))
+
+    def test_caps_to_source_size(self):
+        ladder = QualityLadder(1920, 1080)
+        self.assertEqual(ladder.initial(50_000_000, True)[:3], (1920, 1080, 60))
+
+    def test_steps_down_on_sustained_trouble_only(self):
+        ladder = QualityLadder()
+        ladder.initial(20_000_000, True)
+        self.assertEqual(ladder.label, "1080p60")
+        self.assertIsNone(ladder.update(loss=0.2))
+        self.assertIsNone(ladder.update())  # one bad second is not sustained
+        self.assertIsNone(ladder.update(encode_overrun=True))
+        self.assertEqual(ladder.update(congested=True)[:3], (1920, 1080, 30))
+        self.assertEqual(ladder.label, "1080p30")
+
+    def test_steps_up_after_stable_period_with_headroom(self):
+        ladder = QualityLadder()
+        ladder.initial(9_000_000, True)
+        self.assertEqual(ladder.label, "1080p30")
+        for _ in range(QualityLadder.UP_AFTER - 1):
+            self.assertIsNone(ladder.update(bitrate_bps=20_000_000))
+        self.assertEqual(ladder.update(bitrate_bps=20_000_000)[:3], (1920, 1080, 60))
+        for _ in range(QualityLadder.UP_AFTER):
+            ladder.update(bitrate_bps=16_000_000)  # not enough for 1440p60
+        self.assertEqual(ladder.label, "1080p60")
+
+
+class ShareOptionTests(unittest.TestCase):
+    def test_quality_and_resolution_options(self):
+        self.assertEqual(wire.parse_share_options("--quality auto"), {"quality": "auto"})
+        self.assertEqual(wire.parse_share_options("--res 1080p --fps 60"), {"res": (1920, 1080), "fps": 60})
+        self.assertEqual(wire.parse_share_options("--res 2560x1440")["res"], (2560, 1440))
+        with self.assertRaises(ValueError):
+            wire.parse_share_options("--quality best")
+
+    def test_failed_step_up_backs_off_instead_of_pumping(self):
+        ladder = QualityLadder()
+        ladder.initial(9_000_000, True)
+        changes = 0
+        for second in range(200):
+            # 1080p60 overruns the encoder; 1080p30 is fine.
+            overrun = ladder.label == "1080p60"
+            if ladder.update(encode_overrun=overrun, bitrate_bps=20_000_000):
+                changes += 1
+        self.assertLessEqual(changes, 8)
+
+
+class ScreenTrackPacingTests(unittest.TestCase):
+    def test_jittered_60fps_capture_is_not_decimated(self):
+        import random
+        from wire_webrtc import next_send_time
+        rng = random.Random(1)
+        interval = 1 / 60
+        arrivals = [i * interval + rng.uniform(0, 0.006) for i in range(600)]
+        sent, next_at, index = 0, 0.0, 0
+        now = 0.0
+        while index < len(arrivals):
+            # The track polls every 2 ms and takes the newest frame.
+            now = max(now + 0.002, next_at)
+            newest = None
+            while index < len(arrivals) and arrivals[index] <= now:
+                newest = index
+                index += 1
+            if newest is not None:
+                sent += 1
+                next_at = next_send_time(now, interval)
+        self.assertGreater(sent / len(arrivals), 0.95)

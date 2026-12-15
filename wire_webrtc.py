@@ -4,7 +4,7 @@ Windows uses Windows.Graphics.Capture for application windows, prefers DXGI for
 monitors, and falls back to MSS. Capture/encode/transport remain isolated so a
 future Linux PipeWire backend can replace only LatestFrameCapture.
 """
-import asyncio, ctypes, json, logging, multiprocessing, os, platform, queue, shutil, subprocess, threading, time, warnings
+import asyncio, ctypes, glob, json, logging, multiprocessing, os, platform, queue, shutil, subprocess, threading, time, warnings
 from multiprocessing import shared_memory
 from fractions import Fraction
 import av
@@ -16,6 +16,10 @@ from aiortc.rtcrtpsender import RTCRtpSender
 from av import VideoFrame
 from av import AudioFrame
 from av.audio.resampler import AudioResampler
+try:
+    from av.codec.hwaccel import HWAccel
+except ImportError:  # PyAV < 14 has no hardware encode contexts
+    HWAccel = None
 from av.video.reformatter import Interpolation, VideoReformatter
 
 try:
@@ -163,10 +167,15 @@ def _configure_h264_context(name, width, height, bitrate, fps=None):
     quickly, and each vendor's low-latency rate control.
     """
     fps = int(fps or _SHARE_FPS)
-    codec = av.CodecContext.create(name, "w")
+    if name == "h264_vaapi":
+        # VAAPI only encodes GPU surfaces; PyAV's hwaccel context uploads the
+        # NV12 frames for us. Without it avcodec_open2 fails with EINVAL.
+        codec = av.CodecContext.create(name, "w", hwaccel=HWAccel("vaapi", device=vaapi_render_node()))
+    else:
+        codec = av.CodecContext.create(name, "w")
     codec.width, codec.height = width, height
     codec.bit_rate = bitrate
-    codec.pix_fmt = "yuv420p"
+    codec.pix_fmt = "nv12" if name == "h264_vaapi" else "yuv420p"
     codec.framerate = Fraction(fps, 1)
     codec.time_base = Fraction(1, fps)
     codec.gop_size = max(15, fps * 2)
@@ -180,10 +189,31 @@ def _configure_h264_context(name, width, height, bitrate, fps=None):
     elif name == "h264_vaapi":
         codec.options = {"rc_mode": "CBR", "bf": "0"}
     else:
-        codec.options = {"level": "42", "tune": "zerolatency", "preset": "veryfast", "bframes": "0",
-                         "keyint": str(max(15, fps * 2)), "rc-lookahead": "0", "sliced-threads": "1"}
+        # bframes/keyint/sliced-threads are x264 settings, not FFmpeg
+        # AVOptions: passed directly they were silently ignored.
+        codec.options = {"level": "42", "tune": "zerolatency", "preset": "veryfast", "rc-lookahead": "0",
+                         "x264-params": f"bframes=0:keyint={max(15, fps * 2)}:sliced-threads=1"}
     codec.profile = "Baseline"
     return codec
+
+
+def vaapi_render_node():
+    """DRM render node for VAAPI: $WIRE_VAAPI_DEVICE, else the first one present."""
+    chosen = os.environ.get("WIRE_VAAPI_DEVICE")
+    if chosen:
+        return chosen
+    nodes = sorted(glob.glob("/dev/dri/renderD*"))
+    return nodes[0] if nodes else "/dev/dri/renderD128"
+
+
+def encoder_input(name, frame):
+    """VAAPI takes NV12; every other encoder here takes the capture's yuv420p."""
+    if name != "h264_vaapi" or frame.format.name == "nv12":
+        return frame
+    converted = frame.reformat(format="nv12")
+    converted.pts, converted.time_base = frame.pts, frame.time_base
+    converted.pict_type = frame.pict_type  # keep forced keyframes (PLI)
+    return converted
 
 
 def _probe_encoder(name):
@@ -193,7 +223,7 @@ def _probe_encoder(name):
     for index in range(3):
         frame = VideoFrame(640, 360, "yuv420p")
         frame.pts, frame.time_base = index * 3_000, Fraction(1, 90_000)
-        packets.extend(codec.encode(frame))
+        packets.extend(codec.encode(encoder_input(name, frame)))
     packets.extend(codec.encode(None))
     return bool(packets)
 
@@ -228,7 +258,7 @@ def _wire_h264_encode_frame(self, frame, force_keyframe):
         self.codec = _configure_h264_context("libx264", frame.width, frame.height, self.target_bitrate)
     began = time.monotonic()
     try:
-        data = b"".join(bytes(packet) for packet in self.codec.encode(frame))
+        data = b"".join(bytes(packet) for packet in self.codec.encode(encoder_input(self.codec.name, frame)))
     except av.FFmpegError:
         # A driver can disappear or reject a resolution after the initial
         # probe. Keep the share alive by switching to aiortc's x264 path.
@@ -325,6 +355,7 @@ class AdaptiveBitrate:
         self.level = 0
         self.low = self.high = 0
         self.base_rtt = None
+        self.congested = False
 
     @property
     def scale(self):
@@ -337,6 +368,7 @@ class AdaptiveBitrate:
             self.base_rtt = rtt_ms if self.base_rtt is None else min(self.base_rtt * 1.01, rtt_ms)
             # A queue building up in the router shows as rising RTT before loss.
             congested = rtt_ms > self.base_rtt * 2 + 40
+        self.congested = congested
         if loss > 0.10:
             self.bitrate *= 1 - 0.5 * loss
         elif loss > 0.02 or congested:
@@ -359,6 +391,120 @@ class AdaptiveBitrate:
             self.level -= 1
             self.high = 0
         return self.bitrate, self.scale
+
+
+# Fewer packets than this in a one-second report window (a static desktop
+# sends a few small delta frames) make the loss fraction pure noise: three lost
+# packets out of ten looked like 30% loss and shrank a LAN share to 720x404.
+_MIN_LOSS_SAMPLE_PACKETS = 60
+
+
+def interval_loss(lost_delta, sent_delta, reported_fraction=0.0):
+    """Loss fraction for one report interval, ignoring statistically tiny samples."""
+    if not sent_delta or sent_delta < _MIN_LOSS_SAMPLE_PACKETS:
+        return 0.0
+    return max(float(reported_fraction or 0), max(0, lost_delta) / sent_delta)
+
+
+def capture_overloaded(capture_ms, capture_rate, target_fps):
+    """True only when capture cannot keep up with the requested frame rate.
+
+    Capture and conversion run on their own thread, so 11-12 ms per 1080p60
+    frame (well inside the 16.7 ms budget) is sustainable; the old 75%
+    threshold dropped a 60 fps share to 720p30 on an RTX 4080 PC.
+    """
+    return capture_ms > 1000 / target_fps and capture_rate < target_fps * 0.9
+
+
+# Automatic quality ladder, best first: (width, height, fps, bitrate it needs).
+QUALITY_LADDER = (
+    (2560, 1440, 60, 25_000_000),
+    (1920, 1080, 60, 15_000_000),
+    (1920, 1080, 30, 9_000_000),
+    (1600, 900, 30, 6_000_000),
+    (1280, 720, 30, 4_000_000),
+    (960, 540, 30, 2_000_000),
+)
+
+
+def quality_label(width, height, fps):
+    return f"{height}p{fps}"
+
+
+class QualityLadder:
+    """Pick and keep adjusting the best resolution/fps for the link and machine.
+
+    The start level comes from a short probe (bandwidth estimate and whether
+    a hardware encoder works); afterwards one call per second steps down on
+    sustained loss, queueing delay or encoder overrun, and back up only
+    after a long clean period so the picture doesn't pump.
+    """
+    DOWN_AFTER = 2
+    UP_AFTER = 10
+
+    def __init__(self, max_width=2560, max_height=1440, max_fps=60, levels=QUALITY_LADDER):
+        allowed = [level for level in levels if level[0] <= max_width and level[1] <= max_height and level[2] <= max_fps]
+        self.levels = allowed or [levels[-1]]
+        self.index = 0
+        self.bad = self.good = 0
+        self.up_after = self.UP_AFTER
+        self.since_up = None  # intervals since the last step up
+
+    @property
+    def level(self):
+        return self.levels[self.index]
+
+    @property
+    def label(self):
+        return quality_label(*self.level[:3])
+
+    def initial(self, bandwidth_bps, hardware, encode_ms=None):
+        """Highest level the link can carry and the encoder can keep up with."""
+        for index, (width, height, fps, need) in enumerate(self.levels):
+            if bandwidth_bps is not None and need > bandwidth_bps:
+                continue
+            # Software x264 tops out around 1080p60 on a modern laptop CPU.
+            if not hardware and width * height > 1920 * 1080:
+                continue
+            if encode_ms is not None and encode_ms * (width * height) / (1280 * 720) > 1000 / fps * 0.8:
+                continue
+            self.index = index
+            break
+        else:
+            self.index = len(self.levels) - 1
+        self.bad = self.good = 0
+        return self.level
+
+    def update(self, loss=0.0, congested=False, encode_overrun=False, bitrate_bps=None):
+        """Feed one interval; returns the new level when it changes, else None."""
+        if self.since_up is not None:
+            self.since_up += 1
+        need = self.level[3]
+        starved = bitrate_bps is not None and bitrate_bps < need * 0.6
+        if loss > 0.05 or congested or encode_overrun or starved:
+            self.bad += 1
+            self.good = 0
+        else:
+            self.bad = 0
+            self.good += 1
+        if self.bad >= self.DOWN_AFTER and self.index < len(self.levels) - 1:
+            # Falling straight back after a step up means the upper level is
+            # not sustainable: wait twice as long before trying it again.
+            if self.since_up is not None and self.since_up <= self.up_after:
+                self.up_after = min(self.up_after * 2, 160)
+            self.since_up = None
+            self.index += 1
+            self.bad = self.good = 0
+            return self.level
+        if self.good >= self.up_after and self.index > 0:
+            up_need = self.levels[self.index - 1][3]
+            if bitrate_bps is None or bitrate_bps >= up_need * 0.9:
+                self.since_up = 0
+                self.index -= 1
+                self.bad = self.good = 0
+                return self.level
+            self.good = 0
+        return None
 
 
 def scaled_size(width, height, scale):
@@ -724,7 +870,8 @@ class LatestFrameCapture:
             elif monitors:
                 index = min(max(1, self.monitor_index), len(monitors)) - 1
                 command[1:1] = ["-o", str(monitors[index].get("name"))]
-            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+            process = subprocess.Popen(["nice", "-n", "5", *command] if shutil.which("nice") else command,
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
             size = width * height * 4
             buffer = bytearray(size)
             view = memoryview(buffer)
@@ -748,6 +895,7 @@ class LatestFrameCapture:
                 except subprocess.TimeoutExpired: process.kill()
 
     def _run(self):
+        lower_current_thread_priority()
         if os.name != "nt" and wayland_capture_available():
             try:
                 self._run_wayland()
@@ -844,6 +992,30 @@ class ShareStats:
             }
 
 
+def lower_current_thread_priority():
+    """Run share capture below normal priority so the sharer's game stays smooth."""
+    try:
+        if os.name == "nt":
+            kernel32 = ctypes.windll.kernel32
+            kernel32.SetThreadPriority(kernel32.GetCurrentThread(), -1)  # THREAD_PRIORITY_BELOW_NORMAL
+        elif hasattr(os, "setpriority"):
+            # On Linux a thread id is a valid PRIO_PROCESS target.
+            os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 5)
+    except (OSError, AttributeError):
+        pass
+
+
+def next_send_time(taken_at, interval):
+    """Earliest time ScreenTrack may take the next captured frame.
+
+    Capture already runs at the target rate, so this only guards against
+    bursts. Enforcing a full interval after a slightly late pick-up made two
+    captures land between picks whenever capture jittered, and silently
+    dropped ~18% of frames (60 fps capture, 49 fps sent).
+    """
+    return taken_at + interval * 0.75
+
+
 class ScreenTrack(VideoStreamTrack):
     kind = "video"
     def __init__(self, capture):
@@ -864,14 +1036,14 @@ class ScreenTrack(VideoStreamTrack):
             began = time.monotonic()
             item = self.capture.latest()
             if item is None or item[1] == self.last_sequence:
-                await asyncio.sleep(min(0.005, interval))
+                await asyncio.sleep(min(0.002, interval))
                 continue
             frame, sequence = item
             self.last_sequence = sequence
             captured_at = getattr(self.capture, "captured_at", 0)
             if captured_at:
                 self.capture.stats.record_age(time.monotonic() - captured_at)
-            self.next_frame_at = max(self.next_frame_at + interval, time.monotonic())
+            self.next_frame_at = next_send_time(time.monotonic(), interval)
             # RTP timestamps must be a small, monotonic media timeline. Using
             # Unix wall-clock values made FFmpeg/WebRTC pace some shares at a
             # few FPS despite capture and encode being fast enough.
@@ -1098,7 +1270,17 @@ class WebRTCShare:
         self.loop = asyncio.new_event_loop(); self.pc = None; self.capture = None; self.audio_capture = None
         self.stats = ShareStats()
         self.audio_frames = 0
+        if self.adaptive:
+            # Start high and let loss/RTT pull the rate down: aiortc's REMB
+            # estimate ramps far too slowly to find a LAN's capacity itself.
+            self.target_bitrate = max(self.target_bitrate, 20_000_000)
         self.rate = AdaptiveBitrate(self.target_bitrate)
+        # The "auto" profile hands resolution and fps to the quality ladder.
+        self.ladder = QualityLadder(max(width, 1920), max(height, 1080), 60) if self.adaptive else None
+        if self.ladder:
+            hardware = probe_h264_hardware() if self.hardware_requested else None
+            self.width, self.height, self.fps, _ = self.ladder.initial(self.target_bitrate, bool(hardware))
+            self.adaptation = f"auto: {self.ladder.label}"
         self.network = {}
         self.closed = threading.Event(); self.close_lock = threading.Lock()
         self.thread = threading.Thread(target=self._run, daemon=True); self.thread.start()
@@ -1197,8 +1379,6 @@ class WebRTCShare:
     async def remote(self, answer):
         await self.pc.setRemoteDescription(RTCSessionDescription(answer["sdp"], answer["type"]))
         asyncio.create_task(self._apply_encoder_bitrate())
-        if self.adaptive:
-            asyncio.create_task(self._adapt_quality())
         asyncio.create_task(self._adapt_network())
 
     async def _adapt_network(self):
@@ -1231,21 +1411,46 @@ class WebRTCShare:
                     sent = getattr(entry, "packetsSent", 0) or 0
             fraction = 0.0
             if loss:
-                fraction = loss[1]
-                if last_lost is not None and sent and last_sent is not None and sent > last_sent:
-                    fraction = max(fraction, (loss[0] - last_lost) / (sent - last_sent))
+                if last_lost is not None and sent and last_sent is not None:
+                    fraction = interval_loss(loss[0] - last_lost, sent - last_sent, loss[1])
                 last_lost = loss[0]
             last_sent = sent
             bitrate, scale = self.rate.update(fraction, rtt, estimate)
             set_encoder_bitrate(encoder, bitrate)
             applied = encoder.target_bitrate
             self.network = {"loss": fraction, "rtt_ms": rtt, "bitrate": bitrate, "scale": scale}
+            if self.ladder:
+                self._step_ladder(fraction, bitrate)
+                continue
             width, height = scaled_size(base_width, base_height, scale)
             if (width, height) != (self.capture.width, self.capture.height) and not self.adaptation.endswith("cpu"):
                 self.capture.set_quality(width, height, self.capture.fps)
                 self.width, self.height = width, height
                 self.adaptation = f"{width}x{height}@{self.capture.fps} network"
                 self.on_state(f"network quality adjusted to {width}x{height}, {bitrate / 1_000_000:.1f} Mbps")
+
+    def _step_ladder(self, loss, bitrate):
+        """One automatic-quality step from this second's network and encoder stats."""
+        # The first seconds after connecting have no steady send rate yet and
+        # used to read as encoder overrun, dropping every share to 1080p30.
+        self._ladder_warmup = getattr(self, "_ladder_warmup", 0) + 1
+        with self.stats.lock:
+            captured, sent = self.stats.capture_frames, self.stats.sent_frames
+        previous = getattr(self, "_ladder_counts", (captured, sent))
+        self._ladder_counts = (captured, sent)
+        capture_rate, send_rate = captured - previous[0], sent - previous[1]
+        target = self.capture.fps
+        # Encoder overrun: frames arrive but the encoder can't send them in time.
+        overrun = capture_rate >= target * 0.75 and send_rate < target * 0.70
+        if self._ladder_warmup <= 3:
+            return
+        level = self.ladder.update(loss, self.rate.congested, overrun, bitrate)
+        if level:
+            width, height, fps, _ = level
+            self.capture.set_quality(width, height, fps)
+            self.width, self.height, self.fps = width, height, fps
+            self.adaptation = f"auto: {self.ladder.label}"
+            self.on_state(f"automatic quality: {self.ladder.label}")
 
     async def _adapt_quality(self):
         """Lower an unsustainable automatic profile without reacting to a static desktop."""
@@ -1262,7 +1467,7 @@ class WebRTCShare:
             target = self.capture.fps
             # Low frame counts with cheap capture generally mean the desktop
             # is static, not that the machine is overloaded.
-            overloaded = capture_ms > (1000 / target) * 0.75
+            overloaded = capture_overloaded(capture_ms, capture_rate, target)
             encoder_slow = capture_rate >= target * 0.75 and send_rate < target * 0.70
             slow_intervals = slow_intervals + 1 if overloaded or encoder_slow else 0
             if slow_intervals < 2:

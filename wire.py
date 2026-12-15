@@ -658,9 +658,22 @@ def read_menu_key() -> str:
         termios.tcsetattr(descriptor, termios.TCSADRAIN, original)
 
 
+def screen_viewer_backend() -> Optional[str]:
+    """Name the window toolkit the share viewer will use, or None if there is none.
+
+    SDL (pygame-ce) renders on Windows, X11 and Wayland; Tk is the fallback.
+    Without either the viewer used to exit silently, which closed every
+    accepted share at once while audio kept playing.
+    """
+    import importlib.util
+    if importlib.util.find_spec("pygame") is not None:
+        return "pygame"
+    return "tk" if tk is not None and ImageTk is not None else None
+
+
 def screen_viewer_process(frames: object, title: str, stop: object) -> None:
     """Render in an isolated process so the terminal remains responsive."""
-    if os.name == "nt":
+    if screen_viewer_backend() == "pygame":
         try:
             os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "1"
             import pygame
@@ -716,6 +729,7 @@ def screen_viewer_process(frames: object, title: str, stop: object) -> None:
             pass
     # Tk owns its interpreter in this process; never create it on a worker thread.
     if tk is None or ImageTk is None:
+        print("wire: no screen-share viewer: install pygame-ce or Tk", file=sys.stderr)
         return
     root = tk.Tk(); root.title(title)
     label = tk.Label(root, text="Connecting encrypted WebRTC video...", bg="black", fg="white"); label.pack()
@@ -737,6 +751,9 @@ def screen_viewer_process(frames: object, title: str, stop: object) -> None:
             label.configure(image=shown, text=""); label.image = shown
         root.after(15, draw)
     root.protocol("WM_DELETE_WINDOW", close); root.after(15, draw); root.mainloop()
+
+
+_DEFAULT_SCREEN_VIEWER = screen_viewer_process
 
 
 def wire_console_is_foreground() -> bool:
@@ -1264,7 +1281,8 @@ class Wire:
             if stats.get("route"):
                 line += f"; route {stats['route']} ({stats.get('candidate_types', 'unknown')})"
             if stats.get("adaptation") and stats["adaptation"] != "none":
-                line += f"; auto {stats['adaptation']}"
+                adaptation = stats["adaptation"]
+                line += f"; {adaptation}" if adaptation.startswith("auto:") else f"; auto {adaptation}"
             if "packets_lost" in stats:
                 line += f"; lost {stats['packets_lost']}"
             if "rtt_ms" in stats:
@@ -2230,8 +2248,11 @@ class Wire:
         if self.webrtc_shares:
             raise ValueError("you are already sharing a screen")
         share_id = uuid.uuid4().hex
-        resolution = STREAM_RESOLUTIONS[self.settings["stream_resolution"]]
+        resolution = options.get("res") or STREAM_RESOLUTIONS[self.settings["stream_resolution"]]
         fps = options.get("fps") or STREAM_FPS[self.settings["stream_fps"]]
+        # Automatic quality is the default; an explicit --res/--fps overrides it.
+        quality = options.get("quality") or ("manual" if "res" in options or "fps" in options
+                                             else "auto" if self.settings["stream_profile"] == "auto" else "manual")
         monitor = options.get("monitor") or self.settings["stream_monitor"]
         system_audio = options.get("audio", self.settings["stream_system_audio"])
         if "window" in options:
@@ -2248,7 +2269,7 @@ class Wire:
             window_hwnd = None  # Linux capture looks the window up by title
         if self.settings.get("stream_source") == "window" and not window_name and "monitor" not in options:
             raise ValueError("choose an application window in /setting before sharing")
-        media = WebRTCShare(lambda _: None, lambda _: None, lambda state: say(f"screen share: {state}"), *resolution, fps, monitor, self.settings["stream_codec"], STREAM_BITRATES[self.settings["stream_bitrate"]] * 1_000_000, self.settings["stream_hardware"], self.settings["stream_profile"] == "auto", system_audio, window_name, window_hwnd)
+        media = WebRTCShare(lambda _: None, lambda _: None, lambda state: say(f"screen share: {state}"), *resolution, fps, monitor, self.settings["stream_codec"], STREAM_BITRATES[self.settings["stream_bitrate"]] * 1_000_000, self.settings["stream_hardware"], quality == "auto", system_audio, window_name, window_hwnd)
         self.webrtc_shares[share_id] = media
         self.share_peers[share_id] = peer.name
         try:
@@ -2290,6 +2311,8 @@ class Wire:
         if len(matches) != 1:
             raise ValueError("no pending screen share with that code")
         share_id = matches[0]
+        if accept and screen_viewer_process is _DEFAULT_SCREEN_VIEWER and screen_viewer_backend() is None:
+            raise ValueError("cannot show screen shares: install pygame-ce (pip install pygame-ce) or Tk (e.g. pacman -S tk)")
         state = self.pending_shares.pop(share_id)
         if not accept:
             peer = self.peers.get(str(state["from"]).lower())
@@ -3502,6 +3525,15 @@ class Wire:
         say("chat closed")
 
 
+def parse_share_resolution(value: str) -> tuple:
+    """`1080p`, `1440p` or `1920x1080` -> one of STREAM_RESOLUTIONS."""
+    text = value.lower()
+    for width, height in STREAM_RESOLUTIONS:
+        if text in (f"{height}p", f"{width}x{height}"):
+            return (width, height)
+    raise ValueError("--res must be one of " + ", ".join(f"{h}p" for _, h in STREAM_RESOLUTIONS))
+
+
 def parse_share_options(text: str, windows=lambda: []) -> dict:
     """Parse `/share --fps 60 --window 2 --monitor 1 --audio` style options."""
     words = shlex.split(text) if text else []
@@ -3513,10 +3545,16 @@ def parse_share_options(text: str, windows=lambda: []) -> dict:
             options["audio"] = word == "--audio"
             index += 1
             continue
-        if word not in ("--fps", "--window", "--monitor") or index + 1 >= len(words):
-            raise ValueError("use: /share [--fps 15|24|30|60] [--window <n|title>] [--monitor <n>] [--audio|--no-audio]")
+        if word not in ("--fps", "--window", "--monitor", "--quality", "--res") or index + 1 >= len(words):
+            raise ValueError("use: /share [--quality auto|manual] [--res 720p|1080p|1440p|WxH] [--fps 15|24|30|60] [--window <n|title>] [--monitor <n>] [--audio|--no-audio]")
         value = words[index + 1]
-        if word == "--fps":
+        if word == "--quality":
+            if value.lower() not in ("auto", "manual"):
+                raise ValueError("--quality must be auto or manual")
+            options["quality"] = value.lower()
+        elif word == "--res":
+            options["res"] = parse_share_resolution(value)
+        elif word == "--fps":
             if not value.isdigit() or int(value) not in STREAM_FPS:
                 raise ValueError(f"--fps must be one of {', '.join(map(str, STREAM_FPS))}")
             options["fps"] = int(value)
@@ -3610,8 +3648,11 @@ HELP_SECTIONS = [
 HELP_DETAILS = {
     "share": """/share - share your screen with the person in the current chat
 
-  /share                         use the defaults from /settings
-  /share --fps 60                15, 24, 30 or 60 frames per second (default 30)
+  /share                         automatic quality (default; see below)
+  /share --quality auto          pick and keep adjusting the best resolution/fps
+  /share --quality manual        use the resolution/fps from /settings
+  /share --res 1080p             fixed resolution (360p-2160p or WxH); turns auto off
+  /share --fps 60                15, 24, 30 or 60 frames per second; turns auto off
   /share windows                 numbered list of windows you can share
   /share --window 3              share window number 3 from that list
   /share --window "notepad"      or any part of its title
@@ -3622,6 +3663,11 @@ HELP_DETAILS = {
   /share pause | resume | stop
 
 Options can be combined: /share --window 2 --fps 60 --audio
+Automatic quality probes the link and encoder at the start (bandwidth,
+hardware vs CPU encoder) and picks from 1440p60, 1080p60, 1080p30, 900p30,
+720p30, 540p30; it steps down on sustained loss, delay or encoder overrun and
+back up after a stable period. /share stats shows the level, e.g. auto: 1080p60.
+It follows the "auto" share profile in /settings.
 The GPU encoder (NVENC, AMF, Quick Sync or VAAPI) is used when it works,
 otherwise x264. On a weak connection the bitrate drops first, then the
 resolution, so the picture gets softer instead of freezing.

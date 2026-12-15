@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Screen share: automatic quality (default, `/share --quality auto`) picks
+  1440p60/1080p60/1080p30/900p30/720p30/540p30 from a start probe and adjusts
+  live with back-off; `--res`/`--fps` override it.
+- Fix: Linux viewer closed instantly when Tk was missing; it now uses SDL
+  (pygame-ce) on every platform and refuses to accept with a clear message
+  when no viewer toolkit exists.
+- Fix: VA-API encoding actually works (hwaccel context + NV12); install-wire.sh
+  rebuilds PyAV against system FFmpeg when the GPU supports it.
+- Fix: noisy loss samples on a static desktop and an over-eager CPU check
+  shrank LAN shares to 720x404/30 fps; send pacing dropped ~18% of frames.
+- Fix: x264 low-latency settings were silently ignored (now via x264-params).
+- Share capture runs below normal priority.
+
 ## 1.7.0
 
 - Screen share: hardware encoder selection (NVENC, AMF, QSV, VAAPI) with
