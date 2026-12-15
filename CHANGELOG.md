@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.7.0
+
+- Screen share: hardware encoder selection (NVENC, AMF, QSV, VAAPI) with
+  automatic fallback to software H.264; up to 60 fps.
+- Adaptive bitrate driven by receiver REMB estimates, without encoder rebuilds.
+- System audio: WASAPI loopback on Windows, PipeWire/Pulse monitor on Linux.
+- Real cursor drawn into the stream; share a single window; Wayland capture.
+- Latency and fps statistics during a share.
+- Help and menus regrouped by topic, aligned, with `help <command>`.
+- `wire --version` prints the version and exits.
+
 ## 1.6.0
 
 - **Breaking:** no compatibility with Wire 1.4.x/1.5.x. The directory refuses
