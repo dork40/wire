@@ -4,7 +4,7 @@ Windows uses Windows.Graphics.Capture for application windows, prefers DXGI for
 monitors, and falls back to MSS. Capture/encode/transport remain isolated so a
 future Linux PipeWire backend can replace only LatestFrameCapture.
 """
-import asyncio, ctypes, logging, multiprocessing, os, queue, threading, time, warnings
+import asyncio, ctypes, json, logging, multiprocessing, os, platform, queue, shutil, subprocess, threading, time, warnings
 from multiprocessing import shared_memory
 from fractions import Fraction
 import av
@@ -126,24 +126,76 @@ def configure_turn(value):
     return True
 
 
-def _configure_h264_context(name, width, height, bitrate):
-    """Create one low-latency H.264 context without assuming a GPU vendor."""
+# Hardware encoders are tried in this order; software x264 always remains the
+# final fallback. VAAPI only appears when the local PyAV build includes it.
+_H264_HARDWARE_ORDER = {
+    "Windows": ("h264_nvenc", "h264_amf", "h264_qsv"),
+    "Linux": ("h264_vaapi", "h264_nvenc", "h264_qsv"),
+    "Darwin": ("h264_videotoolbox",),
+}
+_SHARE_FPS = 30
+_ENCODE_MS = None
+
+
+def h264_encoder_candidates(system=None, available=None):
+    """Return hardware H.264 encoders worth probing on this platform."""
+    system = system or platform.system()
+    available = set(av.codecs_available if available is None else available)
+    return [name for name in _H264_HARDWARE_ORDER.get(system, ()) if name in available]
+
+
+def select_h264_encoder(candidates, probe):
+    """First candidate whose probe succeeds, else software libx264."""
+    for name in candidates:
+        try:
+            if probe(name):
+                return name
+        except Exception:
+            continue
+    return "libx264"
+
+
+def _configure_h264_context(name, width, height, bitrate, fps=None):
+    """Create one low-latency H.264 context without assuming a GPU vendor.
+
+    Every encoder is set up for interactive use: no B-frames (they add at
+    least one frame of delay), a two-second GOP so a lost keyframe heals
+    quickly, and each vendor's low-latency rate control.
+    """
+    fps = int(fps or _SHARE_FPS)
     codec = av.CodecContext.create(name, "w")
     codec.width, codec.height = width, height
     codec.bit_rate = bitrate
     codec.pix_fmt = "yuv420p"
-    codec.framerate = Fraction(aiortc_h264.MAX_FRAME_RATE, 1)
-    codec.time_base = Fraction(1, aiortc_h264.MAX_FRAME_RATE)
+    codec.framerate = Fraction(fps, 1)
+    codec.time_base = Fraction(1, fps)
+    codec.gop_size = max(15, fps * 2)
+    codec.max_b_frames = 0
     if name == "h264_nvenc":
-        codec.options = {"preset": "p1", "tune": "ull", "rc": "cbr", "zerolatency": "1"}
+        codec.options = {"preset": "p1", "tune": "ull", "rc": "cbr", "zerolatency": "1", "bf": "0", "delay": "0"}
     elif name == "h264_amf":
-        codec.options = {"usage": "ultralowlatency", "quality": "speed", "rc": "cbr"}
+        codec.options = {"usage": "ultralowlatency", "quality": "speed", "rc": "cbr", "bf": "0"}
     elif name == "h264_qsv":
-        codec.options = {"preset": "veryfast", "look_ahead": "0", "async_depth": "1"}
+        codec.options = {"preset": "veryfast", "look_ahead": "0", "async_depth": "1", "bf": "0"}
+    elif name == "h264_vaapi":
+        codec.options = {"rc_mode": "CBR", "bf": "0"}
     else:
-        codec.options = {"level": "42", "tune": "zerolatency"}
+        codec.options = {"level": "42", "tune": "zerolatency", "preset": "veryfast", "bframes": "0",
+                         "keyint": str(max(15, fps * 2)), "rc-lookahead": "0", "sliced-threads": "1"}
     codec.profile = "Baseline"
     return codec
+
+
+def _probe_encoder(name):
+    """Encode three real frames; some drivers only fail on the first packet."""
+    codec = _configure_h264_context(name, 640, 360, 1_000_000)
+    packets = []
+    for index in range(3):
+        frame = VideoFrame(640, 360, "yuv420p")
+        frame.pts, frame.time_base = index * 3_000, Fraction(1, 90_000)
+        packets.extend(codec.encode(frame))
+    packets.extend(codec.encode(None))
+    return bool(packets)
 
 
 def probe_h264_hardware():
@@ -153,22 +205,8 @@ def probe_h264_hardware():
         if _H264_PROBE_COMPLETE:
             return _H264_HARDWARE_ENCODER
         _H264_PROBE_COMPLETE = True
-        for name in ("h264_nvenc", "h264_amf", "h264_qsv"):
-            try:
-                # Some hardware encoders reject tiny synthetic sizes or delay
-                # their first packet, so verify with three real 640x360 frames.
-                codec = _configure_h264_context(name, 640, 360, 1_000_000)
-                packets = []
-                for index in range(3):
-                    frame = VideoFrame(640, 360, "yuv420p")
-                    frame.pts, frame.time_base = index * 3_000, Fraction(1, 90_000)
-                    packets.extend(codec.encode(frame))
-                packets.extend(codec.encode(None))
-                if packets:
-                    _H264_HARDWARE_ENCODER = name
-                    break
-            except (av.FFmpegError, ValueError):
-                continue
+        chosen = select_h264_encoder(h264_encoder_candidates(), _probe_encoder)
+        _H264_HARDWARE_ENCODER = None if chosen == "libx264" else chosen
         return _H264_HARDWARE_ENCODER
 
 
@@ -188,6 +226,7 @@ def _wire_h264_encode_frame(self, frame, force_keyframe):
             self.codec = None
     if self.codec is None:
         self.codec = _configure_h264_context("libx264", frame.width, frame.height, self.target_bitrate)
+    began = time.monotonic()
     try:
         data = b"".join(bytes(packet) for packet in self.codec.encode(frame))
     except av.FFmpegError:
@@ -195,6 +234,8 @@ def _wire_h264_encode_frame(self, frame, force_keyframe):
         # probe. Keep the share alive by switching to aiortc's x264 path.
         self.codec = _configure_h264_context("libx264", frame.width, frame.height, self.target_bitrate)
         data = b"".join(bytes(packet) for packet in self.codec.encode(frame))
+    global _ENCODE_MS
+    _ENCODE_MS = (time.monotonic() - began) * 1000 if _ENCODE_MS is None else _ENCODE_MS * 0.9 + (time.monotonic() - began) * 100
     if data:
         yield from self._split_bitstream(data)
 
@@ -202,6 +243,35 @@ def _wire_h264_encode_frame(self, frame, force_keyframe):
 # aiortc does not yet expose a public per-sender hardware encoder selector.
 # Patch only its H.264 frame hook, preserving the stock encoder as fallback.
 aiortc_h264.H264Encoder._encode_frame = _wire_h264_encode_frame
+def _h264_get_bitrate(self):
+    return getattr(self, "_wire_bitrate", None) or aiortc_h264.DEFAULT_BITRATE
+
+
+def _h264_set_bitrate(self, bitrate):
+    # aiortc pushes every REMB packet in here; a changed rate rebuilds the
+    # encoder (and forces a keyframe). Keep it as an estimate only and let
+    # WebRTCShare._adapt_network decide the real rate once per second.
+    self._wire_estimate = int(bitrate)
+
+
+aiortc_h264.H264Encoder.target_bitrate = property(_h264_get_bitrate, _h264_set_bitrate)
+
+
+def set_encoder_bitrate(encoder, bitrate):
+    if isinstance(encoder, aiortc_h264.H264Encoder):
+        encoder._wire_bitrate = max(aiortc_h264.MIN_BITRATE, min(int(bitrate), aiortc_h264.MAX_BITRATE))
+    else:
+        encoder.target_bitrate = int(bitrate)
+
+
+# aiortc clamps every encoder to 0.5-3 Mbps, which made 1080p60 targets
+# silently ineffective. The setters read these module globals at call time.
+aiortc_h264.MIN_BITRATE, aiortc_h264.MAX_BITRATE = 300_000, 50_000_000
+try:
+    import aiortc.codecs.vpx as aiortc_vpx
+    aiortc_vpx.MIN_BITRATE, aiortc_vpx.MAX_BITRATE = 300_000, 50_000_000
+except (ImportError, AttributeError):
+    pass
 
 
 def ice_configuration():
@@ -238,15 +308,209 @@ def network_diagnostics(timeout=20):
     return asyncio.run(asyncio.wait_for(probe(), timeout=timeout))
 
 
+class AdaptiveBitrate:
+    """Loss/RTT driven rate control layered on top of aiortc's REMB estimate.
+
+    Called about once per second with receiver-report statistics. Heavy loss
+    cuts the rate quickly, a clean link probes back up slowly, and a rate that
+    stays far below the target steps the resolution down so a weak Wi-Fi link
+    shows a softer picture instead of a frozen one.
+    """
+    SCALES = (1.0, 0.75, 0.5, 0.375)
+
+    def __init__(self, max_bitrate, min_bitrate=300_000):
+        self.max_bitrate = int(max_bitrate)
+        self.min_bitrate = min(int(min_bitrate), self.max_bitrate)
+        self.bitrate = self.max_bitrate
+        self.level = 0
+        self.low = self.high = 0
+        self.base_rtt = None
+
+    @property
+    def scale(self):
+        return self.SCALES[self.level]
+
+    def update(self, loss_fraction=0.0, rtt_ms=None, estimate_bps=None):
+        loss = max(0.0, min(1.0, float(loss_fraction or 0)))
+        congested = False
+        if rtt_ms is not None and rtt_ms > 0:
+            self.base_rtt = rtt_ms if self.base_rtt is None else min(self.base_rtt * 1.01, rtt_ms)
+            # A queue building up in the router shows as rising RTT before loss.
+            congested = rtt_ms > self.base_rtt * 2 + 40
+        if loss > 0.10:
+            self.bitrate *= 1 - 0.5 * loss
+        elif loss > 0.02 or congested:
+            self.bitrate *= 0.92
+        else:
+            self.bitrate *= 1.08
+        # aiortc's REMB estimate starts low and ramps slowly even on a clean
+        # LAN, so it only caps the rate once the link shows real trouble.
+        if estimate_bps and (loss > 0.02 or congested):
+            self.bitrate = min(self.bitrate, float(estimate_bps))
+        self.bitrate = int(max(self.min_bitrate, min(self.max_bitrate, self.bitrate)))
+        # Resolution follows the bitrate with hysteresis so it doesn't pump.
+        ratio = self.bitrate / self.max_bitrate
+        self.low = self.low + 1 if ratio < 0.35 else 0
+        self.high = self.high + 1 if ratio > 0.70 else 0
+        if self.low >= 2 and self.level < len(self.SCALES) - 1:
+            self.level += 1
+            self.low = 0
+        elif self.high >= 4 and self.level > 0:
+            self.level -= 1
+            self.high = 0
+        return self.bitrate, self.scale
+
+
+def scaled_size(width, height, scale):
+    """Even dimensions for yuv420p, never below 320x180."""
+    w = max(320, int(width * scale)) // 2 * 2
+    h = max(180, int(height * scale)) // 2 * 2
+    return w, h
+
+
+def parse_hyprland_clients(text):
+    """Map window titles to "x,y wxh" geometry from `hyprctl clients -j`."""
+    try:
+        clients = json.loads(text)
+    except (TypeError, ValueError):
+        return {}
+    windows = {}
+    if not isinstance(clients, list):
+        return windows
+    for client in clients:
+        if not isinstance(client, dict) or client.get("hidden") or not client.get("mapped", True):
+            continue
+        title = str(client.get("title") or "").strip()
+        at, size = client.get("at"), client.get("size")
+        if (not title or title.startswith("Wire screen share -") or not isinstance(at, list) or not isinstance(size, list)
+                or len(at) != 2 or len(size) != 2 or size[0] < 2 or size[1] < 2):
+            continue
+        name, number = title, 2
+        while name in windows:
+            name = f"{title} ({number})"; number += 1
+        windows[name] = f"{int(at[0])},{int(at[1])} {int(size[0])}x{int(size[1])}"
+    return windows
+
+
+def wayland_windows():
+    """Visible Hyprland windows; empty on other compositors."""
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or not shutil.which("hyprctl"):
+        return {}
+    try:
+        output = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    return parse_hyprland_clients(output)
+
+
+def wayland_capture_available():
+    return bool(os.environ.get("WAYLAND_DISPLAY")) and shutil.which("wf-recorder") is not None
+
+
+class _WindowsCursor:
+    """Real cursor image (with alpha) rendered through GDI and cached per handle.
+
+    DXGI duplication omits the pointer. The image is drawn twice, on black and
+    on white, which recovers alpha for colour, monochrome and inverting cursors.
+    """
+    def __init__(self):
+        self.cache = {}
+
+    def _render(self, handle):
+        user32, gdi32 = ctypes.windll.user32, ctypes.windll.gdi32
+        class IconInfo(ctypes.Structure):
+            _fields_ = [("fIcon", ctypes.c_bool), ("xHotspot", ctypes.c_ulong), ("yHotspot", ctypes.c_ulong),
+                        ("hbmMask", ctypes.c_void_p), ("hbmColor", ctypes.c_void_p)]
+        info = IconInfo()
+        if not user32.GetIconInfo(ctypes.c_void_p(handle), ctypes.byref(info)):
+            return None
+        for bitmap in (info.hbmMask, info.hbmColor):
+            if bitmap: gdi32.DeleteObject(ctypes.c_void_p(bitmap))
+        size = max(32, user32.GetSystemMetrics(13))
+        V = ctypes.c_void_p
+        for function in (user32.GetDC, gdi32.CreateCompatibleDC, gdi32.CreateDIBSection, gdi32.SelectObject, gdi32.CreateSolidBrush):
+            function.restype = V
+        class BitmapInfoHeader(ctypes.Structure):
+            _fields_ = [("biSize", ctypes.c_uint32), ("biWidth", ctypes.c_int32), ("biHeight", ctypes.c_int32),
+                        ("biPlanes", ctypes.c_uint16), ("biBitCount", ctypes.c_uint16), ("biCompression", ctypes.c_uint32),
+                        ("biSizeImage", ctypes.c_uint32), ("biXPelsPerMeter", ctypes.c_int32), ("biYPelsPerMeter", ctypes.c_int32),
+                        ("biClrUsed", ctypes.c_uint32), ("biClrImportant", ctypes.c_uint32)]
+        header = BitmapInfoHeader(ctypes.sizeof(BitmapInfoHeader), size, -size, 1, 32, 0, 0, 0, 0, 0, 0)
+        screen = V(user32.GetDC(None))
+        dc = V(gdi32.CreateCompatibleDC(screen))
+        images = []
+        try:
+            for background in (0x00000000, 0x00FFFFFF):
+                bits = ctypes.c_void_p()
+                bitmap = V(gdi32.CreateDIBSection(dc, ctypes.byref(header), 0, ctypes.byref(bits), None, 0))
+                old = V(gdi32.SelectObject(dc, bitmap))
+                brush = V(gdi32.CreateSolidBrush(background))
+                class Rect(ctypes.Structure):
+                    _fields_ = [("l", ctypes.c_long), ("t", ctypes.c_long), ("r", ctypes.c_long), ("b", ctypes.c_long)]
+                user32.FillRect(dc, ctypes.byref(Rect(0, 0, size, size)), brush)
+                gdi32.DeleteObject(brush)
+                user32.DrawIconEx(dc, 0, 0, ctypes.c_void_p(handle), size, size, 0, None, 3)
+                buffer = (ctypes.c_uint8 * (size * size * 4)).from_address(bits.value)
+                images.append(np.frombuffer(buffer, dtype=np.uint8).reshape(size, size, 4)[:, :, :3].astype(np.int16).copy())
+                gdi32.SelectObject(dc, old)
+                gdi32.DeleteObject(bitmap)
+        finally:
+            gdi32.DeleteDC(dc)
+            user32.ReleaseDC(None, screen)
+        on_black, on_white = images
+        alpha = np.clip(255 - (on_white - on_black).max(axis=2), 0, 255).astype(np.float32) / 255
+        color = np.where(alpha[..., None] > 0, on_black / np.maximum(alpha[..., None], 1 / 255), 0)
+        ys, xs = np.nonzero(alpha > 0.02)
+        if not len(ys):
+            return None
+        bottom, right = ys.max() + 1, xs.max() + 1
+        return (np.clip(color[:bottom, :right], 0, 255).astype(np.float32), alpha[:bottom, :right, None],
+                int(info.xHotspot), int(info.yHotspot))
+
+    def draw(self, frame, monitor):
+        class Point(ctypes.Structure): _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+        class CursorInfo(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_uint32), ("flags", ctypes.c_uint32), ("hCursor", ctypes.c_void_p), ("pt", Point)]
+        info = CursorInfo(); info.cbSize = ctypes.sizeof(CursorInfo)
+        if not ctypes.windll.user32.GetCursorInfo(ctypes.byref(info)) or not info.flags & 1 or not info.hCursor:
+            return False
+        if info.hCursor not in self.cache:
+            if len(self.cache) > 64: self.cache.clear()
+            self.cache[info.hCursor] = self._render(info.hCursor)
+        image = self.cache[info.hCursor]
+        if image is None:
+            return False
+        color, alpha, hot_x, hot_y = image
+        x, y = info.pt.x - monitor["left"] - hot_x, info.pt.y - monitor["top"] - hot_y
+        top, left = max(0, y), max(0, x)
+        bottom, right = min(frame.shape[0], y + color.shape[0]), min(frame.shape[1], x + color.shape[1])
+        if bottom <= top or right <= left:
+            return True
+        source = (slice(top - y, bottom - y), slice(left - x, right - x))
+        region = frame[top:bottom, left:right, :3]
+        a = alpha[source]
+        region[:] = (color[source] * a + region * (1 - a)).astype(np.uint8)
+        return True
+
+
+_CURSOR = _WindowsCursor()
+
+
 def draw_windows_cursor(frame: np.ndarray, monitor: dict) -> None:
-    """Paint a small high-contrast arrow into the BGRA frame without image conversion."""
+    """Composite the real pointer; fall back to a plain arrow if GDI fails."""
     if os.name != "nt": return
+    try:
+        if not frame.flags.writeable:
+            return
+        if _CURSOR.draw(frame, monitor):
+            return
+    except Exception:
+        pass
     class Point(ctypes.Structure): _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
     point = Point()
     if not ctypes.windll.user32.GetCursorPos(ctypes.byref(point)): return
     x, y = point.x - monitor["left"], point.y - monitor["top"]
     if not (0 <= x < frame.shape[1] and 0 <= y < frame.shape[0]): return
-    # Coordinates of a standard arrow; first draw a black edge then a white fill.
     for offset, color in ((0, (0, 0, 0, 255)), (1, (255, 255, 255, 255))):
         for row in range(18):
             width = min(row // 2 + 1, 7)
@@ -269,6 +533,7 @@ class LatestFrameCapture:
         self.reformatter = VideoReformatter()
         self.backend = "mss"
         self.backend_error = None
+        self.captured_at = 0.0
         self.thread = threading.Thread(target=self._run, daemon=True)
     def start(self):
         self.thread.start()
@@ -295,6 +560,7 @@ class LatestFrameCapture:
         with self.lock:
             self.sequence += 1
             self.frame = (frame, self.sequence)
+            self.captured_at = began
             self.ready.set()
         self.stats.record_capture(time.monotonic() - began)
 
@@ -432,7 +698,64 @@ class LatestFrameCapture:
                 self._publish(raw, mon)
                 time.sleep(max(0, interval - (time.monotonic() - began)))
 
+    def _run_wayland(self):
+        """wlroots screencopy through wf-recorder; no portal dialog on Hyprland/Sway.
+
+        wf-recorder scales and letterboxes to the share size, so every raw
+        frame has a known length and the pointer is already composited.
+        """
+        self.backend = "wayland-screencopy"
+        monitors = []
+        try:
+            monitors = json.loads(subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True, timeout=3).stdout)
+        except Exception:
+            pass
+        while not self.stop.is_set():
+            with self.lock:
+                width, height, fps = self.width, self.height, self.fps
+            command = ["wf-recorder", "-y", "-c", "rawvideo", "-m", "rawvideo", "-x", "bgr0", "-r", str(fps),
+                       "-F", f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2",
+                       "-f", "/dev/stdout"]
+            if self.window_name:
+                geometry = wayland_windows().get(self.window_name)
+                if not geometry:
+                    raise RuntimeError("selected window is no longer open")
+                command[1:1] = ["-g", geometry]
+            elif monitors:
+                index = min(max(1, self.monitor_index), len(monitors)) - 1
+                command[1:1] = ["-o", str(monitors[index].get("name"))]
+            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+            size = width * height * 4
+            buffer = bytearray(size)
+            view = memoryview(buffer)
+            try:
+                while not self.stop.is_set():
+                    with self.lock:
+                        if (self.width, self.height, self.fps) != (width, height, fps):
+                            break  # restart at the new adaptive size
+                    filled = 0
+                    while filled < size:
+                        count = process.stdout.readinto(view[filled:])
+                        if not count:
+                            raise RuntimeError("wf-recorder stopped (is this a wlroots/Hyprland session?)")
+                        filled += count
+                    if self.paused.is_set():
+                        continue
+                    self._publish(np.frombuffer(buffer, dtype=np.uint8).reshape(height, width, 4), {}, capture_cursor=False)
+            finally:
+                process.terminate()
+                try: process.wait(timeout=2)
+                except subprocess.TimeoutExpired: process.kill()
+
     def _run(self):
+        if os.name != "nt" and wayland_capture_available():
+            try:
+                self._run_wayland()
+            except Exception as exc:
+                self.backend_error = str(exc)
+                self.stop.set()
+                self.ready.set()
+            return
         if os.name == "nt" and (self.window_name or self.window_hwnd):
             try:
                 self._run_wgc()
@@ -482,6 +805,7 @@ class ShareStats:
         self.started = time.monotonic(); self.lock = threading.Lock()
         self.capture_frames = self.sent_frames = self.received_frames = 0
         self.capture_ms = self.encode_ms = 0.0
+        self.age_ms = None
         self.state = "new"
 
     def record_capture(self, elapsed):
@@ -491,6 +815,10 @@ class ShareStats:
     def record_sent(self, elapsed):
         with self.lock:
             self.sent_frames += 1; self.encode_ms += elapsed * 1000
+
+    def record_age(self, elapsed):
+        with self.lock:
+            self.age_ms = elapsed * 1000 if self.age_ms is None else self.age_ms * 0.9 + elapsed * 100
 
     def record_received(self):
         with self.lock: self.received_frames += 1
@@ -511,6 +839,8 @@ class ShareStats:
                 "receive_fps": self.received_frames / seconds,
                 "capture_ms": self.capture_ms / max(1, self.capture_frames),
                 "encode_ms": self.encode_ms / max(1, self.sent_frames),
+                "queue_ms": self.age_ms or 0.0,
+                "h264_ms": _ENCODE_MS or 0.0,
             }
 
 
@@ -538,6 +868,9 @@ class ScreenTrack(VideoStreamTrack):
                 continue
             frame, sequence = item
             self.last_sequence = sequence
+            captured_at = getattr(self.capture, "captured_at", 0)
+            if captured_at:
+                self.capture.stats.record_age(time.monotonic() - captured_at)
             self.next_frame_at = max(self.next_frame_at + interval, time.monotonic())
             # RTP timestamps must be a small, monotonic media timeline. Using
             # Unix wall-clock values made FFmpeg/WebRTC pace some shares at a
@@ -551,7 +884,25 @@ class ScreenTrack(VideoStreamTrack):
 class SystemAudioCapture:
     """Bounded WASAPI loopback capture; a slow sender drops old audio blocks."""
     def __init__(self):
-        if os.name != "nt" or sc is None:
+        if os.name != "nt":
+            # Linux: record the default sink's monitor through PulseAudio or
+            # pipewire-pulse. parec ships with both; no Python dependency.
+            if not shutil.which("parec") or not shutil.which("pactl"):
+                raise RuntimeError("system audio sharing needs parec/pactl (PipeWire or PulseAudio)")
+            sink = subprocess.run(["pactl", "get-default-sink"], capture_output=True, text=True, timeout=3).stdout.strip()
+            if not sink:
+                raise RuntimeError("no default audio output to capture")
+            self.error = None
+            self.blocks = queue.Queue(maxsize=3)
+            self.stop = threading.Event()
+            self.process = subprocess.Popen(["parec", "-d", f"{sink}.monitor", "--format=s16le", "--rate=48000",
+                                             "--channels=2", "--latency-msec=20", "--raw"],
+                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+            self.thread = threading.Thread(target=self._run_pulse, name="wire-system-audio", daemon=True)
+            self.thread.start()
+            return
+        self.process = None
+        if sc is None:
             raise RuntimeError("system audio sharing is unavailable on this computer")
         self.error = None
         self.ready = threading.Event()
@@ -602,6 +953,27 @@ class SystemAudioCapture:
             if com_initialized:
                 ctypes.windll.ole32.CoUninitialize()
 
+    def _run_pulse(self):
+        size = 960 * 4
+        try:
+            while not self.stop.is_set():
+                data = b""
+                while len(data) < size:
+                    chunk = self.process.stdout.read(size - len(data))
+                    if not chunk:
+                        raise RuntimeError("parec stopped")
+                    data += chunk
+                block = np.frombuffer(data, dtype=np.int16).reshape(-1, 2).astype(np.float32) / 32768
+                try:
+                    while self.blocks.full():
+                        self.blocks.get_nowait()
+                    self.blocks.put_nowait(block)
+                except queue.Empty:
+                    pass
+        except Exception as exc:
+            self.error = exc
+            self.stop.set()
+
     def get(self):
         while not self.stop.is_set():
             try:
@@ -612,6 +984,8 @@ class SystemAudioCapture:
 
     def close(self):
         self.stop.set()
+        if self.process:
+            self.process.terminate()
         if self.thread.is_alive() and threading.current_thread() is not self.thread:
             self.thread.join(timeout=2)
 
@@ -645,9 +1019,11 @@ class SystemAudioPlayback:
         self.thread.start()
         if not self.ready.wait(3) or self.error:
             self.stop.set()
-            raise RuntimeError(f"Windows system audio playback failed: {self.error or 'startup timed out'}")
+            raise RuntimeError(f"system audio playback failed: {self.error or 'startup timed out'}")
 
     def _run(self):
+        if os.name != "nt":
+            return self._run_sounddevice()
         com_initialized = False
         try:
             result = ctypes.windll.ole32.CoInitializeEx(None, 0)
@@ -671,6 +1047,21 @@ class SystemAudioPlayback:
         finally:
             if com_initialized:
                 ctypes.windll.ole32.CoUninitialize()
+
+    def _run_sounddevice(self):
+        try:
+            import sounddevice
+            with sounddevice.OutputStream(samplerate=48_000, channels=2, dtype="float32", blocksize=960, latency="low") as stream:
+                self.ready.set()
+                while not self.stop.is_set():
+                    try:
+                        stream.write(np.ascontiguousarray(self.blocks.get(timeout=0.1), dtype=np.float32))
+                    except queue.Empty:
+                        continue
+        except Exception as exc:
+            self.error = exc
+            self.stop.set()
+            self.ready.set()
 
     def put(self, block):
         try:
@@ -701,11 +1092,14 @@ class WebRTCShare:
         self.codec_used = "auto"
         # aiortc's bundled video encoders cap their validated operating range
         # at 0.5-20 Mbps. WebRTC congestion control can lower this as needed.
-        self.target_bitrate = max(500_000, min(int(bitrate), 20_000_000))
+        self.target_bitrate = max(500_000, min(int(bitrate), 50_000_000))
         self.sender = None
         self.encoder_used = "pending"
         self.loop = asyncio.new_event_loop(); self.pc = None; self.capture = None; self.audio_capture = None
         self.stats = ShareStats()
+        self.audio_frames = 0
+        self.rate = AdaptiveBitrate(self.target_bitrate)
+        self.network = {}
         self.closed = threading.Event(); self.close_lock = threading.Lock()
         self.thread = threading.Thread(target=self._run, daemon=True); self.thread.start()
     def _run(self):
@@ -728,6 +1122,11 @@ class WebRTCShare:
         # NVENC then falls back to x264. Never require a GPU to share.
         preferred = "H264" if requested == "AUTO" and "H264" in available else requested
         selected = [item for item in codecs if item.mimeType.rsplit("/", 1)[-1].upper() == preferred]
+        if not selected and "H264" in available:
+            # An unavailable choice (e.g. AV1 in this aiortc build) falls back
+            # to H.264 so the GPU encoder can still be used.
+            preferred = "H264"
+            selected = [item for item in codecs if item.mimeType.rsplit("/", 1)[-1].upper() == "H264"]
         if not selected:
             selected = codecs
             preferred = selected[0].mimeType.rsplit("/", 1)[-1].upper() if selected else "auto"
@@ -758,7 +1157,7 @@ class WebRTCShare:
         except (MediaStreamError, asyncio.CancelledError):
             self.on_state("stream ended")
     async def _receive_audio(self, track):
-        if os.name != "nt" or sc is None:
+        if os.name == "nt" and sc is None:
             return
         resampler = AudioResampler(format="flt", layout="stereo", rate=48_000)
         playback = None
@@ -766,6 +1165,7 @@ class WebRTCShare:
             playback = SystemAudioPlayback()
             while True:
                 frame = await track.recv()
+                self.audio_frames += 1
                 for converted in resampler.resample(frame):
                     playback.put(converted.to_ndarray().reshape(-1, 2))
         except (MediaStreamError, asyncio.CancelledError):
@@ -776,8 +1176,9 @@ class WebRTCShare:
             if playback:
                 playback.close()
     async def offer(self):
-        global _PREFER_H264_HARDWARE
+        global _PREFER_H264_HARDWARE, _SHARE_FPS
         _PREFER_H264_HARDWARE = self.hardware_requested
+        _SHARE_FPS = self.fps
         pc = await self._pc(); self.capture = LatestFrameCapture(self.width, self.height, self.fps, self.stats, self.monitor_index, self.window_name, self.window_hwnd); self.capture.start()
         transceiver = pc.addTransceiver(ScreenTrack(self.capture), direction="sendonly")
         self.sender = transceiver.sender
@@ -798,6 +1199,53 @@ class WebRTCShare:
         asyncio.create_task(self._apply_encoder_bitrate())
         if self.adaptive:
             asyncio.create_task(self._adapt_quality())
+        asyncio.create_task(self._adapt_network())
+
+    async def _adapt_network(self):
+        """Follow receiver reports: lower bitrate, then resolution, on a bad link."""
+        base_width, base_height = self.width, self.height
+        applied = self.target_bitrate
+        last_lost = last_sent = None
+        while not self.closed.is_set() and self.pc and self.capture:
+            await asyncio.sleep(1)
+            encoder = getattr(self.sender, "_RTCRtpSender__encoder", None) if self.sender else None
+            if not encoder or not hasattr(encoder, "target_bitrate"):
+                continue
+            # aiortc writes REMB estimates straight into the encoder; anything
+            # other than our last value is a fresh bandwidth estimate.
+            estimate = getattr(encoder, "_wire_estimate", None)
+            if not isinstance(encoder, aiortc_h264.H264Encoder):
+                estimate = encoder.target_bitrate if encoder.target_bitrate != applied else None
+            try:
+                report = await self.pc.getStats()
+            except Exception:
+                continue
+            loss = rtt = None
+            sent = None
+            for entry in report.values():
+                if entry.type == "remote-inbound-rtp" and getattr(entry, "kind", None) == "video":
+                    lost = getattr(entry, "packetsLost", 0) or 0
+                    rtt = (getattr(entry, "roundTripTime", 0) or 0) * 1000 or None
+                    loss = (lost, getattr(entry, "fractionLost", 0) or 0)
+                if entry.type == "outbound-rtp" and getattr(entry, "kind", None) == "video":
+                    sent = getattr(entry, "packetsSent", 0) or 0
+            fraction = 0.0
+            if loss:
+                fraction = loss[1]
+                if last_lost is not None and sent and last_sent is not None and sent > last_sent:
+                    fraction = max(fraction, (loss[0] - last_lost) / (sent - last_sent))
+                last_lost = loss[0]
+            last_sent = sent
+            bitrate, scale = self.rate.update(fraction, rtt, estimate)
+            set_encoder_bitrate(encoder, bitrate)
+            applied = encoder.target_bitrate
+            self.network = {"loss": fraction, "rtt_ms": rtt, "bitrate": bitrate, "scale": scale}
+            width, height = scaled_size(base_width, base_height, scale)
+            if (width, height) != (self.capture.width, self.capture.height) and not self.adaptation.endswith("cpu"):
+                self.capture.set_quality(width, height, self.capture.fps)
+                self.width, self.height = width, height
+                self.adaptation = f"{width}x{height}@{self.capture.fps} network"
+                self.on_state(f"network quality adjusted to {width}x{height}, {bitrate / 1_000_000:.1f} Mbps")
 
     async def _adapt_quality(self):
         """Lower an unsustainable automatic profile without reacting to a static desktop."""
@@ -830,7 +1278,7 @@ class WebRTCShare:
                 return
             self.capture.set_quality(width, height, fps)
             self.width, self.height, self.fps = width, height, fps
-            self.adaptation = f"{width}x{height}@{fps}"
+            self.adaptation = f"{width}x{height}@{fps} cpu"
             self.on_state(f"automatic quality adjusted to {self.adaptation}")
             slow_intervals = 0
 
@@ -841,7 +1289,7 @@ class WebRTCShare:
                 return
             encoder = getattr(self.sender, "_RTCRtpSender__encoder", None) if self.sender else None
             if encoder and hasattr(encoder, "target_bitrate"):
-                encoder.target_bitrate = self.target_bitrate
+                set_encoder_bitrate(encoder, self.target_bitrate)
                 self._update_encoder_name(encoder)
                 return
             await asyncio.sleep(0.05)
@@ -858,12 +1306,24 @@ class WebRTCShare:
             return result
         report = await self.pc.getStats()
         result["adaptation"] = self.adaptation
+        result["audio_frames"] = self.audio_frames
+        if self.network:
+            result["loss_pct"] = round(self.network["loss"] * 100, 1)
+            result["live_bitrate"] = self.network["bitrate"]
         for entry in report.values():
             if entry.type in ("inbound-rtp", "outbound-rtp") and getattr(entry, "kind", None) == "video":
                 result["bitrate_bytes"] = getattr(entry, "bytesSent", getattr(entry, "bytesReceived", 0))
                 result["packets_lost"] = getattr(entry, "packetsLost", 0)
             if entry.type == "remote-inbound-rtp" and getattr(entry, "kind", None) == "video":
-                result["rtt_ms"] = round(getattr(entry, "roundTripTime", 0) * 1000)
+                result["rtt_ms"] = round((getattr(entry, "roundTripTime", 0) or 0) * 1000)
+            if entry.type == "remote-outbound-rtp" and getattr(entry, "kind", None) == "video":
+                result.setdefault("rtt_ms", round((getattr(entry, "roundTripTime", 0) or 0) * 1000))
+        if "rtt_ms" in result and self.capture:
+            # One-way glass-to-glass estimate: capture + queue + encode + half RTT
+            # + one frame of receive/decode. Clocks are not shared, so this is
+            # an estimate built from measured parts, not a wall-clock diff.
+            result["latency_ms"] = round(result["capture_ms"] + result["queue_ms"] + result["h264_ms"]
+                                         + result["rtt_ms"] / 2 + 1000 / max(1, self.fps))
         try:
             transports = [item.sender.transport.transport for item in self.pc.getTransceivers() if item.sender.transport]
             pairs = [pair for transport in transports for pair in getattr(transport._connection, "_nominated", {}).values()]
