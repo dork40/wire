@@ -51,6 +51,7 @@ except ImportError:
 Image.MAX_IMAGE_PIXELS = 50_000_000
 import numpy as np
 from pywebrtc_audio import AudioProcessor
+import wire_voice
 import mss
 from wire_webrtc import WebRTCShare, configure_turn, ice_configuration, network_diagnostics, probe_h264_hardware, wayland_capture_available, wayland_windows
 import wire_p2p
@@ -368,9 +369,9 @@ def load_settings() -> dict:
     try:
         saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         noise = saved.get("voice_noise", 2 if saved.get("voice_effects", True) else 0)
-        return {"notifications": bool(saved.get("notifications", True)), "do_not_disturb": bool(saved.get("do_not_disturb", False)), "allow_group_invites": bool(saved.get("allow_group_invites", True)), "voice_input": saved.get("voice_input"), "voice_output": saved.get("voice_output"), "voice_mode": saved.get("voice_mode", "ptt"), "voice_effects": bool(saved.get("voice_effects", True)), "voice_echo": bool(saved.get("voice_echo", saved.get("voice_effects", True))), "voice_noise": max(0, min(3, int(noise))), "voice_gain": bool(saved.get("voice_gain", True)), "stream_source": saved.get("stream_source", "monitor") if saved.get("stream_source", "monitor") in ("monitor", "window") else "monitor", "stream_window": str(saved.get("stream_window", ""))[:256], "stream_monitor": max(1, int(saved.get("stream_monitor", 1))), "stream_resolution": max(0, min(len(STREAM_RESOLUTIONS) - 1, int(saved.get("stream_resolution", 2)))), "stream_fps": max(0, min(len(STREAM_FPS) - 1, int(saved.get("stream_fps", 2)))), "stream_bitrate": max(0, min(len(STREAM_BITRATES) - 1, int(saved.get("stream_bitrate", 3)))), "stream_profile": saved.get("stream_profile", "auto") if saved.get("stream_profile", "auto") in STREAM_PROFILES else "auto", "stream_codec": saved.get("stream_codec", "auto"), "stream_hardware": bool(saved.get("stream_hardware", True)), "stream_system_audio": bool(saved.get("stream_system_audio", False)), "stream_latency": saved.get("stream_latency", "low"), "_sync_updated": max(0, int(saved.get("_sync_updated", 0)))}
+        return {"notifications": bool(saved.get("notifications", True)), "do_not_disturb": bool(saved.get("do_not_disturb", False)), "allow_group_invites": bool(saved.get("allow_group_invites", True)), "voice_input": saved.get("voice_input"), "voice_output": saved.get("voice_output"), "voice_mode": saved.get("voice_mode", "ptt"), "voice_effects": bool(saved.get("voice_effects", True)), "voice_echo": bool(saved.get("voice_echo", saved.get("voice_effects", True))), "voice_noise": max(0, min(3, int(noise))), "voice_gain": bool(saved.get("voice_gain", True)), "stream_source": saved.get("stream_source", "monitor") if saved.get("stream_source", "monitor") in ("monitor", "window") else "monitor", "stream_window": str(saved.get("stream_window", ""))[:256], "stream_monitor": max(1, int(saved.get("stream_monitor", 1))), "stream_resolution": max(0, min(len(STREAM_RESOLUTIONS) - 1, int(saved.get("stream_resolution", 2)))), "stream_fps": max(0, min(len(STREAM_FPS) - 1, int(saved.get("stream_fps", 2)))), "stream_bitrate": max(0, min(len(STREAM_BITRATES) - 1, int(saved.get("stream_bitrate", 3)))), "stream_profile": saved.get("stream_profile", "auto") if saved.get("stream_profile", "auto") in STREAM_PROFILES else "auto", "stream_codec": saved.get("stream_codec", "auto"), "stream_hardware": bool(saved.get("stream_hardware", True)), "stream_system_audio": bool(saved.get("stream_system_audio", False)), "stream_latency": saved.get("stream_latency", "low"), "voice_ptt_key": str(saved.get("voice_ptt_key", "f12"))[:16], "voice_volumes": {str(k)[:64]: max(0, min(200, int(v))) for k, v in dict(saved.get("voice_volumes") or {}).items()}, "_sync_updated": max(0, int(saved.get("_sync_updated", 0)))}
     except Exception:
-        return {"notifications": True, "do_not_disturb": False, "allow_group_invites": True, "voice_input": None, "voice_output": None, "voice_mode": "ptt", "voice_effects": True, "voice_echo": True, "voice_noise": 2, "voice_gain": True, "stream_source": "monitor", "stream_window": "", "stream_monitor": 1, "stream_resolution": 2, "stream_fps": 2, "stream_bitrate": 3, "stream_profile": "auto", "stream_codec": "auto", "stream_hardware": True, "stream_system_audio": False, "stream_latency": "low", "_sync_updated": 0}
+        return {"notifications": True, "do_not_disturb": False, "allow_group_invites": True, "voice_input": None, "voice_output": None, "voice_mode": "ptt", "voice_effects": True, "voice_echo": True, "voice_noise": 2, "voice_gain": True, "stream_source": "monitor", "stream_window": "", "stream_monitor": 1, "stream_resolution": 2, "stream_fps": 2, "stream_bitrate": 3, "stream_profile": "auto", "stream_codec": "auto", "stream_hardware": True, "stream_system_audio": False, "stream_latency": "low", "voice_ptt_key": "f12", "voice_volumes": {}, "_sync_updated": 0}
 
 
 def save_settings(settings: dict) -> None:
@@ -999,89 +1000,103 @@ class Peer:
         self._send_packet(packet)
 
 
-class VoiceCall:
-    """One encrypted, push-to-talk audio stream. Hold F12 to transmit."""
-    def __init__(self, peer: Peer, settings: dict) -> None:
-        if sd is None or keyboard is None:
-            raise ValueError("voice support is not installed; restart Wire after updating")
-        self.peer = peer
-        self.settings = settings
-        self.processor_lock = threading.Lock()
-        self.processor = self.make_processor()
-        self.far_audio = np.zeros(960, dtype=np.int16)
-        self.audio_lock = threading.Lock()
-        self.error_reported: set[str] = set()
-        self.sent_frames = 0
-        self.received_frames = 0
-        self.talking = threading.Event()
-        self.output = sd.RawOutputStream(samplerate=48000, channels=1, dtype="int16", blocksize=960, device=settings.get("voice_output"))
-        self.input = sd.RawInputStream(samplerate=48000, channels=1, dtype="int16", blocksize=960, device=settings.get("voice_input"), callback=self.capture)
-        self.listener = keyboard.Listener(on_press=self.press, on_release=self.release)
-        self.output.start()
-        self.input.start()
-        self.listener.start()
+def parse_ptt_key(name: str):
+    """Map '/voice ptt <key>' names (f1-f24, a letter, space, ctrl_r ...) to pynput keys."""
+    name = (name or "f12").strip().lower()
+    if keyboard is None:
+        return None
+    if len(name) == 1:
+        return keyboard.KeyCode.from_char(name)
+    key = getattr(keyboard.Key, name, None)
+    if key is None:
+        raise ValueError("unknown key; use e.g. f12, f8, space, ctrl_r, alt_r, caps_lock or a letter")
+    return key
 
-    def make_processor(self) -> AudioProcessor:
-        noise_level = int(self.settings.get("voice_noise", 2))
+
+def voice_processor_factory(settings: dict) -> Callable[[], object]:
+    def make() -> AudioProcessor:
+        noise_level = int(settings.get("voice_noise", 2))
         return AudioProcessor(sample_rate=48000, num_channels=1,
-                              echo_cancellation=bool(self.settings.get("voice_echo", True)),
+                              echo_cancellation=bool(settings.get("voice_echo", True)),
                               noise_suppression=noise_level > 0,
                               high_pass_filter=True,
-                              auto_gain_control=bool(self.settings.get("voice_gain", True)),
+                              auto_gain_control=bool(settings.get("voice_gain", True)),
                               ns_level=noise_level, stream_delay_ms=40)
+    return make
 
-    def apply_settings(self) -> None:
-        """Apply activation and audio-cleanup changes to an already live call."""
-        with self.processor_lock:
-            self.processor = self.make_processor()
+
+class VoiceHub:
+    """Shared microphone/speaker for every live call (mesh group voice)."""
+    def __init__(self, settings: dict, on_speaking: Callable[[], None]) -> None:
+        if sd is None or keyboard is None:
+            raise ValueError("voice support is not installed; restart Wire after updating")
+        self.settings = settings
+        self.engine = wire_voice.VoiceEngine(settings, voice_processor_factory(settings), sd=sd, notify=say, on_speaking=on_speaking)
+        self.ptt_key = parse_ptt_key(settings.get("voice_ptt_key", "f12"))
+        self.listener = keyboard.Listener(on_press=self.press, on_release=self.release)
+        self.listener.daemon = True
+        self.listener.start()
+        self.ticker_stop = threading.Event()
+        threading.Thread(target=self.tick, daemon=True).start()
+        self.calls: dict[str, "VoiceCall"] = {}
 
     def press(self, key) -> None:
-        if key == keyboard.Key.f12:
-            self.talking.set()
+        if key == self.ptt_key:
+            self.engine.talking.set()
 
     def release(self, key) -> None:
-        if key == keyboard.Key.f12:
-            self.talking.clear()
+        if key == self.ptt_key:
+            self.engine.talking.clear()
 
-    def capture(self, indata, frames, timing, status) -> None:
-        if self.talking.is_set() or self.settings.get("voice_mode") == "open":
-            try:
-                near = np.frombuffer(bytes(indata), dtype=np.int16)
-                with self.audio_lock:
-                    far = self.far_audio.copy()
-                with self.processor_lock:
-                    processor = self.processor
-                clean = processor.process(near, far)
-                self.peer.send_audio(np.asarray(clean, dtype=np.int16).tobytes())
-                self.sent_frames += 1
-            except Exception as exc:
-                self.talking.clear()
-                self.report_error("microphone", exc)
-
-    def play(self, audio: bytes) -> None:
-        try:
-            samples = np.frombuffer(audio, dtype=np.int16)
-            with self.audio_lock:
-                self.far_audio = samples.copy()
-            self.output.write(audio)
-            self.received_frames += 1
-        except Exception as exc:
-            self.report_error("speaker", exc)
-
-    def report_error(self, device: str, exc: Exception) -> None:
-        """Show the first real device error instead of silently losing audio."""
-        if device not in self.error_reported:
-            self.error_reported.add(device)
-            say(f"voice {device} error: {exc}")
+    def tick(self) -> None:
+        """Every 2 s: RTT ping + receive report to each peer, then adapt bitrate/FEC."""
+        wire_voice.lower_thread_priority()
+        while not self.ticker_stop.wait(2.0):
+            for call in list(self.calls.values()):
+                remote = self.engine.remotes.get(call.key)
+                try:
+                    call.peer.send_voice_frame({"kind": "ping", "t": time.monotonic()})
+                    if remote:
+                        call.peer.send_voice_frame({"kind": "report", "loss": round(remote.jb.loss_percent(), 2), "jitter": round(remote.jb.jitter, 1)})
+                except Exception:
+                    pass
+            self.engine.adapt()
 
     def close(self) -> None:
-        self.talking.clear()
-        for item in (self.input, self.output, self.listener):
-            try:
-                item.stop()
-                item.close()
-            except Exception:
-                pass
+        self.ticker_stop.set()
+        self.engine.close()
+        try:
+            self.listener.stop()
+        except Exception:
+            pass
+
+
+class VoiceCall:
+    """One participant in the shared voice hub."""
+    def __init__(self, peer: Peer, hub: VoiceHub, opus: bool) -> None:
+        self.peer = peer
+        self.hub = hub
+        self.key = peer.name.lower()
+        hub.calls[self.key] = self
+        hub.engine.add(self.key, peer.send_audio, opus)
+
+    @property
+    def sent_frames(self) -> int:
+        return self.hub.engine.sent_frames
+
+    @property
+    def received_frames(self) -> int:
+        return self.hub.engine.received_frames
+
+    def apply_settings(self) -> None:
+        self.hub.engine.apply_settings()
+
+    def play(self, audio: bytes) -> None:
+        self.hub.engine.receive(self.key, audio)
+
+    def close(self) -> None:
+        self.hub.engine.remove(self.key)
+        self.hub.calls.pop(self.key, None)
 
 
 class Wire:
@@ -1111,6 +1126,8 @@ class Wire:
         self.pending_images: dict[str, dict] = {}
         self.outgoing_images: dict[str, dict] = {}
         self.calls: dict[str, VoiceCall] = {}
+        self.voice_hub: Optional[VoiceHub] = None
+        self.opus_peers: set[str] = set()
         self.call_requests: set[str] = set()
         self.pending_pings: dict[str, float] = {}
         self.pending_files: dict[str, dict] = {}
@@ -1515,7 +1532,7 @@ class Wire:
         say(f"echo cancellation: {'on' if self.settings['voice_echo'] else 'off'}")
         say(f"noise removal: {('off', 'light', 'normal', 'strong')[self.settings['voice_noise']]}")
         say(f"auto volume: {'on' if self.settings['voice_gain'] else 'off'}")
-        say("voice quality: high (48 kHz)")
+        say(f"voice codec: opus 48 kHz, 32-64 kbps adaptive, FEC+DTX ({wire_voice.opus_version()})")
         width, height = STREAM_RESOLUTIONS[self.settings["stream_resolution"]]
         caps = stream_capabilities()
         source = (f"window {self.settings['stream_window']}" if self.settings.get("stream_source") == "window"
@@ -1953,7 +1970,16 @@ class Wire:
         """Return the transient prompt status without adding a chat message."""
         now = time.monotonic()
         names = [name for name, expires in self.typing_until.items() if expires > now]
-        return f" {names[0]} is typing..." if names else ""
+        label = f" {names[0]} is typing..." if names else ""
+        hub = getattr(self, "voice_hub", None)
+        if hub:
+            engine = hub.engine
+            speaking = engine.speaking_names() + (["you"] if engine.local_speaking else [])
+            state = " [muted]" if engine.muted else ""
+            state += " [deafened]" if engine.deafened else ""
+            voice = f" voice: {', '.join(speaking)} speaking" if speaking else " voice: connected"
+            label = (label + "  |" if label else "") + voice + state
+        return label
 
     def refresh_typing_status(self) -> None:
         if self.typing_notifier:
@@ -2668,49 +2694,118 @@ class Wire:
         state["temp"].unlink(missing_ok=True)
         say(f"image transfer stopped by {peer.name}")
 
-    def start_call(self, peer: Peer) -> None:
+    def start_call(self, peer: Peer, opus: bool = False) -> None:
         if peer.name.lower() in self.calls:
             return
-        self.calls[peer.name.lower()] = VoiceCall(peer, self.settings)
-        activation = "always on" if self.settings.get("voice_mode") == "open" else "hold F12 to talk"
-        say(f"voice call connected with {peer.name}; {activation}, /hangup to end")
+        if self.voice_hub is None:
+            self.voice_hub = VoiceHub(self.settings, self.refresh_typing_status)
+        self.calls[peer.name.lower()] = VoiceCall(peer, self.voice_hub, opus)
+        key = self.settings.get("voice_ptt_key", "f12").upper()
+        activation = "always on" if self.settings.get("voice_mode") == "open" else f"hold {key} to talk"
+        codec = "opus" if opus and wire_voice.libopus() else "pcm (their Wire is older)"
+        say(f"voice call connected with {peer.name} ({codec}); {activation}, /hangup to end, /voice stats")
 
     def show_call_stats(self) -> None:
-        if not self.calls:
+        if not self.calls or not self.voice_hub:
             say("no active voice call")
             return
-        for name, call in self.calls.items():
-            say(f"voice {name}: sent {call.sent_frames} frames, received {call.received_frames} frames")
+        for line in self.voice_hub.engine.stats_lines():
+            say(line)
 
     def request_call(self, peer: Peer) -> None:
-        peer.send_voice_frame({"kind": "offer"})
+        peer.send_voice_frame({"kind": "offer", "codecs": ["opus"]})
         say(f"calling {peer.name}; waiting for them to accept")
 
     def accept_call(self, peer: Peer) -> None:
         if peer.name.lower() not in self.call_requests:
             raise ValueError("no voice call request from that person")
         self.call_requests.discard(peer.name.lower())
-        self.start_call(peer)
-        peer.send_voice_frame({"kind": "accept"})
+        self.start_call(peer, opus=peer.name.lower() in self.opus_peers)
+        peer.send_voice_frame({"kind": "accept", "codecs": ["opus"]})
 
     def end_call(self, peer: Peer, tell_peer: bool = True) -> None:
         call = self.calls.pop(peer.name.lower(), None)
         if call:
             call.close()
+        if self.voice_hub and not self.calls:
+            self.voice_hub.close()
+            self.voice_hub = None
         if tell_peer:
             peer.send_voice_frame({"kind": "end"})
-        say("voice call ended")
+        say(f"voice call with {peer.name} ended")
 
     def handle_voice(self, peer: Peer, packet: dict) -> None:
         frame = json.loads(AESGCM(peer.key).decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-voice").decode("utf-8"))
         kind = frame.get("kind")
+        opus = isinstance(frame.get("codecs"), list) and "opus" in frame["codecs"]
         if kind == "offer":
             self.call_requests.add(peer.name.lower())
+            if opus:
+                self.opus_peers.add(peer.name.lower())
             say(f"\n{peer.name} wants a voice call. Type /acceptcall {peer.name} or /declinecall {peer.name}")
         elif kind == "accept":
-            self.start_call(peer)
+            self.start_call(peer, opus=opus)
         elif kind == "end":
-            self.end_call(peer, tell_peer=False)
+            self.call_requests.discard(peer.name.lower())
+            if peer.name.lower() in self.calls:
+                self.end_call(peer, tell_peer=False)
+        elif kind == "ping" and peer.name.lower() in self.calls:
+            peer.send_voice_frame({"kind": "pong", "t": frame.get("t")})
+        elif kind in ("pong", "report") and self.voice_hub:
+            remote = self.voice_hub.engine.remotes.get(peer.name.lower())
+            if remote and kind == "pong" and isinstance(frame.get("t"), (int, float)):
+                remote.rtt_ms = max(0.0, (time.monotonic() - float(frame["t"])) * 1000)
+            elif remote and kind == "report":
+                remote.remote_loss = max(0.0, min(100.0, float(frame.get("loss", 0))))
+                remote.remote_jitter = max(0.0, min(1000.0, float(frame.get("jitter", 0))))
+
+    def voice_command(self, argument: str, room_peer: Optional[Peer]) -> None:
+        """/voice stats|devices|input N|output N|ptt KEY|open|mute|deafen|volume NAME PCT"""
+        pieces = argument.split()
+        sub = pieces[0].lower() if pieces else "stats"
+        hub = self.voice_hub
+        if sub == "stats":
+            self.show_call_stats()
+        elif sub == "devices":
+            self.show_voice_devices()
+        elif sub in ("input", "output") and len(pieces) == 2:
+            self.set_voice_device(sub, pieces[1])
+            if hub:
+                hub.engine.open_streams()
+        elif sub == "ptt" and len(pieces) == 2:
+            if pieces[1].lower() == "off":
+                self.set_voice_mode("open")
+                return
+            key = parse_ptt_key(pieces[1])
+            self.settings["voice_ptt_key"] = pieces[1].lower()
+            if hub:
+                hub.ptt_key = key
+            self.set_voice_mode("ptt")
+        elif sub == "open":
+            self.set_voice_mode("open")
+        elif sub in ("mute", "unmute", "deafen", "undeafen"):
+            if not hub:
+                raise ValueError("no active voice call")
+            if sub in ("mute", "unmute"):
+                hub.engine.muted = sub == "mute"
+            else:
+                hub.engine.deafened = sub == "deafen"
+                hub.engine.muted = hub.engine.deafened or (hub.engine.muted and sub != "undeafen")
+            say(f"voice: {'muted' if hub.engine.muted else 'mic on'}{', deafened' if hub.engine.deafened else ''}")
+            self.refresh_typing_status()
+        elif sub == "volume" and len(pieces) == 3:
+            try:
+                percent = max(0, min(200, int(pieces[2].rstrip("%"))))
+            except ValueError as exc:
+                raise ValueError("use: /voice volume <name> <0-200>") from exc
+            name = pieces[1].lower()
+            self.settings.setdefault("voice_volumes", {})[name] = percent
+            save_settings(self.settings)
+            if hub and name in hub.engine.remotes:
+                hub.engine.remotes[name].volume = percent / 100.0
+            say(f"voice volume for {pieces[1]}: {percent}%")
+        else:
+            raise ValueError("use: /voice stats|devices|input <n>|output <n>|ptt <key>|ptt off|mute|unmute|deafen|undeafen|volume <name> <0-200>")
 
     def handle_audio(self, peer: Peer, packet: dict) -> None:
         call = self.calls.get(peer.name.lower())
@@ -3598,7 +3693,8 @@ HELP_SECTIONS = [
     ("CALLS & SCREEN SHARE", [
         ("/call", "Voice call the person in the current chat."),
         ("/acceptcall <name>", "Answer a call (/declinecall <name> to refuse)."),
-        ("/hangup", "End the call. /call stats shows call quality."),
+        ("/hangup", "End the call. /call ann adds people to it."),
+        ("/voice", "Mute, deafen, volume, devices, push-to-talk, stats."),
         ("/share", "Share your screen with the current chat."),
         ("/share --fps 60", "Pick the frame rate: 15, 24, 30 or 60."),
         ("/share windows", "List windows you can share, numbered."),
@@ -3686,13 +3782,24 @@ monitor through PipeWire or PulseAudio. Wayland needs wf-recorder.""",
   /group invite band carol       invite, accept, kick, admin, member
   /group pin band 9c1e           pin a message; /group pins band lists them
   /group leave band""",
-    "call": """/call - voice calls
+    "call": """/call - voice calls (Opus 48 kHz, echo/noise cancelling)
 
   /call                          call the person in the current chat
+  /call ann bob                  add people: group voice, everyone hears everyone
   /acceptcall ann                answer; /declinecall ann refuses
-  /call stats                    jitter, loss and round trip
   /hangup                        end the call
-Microphone, speaker, push-to-talk and noise removal are in /settings.""",
+  /voice                         see help voice for mute, devices, push-to-talk""",
+    "voice": """/voice - during and around calls
+
+  /voice stats                   codec, bitrate, loss, jitter, rtt, latency
+  /voice mute | unmute           stop sending your microphone
+  /voice deafen | undeafen       silence everyone (also mutes you)
+  /voice volume ann 150          per-person volume, 0-200 %
+  /voice ptt f8                  push-to-talk key (f1-f24, a letter, space, ctrl_r...)
+  /voice ptt off                 always on: sends only while you speak
+  /voice devices                 list microphones and speakers
+  /voice input 3 | output 5      choose devices (unplugged headset falls back)
+Echo cancellation, noise removal and auto volume are in /settings.""",
     "history": """/history <name> [ids]
 
   /history ann                   saved messages with ann
@@ -3712,7 +3819,7 @@ Microphone, speaker, push-to-talk and noise removal are in /settings.""",
   /diagnose                      client, codecs, GPU encoder, audio devices
   /diagnose network              also tests real ICE, STUN and TURN candidates""",
 }
-HELP_ALIASES = {"sendfile": "send", "file": "send", "image": "send", "acceptcall": "call", "declinecall": "call",
+HELP_ALIASES = {"mute": "voice", "deafen": "voice", "sendfile": "send", "file": "send", "image": "send", "acceptcall": "call", "declinecall": "call",
                 "hangup": "call", "friends": "friend", "setting": "settings"}
 
 
@@ -3768,7 +3875,7 @@ def main() -> None:
     try:
         typing_toolbar = ConditionalContainer(
             Window(content=FormattedTextControl(text=app.typing_label), height=1),
-            filter=Condition(lambda: bool(app.room and app.typing_label())),
+            filter=Condition(lambda: bool((app.room or app.voice_hub) and app.typing_label())),
         )
         session = PromptSession(top_toolbar=typing_toolbar) if PromptSession else None
     except Exception:
@@ -4027,13 +4134,20 @@ def main() -> None:
                     app.answer_image_offer(room_peer, pieces[1], accept=pieces[0] == "accept")
                 elif command == "call" and argument.strip().lower() == "stats":
                     app.show_call_stats()
+                elif command == "voice":
+                    app.voice_command(argument, room_peer)
                 elif command == "call":
+                    # /call adds people to the current call: mesh group voice.
                     if argument:
-                        raise ValueError("use: /call or /call stats")
-                    room_peer = app.peers.get(app.room or "")
-                    if not room_peer:
-                        raise ValueError("open a room before calling")
-                    app.request_call(room_peer)
+                        targets = [app.peers.get(name.lower()) for name in argument.split()]
+                        if not all(targets):
+                            raise ValueError("use: /call [name ...] (each person must be connected)")
+                    else:
+                        targets = [app.peers.get(app.room or "")]
+                        if not targets[0]:
+                            raise ValueError("open a room before calling")
+                    for target in targets:
+                        app.request_call(target)
                 elif command == "acceptcall":
                     peer = app.peers.get(argument.lower())
                     if not peer:

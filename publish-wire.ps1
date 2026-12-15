@@ -23,7 +23,7 @@ $versionText = Get-Content -Raw .\VERSION.txt
 $versionText = $versionText -replace 'Wire v\d+\.\d+\.\d+', "Wire v$Version"
 [IO.File]::WriteAllText((Join-Path $root 'VERSION.txt'), $versionText)
 
-& .\.venv\Scripts\python.exe -m py_compile .\wire.py .\wire_webrtc.py .\wire-server.py .\scripts\sign_release.py
+& .\.venv\Scripts\python.exe -m py_compile .\wire.py .\wire_webrtc.py .\wire_voice.py .\wire-server.py .\scripts\sign_release.py
 if ($LASTEXITCODE -ne 0) { throw 'Python compilation failed.' }
 & .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 if ($LASTEXITCODE -ne 0) { throw 'Tests failed; the release was not published.' }
