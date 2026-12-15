@@ -1122,6 +1122,11 @@ class WebRTCShare:
         # NVENC then falls back to x264. Never require a GPU to share.
         preferred = "H264" if requested == "AUTO" and "H264" in available else requested
         selected = [item for item in codecs if item.mimeType.rsplit("/", 1)[-1].upper() == preferred]
+        if not selected and "H264" in available:
+            # An unavailable choice (e.g. AV1 in this aiortc build) falls back
+            # to H.264 so the GPU encoder can still be used.
+            preferred = "H264"
+            selected = [item for item in codecs if item.mimeType.rsplit("/", 1)[-1].upper() == "H264"]
         if not selected:
             selected = codecs
             preferred = selected[0].mimeType.rsplit("/", 1)[-1].upper() if selected else "auto"
