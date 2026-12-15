@@ -214,56 +214,25 @@ class TransportTests(unittest.TestCase):
             client.close(); worker.join(timeout=5)
         server.STATE, server.BACKUPS_FILE = original_state, original_backups
 
-    def test_relay_limits_reject_queue_floods_and_rate_bursts(self):
+    def test_directory_refuses_pre_1_6_clients_and_payload_requests(self):
         server = load_server_module()
-        original = (server.STATE, server.USERS_FILE, server.QUEUES_FILE,
-                    server.MAX_OFFLINE_QUEUE_PACKETS, server.MAX_OFFLINE_QUEUE_BYTES,
-                    server.RELAY_RATE_BYTES_PER_SECOND, server.RELAY_RATE_BURST_BYTES)
-        with tempfile.TemporaryDirectory() as temporary:
-            server.STATE = Path(temporary)
-            server.USERS_FILE, server.QUEUES_FILE = server.STATE / "users.json", server.STATE / "offline-queue.json"
-            server.save_users({"target": {"name": "target"}})
-            server.ONLINE.clear()
-            server.MAX_OFFLINE_QUEUE_PACKETS, server.MAX_OFFLINE_QUEUE_BYTES = 2, 100
-            packet = {"type": "relay", "payload": "x" * 20}
-            self.assertTrue(server.deliver_or_queue("target", packet))
-            self.assertTrue(server.deliver_or_queue("target", packet))
-            self.assertFalse(server.deliver_or_queue("target", packet))
-            server.RELAY_RATE_BYTES_PER_SECOND, server.RELAY_RATE_BURST_BYTES = 1, 10
-            server.RELAY_BUDGETS.clear()
-            self.assertTrue(server.allow_relay("sender", 8))
-            self.assertFalse(server.allow_relay("sender", 8))
-        (server.STATE, server.USERS_FILE, server.QUEUES_FILE,
-         server.MAX_OFFLINE_QUEUE_PACKETS, server.MAX_OFFLINE_QUEUE_BYTES,
-         server.RELAY_RATE_BYTES_PER_SECOND, server.RELAY_RATE_BURST_BYTES) = original
-
-    def test_attachment_pacing_reserves_one_shared_budget(self):
-        app = wire.Wire()
-        original_rate, original_monotonic, original_sleep = (
-            wire.RELAY_UPLOAD_BYTES_PER_SECOND, wire.time.monotonic, wire.time.sleep
-        )
-        clock, delays = [100.0], []
-        wire.RELAY_UPLOAD_BYTES_PER_SECOND = 1000
-        wire.time.monotonic = lambda: clock[0]
-
-        def pretend_sleep(delay):
-            delays.append(delay)
-            clock[0] += delay
-
-        wire.time.sleep = pretend_sleep
-        try:
-            app.pace_relay_upload(100)
-            app.pace_relay_upload(100)
-        finally:
-            wire.RELAY_UPLOAD_BYTES_PER_SECOND, wire.time.monotonic, wire.time.sleep = (
-                original_rate, original_monotonic, original_sleep
-            )
-        self.assertEqual(len(delays), 1)
-        self.assertGreater(delays[0], 0)
+        client, service = socket.socketpair()
+        worker = threading.Thread(target=server.handle, args=(service, ("127.0.0.1", 1)))
+        worker.start()
+        server.send(client, {"type": "hello", "name": "olduser", "public": "x", "sign_public": "y"})
+        reply = server.receive(client)
+        self.assertEqual(reply["type"], "error")
+        self.assertIn("1.6.0", reply["message"])
+        client.close(); worker.join(timeout=5)
+        self.assertFalse(hasattr(server, "deliver_or_queue"))
+        self.assertFalse(hasattr(server, "allow_relay"))
+        self.assertFalse(hasattr(wire.Wire, "relay_peer"))
+        self.assertTrue(server.client_version_ok("1.6.0"))
+        self.assertFalse(server.client_version_ok("1.5.9"))
 
     def test_group_creation_respects_invite_permission(self):
         server = load_server_module()
-        original = (server.STATE, server.USERS_FILE, server.GROUPS_FILE, server.QUEUES_FILE)
+        original = (server.STATE, server.USERS_FILE, server.GROUPS_FILE)
         signing = ed25519.Ed25519PrivateKey.generate()
         public = base64.b64encode(b"p" * 32).decode("ascii")
         signing_public = base64.b64encode(signing.public_key().public_bytes_raw()).decode("ascii")
@@ -271,7 +240,6 @@ class TransportTests(unittest.TestCase):
             server.STATE = Path(temporary)
             server.USERS_FILE = server.STATE / "users.json"
             server.GROUPS_FILE = server.STATE / "groups.json"
-            server.QUEUES_FILE = server.STATE / "offline-queue.json"
             server.save_users({
                 "owner": {"name": "owner", "public": public, "sign_public": signing_public},
                 "privateuser": {"name": "privateuser", "public": public, "sign_public": signing_public, "allow_group_invites": False},
@@ -279,7 +247,7 @@ class TransportTests(unittest.TestCase):
             client, service = socket.socketpair()
             worker = threading.Thread(target=server.handle, args=(service, ("127.0.0.1", 1)))
             worker.start()
-            server.send(client, {"type": "hello", "name": "owner", "public": public, "sign_public": signing_public})
+            server.send(client, {"type": "hello", "version": "1.6.0", "name": "owner", "public": public, "sign_public": signing_public})
             challenge = server.receive(client)
             nonce = base64.b64decode(challenge["nonce"])
             directory_public = base64.b64decode(challenge["server_sign_public"])
@@ -291,14 +259,14 @@ class TransportTests(unittest.TestCase):
             server.send(client, {"type": "prove", "signature": base64.b64encode(signature).decode("ascii")})
             ready = server.receive(client)
             self.assertEqual(ready["type"], "ready")
-            self.assertEqual(ready["relay_rate"], server.RELAY_RATE_BYTES_PER_SECOND)
+            self.assertNotIn("relay_rate", ready)
             server.send(client, {"type": "group_create", "name": "consent", "members": ["privateuser"]})
             self.assertEqual(server.receive(client)["type"], "group_list")
             group = server.load_groups()["consent"]
             self.assertEqual(group["members"], ["owner"])
             self.assertEqual(group["invites"], [])
             client.close(); worker.join(timeout=5)
-        server.STATE, server.USERS_FILE, server.GROUPS_FILE, server.QUEUES_FILE = original
+        server.STATE, server.USERS_FILE, server.GROUPS_FILE = original
 
     def test_server_rejects_slow_unauthed_connections_and_caps_workers(self):
         server = load_server_module()
