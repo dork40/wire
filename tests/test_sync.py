@@ -29,7 +29,7 @@ class EncryptedSyncTests(unittest.TestCase):
         worker = threading.Thread(target=server.handle, args=(service, ("127.0.0.1", 1)))
         worker.start()
         signing_public = base64.b64encode(signing.public_key().public_bytes_raw()).decode("ascii")
-        server.send(client, {"type": "hello", "name": name, "public": public,
+        server.send(client, {"type": "hello", "version": "1.6.0", "name": name, "public": public,
                              "sign_public": signing_public})
         challenge = server.receive(client)
         nonce = base64.b64decode(challenge["nonce"])
@@ -100,7 +100,7 @@ class EncryptedSyncTests(unittest.TestCase):
         """Exercise login, encrypted upload, persistence, reconnect, fetch, and merge."""
         server = load_server_module()
         original_paths = (server.STATE, server.USERS_FILE, server.GROUPS_FILE,
-                          server.QUEUES_FILE, server.SYNC_FILE, server.BACKUPS_FILE)
+                          server.SYNC_FILE, server.BACKUPS_FILE)
         original_settings = wire.SETTINGS_FILE
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -109,7 +109,6 @@ class EncryptedSyncTests(unittest.TestCase):
                 server.STATE.mkdir()
                 server.USERS_FILE = server.STATE / "users.json"
                 server.GROUPS_FILE = server.STATE / "groups.json"
-                server.QUEUES_FILE = server.STATE / "offline-queue.json"
                 server.SYNC_FILE = server.STATE / "encrypted-sync.json"
                 server.BACKUPS_FILE = server.STATE / "identity-backups.json"
                 server.ONLINE.clear()
@@ -137,7 +136,7 @@ class EncryptedSyncTests(unittest.TestCase):
                 server.send(first, {"type": "sync_put_settings", "blob": settings_blob})
                 self.assertEqual(server.receive(first), {"type": "sync_saved", "kind": "settings"})
                 server.send(first, {"type": "sync_put_message", "id": record["id"], "blob": message_blob})
-                self.assertEqual(server.receive(first), {"type": "sync_saved", "kind": "message"})
+                self.assertEqual(server.receive(first)["message"], "unknown request")  # no message store
                 first.close(); first_worker.join(timeout=5)
                 self.assertFalse(first_worker.is_alive())
 
@@ -156,7 +155,7 @@ class EncryptedSyncTests(unittest.TestCase):
                 app.history_path = lambda peer: root / "device-two" / f"{peer}.wire"
                 app.apply_sync_state(fetched)
                 self.assertFalse(app.settings["notifications"])
-                self.assertEqual(app.read_history("bob")[0]["text"], "arrived on device two")
+                self.assertEqual(fetched["messages"], [])
 
                 second.close(); second_worker.join(timeout=5)
                 self.assertFalse(second_worker.is_alive())
@@ -165,7 +164,7 @@ class EncryptedSyncTests(unittest.TestCase):
             finally:
                 server.ONLINE.clear()
                 (server.STATE, server.USERS_FILE, server.GROUPS_FILE,
-                 server.QUEUES_FILE, server.SYNC_FILE, server.BACKUPS_FILE) = original_paths
+                 server.SYNC_FILE, server.BACKUPS_FILE) = original_paths
                 wire.SETTINGS_FILE = original_settings
 
 

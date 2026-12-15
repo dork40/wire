@@ -32,6 +32,22 @@ PipeWire/XDG Desktop Portal backend is implemented and tested.
 New installs automatically connect to the Wire username directory at
 `wirecmd.ddns.net`; no IP address or server command is needed for normal use.
 
+## What's new in Wire 1.6.0
+
+- Fully peer-to-peer. Chat, images, files, video, voice and screen share go
+  directly between the two computers over WebRTC (STUN finds the path). The
+  server only introduces people and passes the connection setup along.
+- If no direct path exists, Wire falls back to a TURN relay and tells you; the
+  relay only carries encrypted DTLS traffic.
+- Wire's own end-to-end encryption still runs on top of WebRTC's.
+- Files move in 128 KiB chunks, each hash-checked, with a final SHA-256 check.
+  An interrupted download continues with `/file resume <code>`.
+- Large images are sent as WebP when that is smaller; `/send --original <path>`
+  sends the file untouched. Videos are never re-encoded.
+- Groups are a mesh: each member gets their own encrypted copy directly.
+- Breaking: Wire 1.6.0 cannot talk to 1.4.x/1.5.x, and 1.6 servers refuse
+  older clients. Everyone needs to `/update`.
+
 ## What's new in Wire 1.5.0
 
 - Direct rooms now use a fresh X25519 key for every connection, signed with
@@ -133,11 +149,10 @@ The directory address is saved after `server <host> [port]` is used once. In a n
 Passwords are never stored in plaintext. They derive a local key that encrypts
 the X25519 and Ed25519 private identities on disk. Wire does not store a copy of
 that derived key. New accounts use scrypt with OWASP-equivalent parameters.
-Messages use X25519, HKDF-SHA256, and AES-256-GCM. Direct rooms add a
-per-connection ephemeral X25519 key (forward secrecy); rooms relayed through
-the directory still use the long-term X25519 key pair only.
+Messages use X25519, HKDF-SHA256, and AES-256-GCM, with a per-connection
+ephemeral X25519 key (forward secrecy) in every room.
 
-The directory stores public identity keys and forwards encrypted packets only.
+The directory stores public identity keys and relays connection setup only.
 Directory traffic uses TLS with trust-on-first-use key pinning. Peer identity
 records and direct handshakes are signed, and peer identities are pinned after
 first contact. If Wire reports that a directory or peer identity changed, stop
@@ -149,11 +164,13 @@ The directory server (yours, if you self-host) can see:
 
 - usernames, public identity keys, and when each user is online
 - IP addresses of connected clients
-- who opens a room with whom, and the size and timing of relayed packets
-- encrypted blobs it stores for you: identity backup and multi-device sync
+- who opens a room with whom, and group names and membership
+- WebRTC connection setup (SDP): the IP addresses and ports each side offers
+- encrypted blobs it stores for you: identity backup and synced settings
 
-It cannot see message text, images, files, voice, or screen share contents.
-Relayed chat and file packets are AES-256-GCM ciphertext made with keys only
-the two people in the room have. Screen share and calls use WebRTC
-(DTLS-SRTP); they go direct when STUN finds a path, or through a TURN relay
-that only carries encrypted media.
+It never receives message text, images, files, video, voice, or screen share
+contents, not even encrypted: those travel peer-to-peer over WebRTC (DTLS),
+with Wire's own AES-256-GCM encryption on top using keys only the two people
+have. It stores no messages and has no offline queue, so a message reaches
+someone only while they are online. When no direct path exists, a TURN
+relay forwards DTLS records it cannot decrypt.

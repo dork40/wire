@@ -51,7 +51,8 @@ Image.MAX_IMAGE_PIXELS = 50_000_000
 import numpy as np
 from pywebrtc_audio import AudioProcessor
 import mss
-from wire_webrtc import WebRTCShare, configure_turn, network_diagnostics, probe_h264_hardware
+from wire_webrtc import WebRTCShare, configure_turn, ice_configuration, network_diagnostics, probe_h264_hardware
+import wire_p2p
 
 try:
     from prompt_toolkit import PromptSession
@@ -158,11 +159,17 @@ MAX_MESSAGE_CHARS = 32_000
 FILE_CHUNK_BYTES = 64 * 1024
 # The directory accepts up to 1 MB frames, but small chunks avoid making text,
 # voice, and control packets wait behind a huge encoded video/file packet.
-RELAY_FILE_CHUNK_BYTES = 24 * 1024
+# Peer-to-peer attachments travel over a WebRTC data channel, so they are not
+# bound by the directory's relay budget: bigger chunks, each with its own hash.
+P2P_FILE_CHUNK_BYTES = 128 * 1024
+P2P_CONNECT_SECONDS = 45
+# Directories refuse clients older than this: 1.6 is peer-to-peer only.
+PROTOCOL_VERSION = "1.6.0"
+# Images at least this large are re-encoded to WebP when that saves space;
+# "/send --original <path>" always sends the file untouched.
+WEBP_MIN_BYTES = 256 * 1024
 # Conservative fallback for older directories that do not advertise their
 # relay capacity. Newer directories negotiate a much higher safe pace.
-RELAY_UPLOAD_BYTES_PER_SECOND = 4 * 1024 * 1024
-RELAY_UPLOAD_EXPANSION = 1.42
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v"}
 TRANSFER_TEMP_DIR = DATA / "transfer-temp"
 STREAM_RESOLUTIONS = [(640, 360), (854, 480), (1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)]
@@ -860,10 +867,6 @@ def directory_identity_bytes(name: str, public: bytes, sign_public: bytes) -> by
     return b"wire-directory-identity-v1\0" + name.lower().encode("utf-8") + b"\0" + public + sign_public
 
 
-def peer_hello_bytes(name: str, public: bytes, sign_public: bytes, nonce: bytes, timestamp: int) -> bytes:
-    return (b"wire-peer-hello-v2\0" + name.lower().encode("utf-8") + b"\0" + public
-            + sign_public + nonce + struct.pack("!q", timestamp))
-
 
 def peer_hello_v3_bytes(name: str, public: bytes, sign_public: bytes, ephemeral: bytes,
                         nonce: bytes, timestamp: int) -> bytes:
@@ -902,7 +905,6 @@ class Peer:
     sock: Optional[socket.socket]
     key: bytes
     public_key: bytes
-    relay: Optional[Callable[[dict], None]] = None
     # Voice capture, acknowledgements, file workers, and the command loop can
     # all send at once.  A direct socket is a byte stream, so protect its
     # length-prefixed packets from being interleaved by those threads.
@@ -930,9 +932,7 @@ class Peer:
         return True
 
     def _send_packet(self, packet: dict) -> None:
-        if self.relay:
-            self.relay(packet)
-        elif self.sock:
+        if self.sock:
             with self.send_lock:
                 send_frame(self.sock, packet)
         else:
@@ -1088,9 +1088,6 @@ class Wire:
         # One paced budget is shared by every attachment worker.  The relay
         # limits a user, not an individual file, so separate workers must not
         # each assume they own the full bandwidth allowance.
-        self.relay_upload_lock = threading.Lock()
-        self.relay_next_send_at = 0.0
-        self.relay_upload_bytes_per_second = RELAY_UPLOAD_BYTES_PER_SECOND
         self.requests: dict[str, str] = {}
         self.incoming_images: dict[str, dict] = {}
         self.pending_images: dict[str, dict] = {}
@@ -1121,6 +1118,13 @@ class Wire:
         self.direct_handshake_slots = threading.BoundedSemaphore(16)
         self.pending_sockets: set[socket.socket] = set()
         self.pending_sockets_lock = threading.Lock()
+        # Peer-to-peer state: the directory only signals; payloads use these.
+        self.p2p: Optional[wire_p2p.P2PConnector] = None
+        self.p2p_lock = threading.Lock()
+        self.p2p_expected: dict[str, dict] = {}
+        self.links: dict[str, Peer] = {}
+        self.group_outbox: dict[str, list] = {}
+        self.group_senders: set[str] = set()
 
     def start_worker(self, target: Callable, *args: object) -> threading.Thread:
         """Track workers so shutdown can drain them before Python finalizes stdout."""
@@ -1362,7 +1366,7 @@ class Wire:
             verifier.verify(signature, peer_hello_v3_bytes(peer_name, peer_public, sign_public,
                                                            peer_ephemeral, nonce, timestamp))
         else:
-            verifier.verify(signature, peer_hello_bytes(peer_name, peer_public, sign_public, nonce, timestamp))
+            raise ValueError(f"{peer_name} runs an older Wire; ask them to update to 1.6.0")
         self.verify_peer_identity(peer_name, peer_public, sign_public)
         shared = self.private.exchange(x25519.X25519PublicKey.from_public_bytes(peer_public))
         with self.hello_ephemerals_lock:
@@ -1371,15 +1375,12 @@ class Wire:
             # The peer derives a v3 key; falling back here would only give two
             # different keys and a room that silently fails to decrypt.
             raise ValueError("handshake expired; try again")
-        if peer_ephemeral and my_ephemeral is not None:
-            ephemeral_shared = my_ephemeral.exchange(x25519.X25519PublicKey.from_public_bytes(peer_ephemeral))
-            key = session_key(shared, ephemeral_shared, [nonce, unb64(mine["nonce"])],
-                              [peer_ephemeral, unb64(mine["ephemeral"])])
-            forward_secret = True
-        else:
-            key = session_key(shared, None, [], [])
-            forward_secret = False
-            say(f"{peer_name} runs an older Wire: this connection has no forward secrecy; ask them to /update")
+        if my_ephemeral is None:
+            raise ValueError("handshake expired; try again")
+        ephemeral_shared = my_ephemeral.exchange(x25519.X25519PublicKey.from_public_bytes(peer_ephemeral))
+        key = session_key(shared, ephemeral_shared, [nonce, unb64(mine["nonce"])],
+                          [peer_ephemeral, unb64(mine["ephemeral"])])
+        forward_secret = True
         peer = Peer(peer_name, sock, key, peer_public)
         peer.sign_public = sign_public
         peer.forward_secret = forward_secret
@@ -1514,18 +1515,6 @@ class Wire:
         blob = Fernet(self.history_key).encrypt(payload).decode("ascii")
         try:
             self.server_send({"type": "sync_put_settings", "blob": blob})
-        except (OSError, ConnectionError):
-            pass
-
-    def sync_record(self, peer_name: str, record: dict) -> None:
-        if not self.server or not self.history_key or not valid_transfer_id(record.get("id")):
-            return
-        if not re.fullmatch(r"(?:group-)?[A-Za-z0-9_-]{3,40}", peer_name):
-            return
-        payload = json.dumps({"peer": peer_name, "record": record}, separators=(",", ":")).encode("utf-8")
-        blob = Fernet(self.history_key).encrypt(payload).decode("ascii")
-        try:
-            self.server_send({"type": "sync_put_message", "id": record["id"], "blob": blob})
         except (OSError, ConnectionError):
             pass
 
@@ -1846,7 +1835,6 @@ class Wire:
             encrypted = Fernet(self.history_key).encrypt(json.dumps(records[-500:], separators=(",", ":")).encode("utf-8"))
             replace_private_bytes(self.history_path(peer_name), encrypted)
             changed = records[-1]
-        self.sync_record(peer_name, changed)
         return message_id
 
     def save_history(self, peer_name: str, records: list[dict], changed: dict | None = None) -> None:
@@ -1855,8 +1843,6 @@ class Wire:
             raise ValueError("sign in first")
         encrypted = Fernet(self.history_key).encrypt(json.dumps(records[-500:], separators=(",", ":")).encode("utf-8"))
         replace_private_bytes(self.history_path(peer_name), encrypted)
-        if changed:
-            self.sync_record(peer_name, changed)
 
     def matching_message(self, peer_name: str, prefix: str, own_only: bool = False) -> tuple[list[dict], dict]:
         records = self.read_history(peer_name)
@@ -2025,27 +2011,6 @@ class Wire:
             raise
         return archive
 
-    @staticmethod
-    def direct_packet(key: bytes, frame: dict) -> dict:
-        nonce = os.urandom(12)
-        raw = json.dumps(frame, separators=(",", ":")).encode("utf-8")
-        data = AESGCM(key).encrypt(nonce, raw, b"wire-v1-direct-file")
-        return {"type": "file", "nonce": b64(nonce), "data": b64(data)}
-
-    @staticmethod
-    def read_direct_packet(sock: socket.socket, key: bytes) -> dict:
-        packet = recv_frame(sock)
-        if packet.get("type") != "file":
-            raise ValueError("invalid direct file connection")
-        raw = AESGCM(key).decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-direct-file")
-        frame = json.loads(raw.decode("utf-8"))
-        if not isinstance(frame, dict):
-            raise ValueError("invalid direct file frame")
-        return frame
-
-    def send_direct_packet(self, sock: socket.socket, key: bytes, frame: dict) -> None:
-        send_frame(sock, self.direct_packet(key, frame))
-
     def send_file(self, peer: Peer, value: str) -> None:
         path = Path(value.strip().strip('"')).expanduser()
         cleanup = False
@@ -2069,10 +2034,8 @@ class Wire:
         }
         self.outgoing_files[file_id] = {"path": path, "offer": offer, "peer": peer, "cleanup": cleanup}
         try:
-            # The existing directory's offer route is only used for signalling.
-            # Bytes stay encrypted with the peer key and travel over the already
-            # connected directory relay, so this also works through NAT/firewalls.
-            self.server_send({"type": "direct_offer", "to": peer.name, "port": 1, "offer": offer})
+            # The offer travels end-to-end encrypted over the peer-to-peer room.
+            peer.send_control({"kind": "file_offer", "offer": offer})
         except Exception:
             self.outgoing_files.pop(file_id, None)
             if cleanup:
@@ -2080,28 +2043,33 @@ class Wire:
             raise
         say(f"file offer sent: {path.name} (waiting for them to accept)")
 
-    def relay_send_file_worker(self, file_id: str) -> None:
+    def relay_send_file_worker(self, file_id: str, offset: int = 0) -> None:
         state = self.outgoing_files.get(file_id)
         if not state:
             return
         peer, offer, path = state["peer"], state["offer"], state["path"]
         try:
-            peer.send_file_frame({"kind": "start", "id": file_id, "name": offer["name"], "size": offer["size"], "sha256": offer["sha256"]})
-            sent, started, last_status = 0, time.monotonic(), 0.0
+            peer.send_file_frame({"kind": "start", "id": file_id, "name": offer["name"], "size": offer["size"], "sha256": offer["sha256"], "offset": offset})
+            sent, started, last_status = offset, time.monotonic(), 0.0
             with path.open("rb") as handle:
-                while chunk := handle.read(RELAY_FILE_CHUNK_BYTES):
-                    self.pace_relay_upload(len(chunk))
-                    peer.send_file_frame({"kind": "chunk", "id": file_id, "data": b64(chunk)})
+                handle.seek(offset)
+                while chunk := handle.read(P2P_FILE_CHUNK_BYTES):
+                    # The data channel applies backpressure (bufferedAmount),
+                    # so a large file never queues up in memory.
+                    peer.send_file_frame({"kind": "chunk", "id": file_id, "offset": sent, "sha256": hashlib.sha256(chunk).hexdigest(), "data": b64(chunk)})
                     sent += len(chunk)
                     if time.monotonic() - last_status >= 0.5:
                         self.transfer_status("uploading", path.name, sent, offer["size"], started)
                         last_status = time.monotonic()
             peer.send_file_frame({"kind": "end", "id": file_id, "size": sent})
         except Exception as exc:
+            if isinstance(exc, (ConnectionError, OSError)):
+                # The receiver keeps its partial file; /file resume continues.
+                say(f"upload interrupted; waiting for {peer.name} to resume {path.name}")
+                return
             # Tell the receiver to discard the partial file when possible;
             # otherwise it would wait forever for a checksum that cannot pass.
             try:
-                self.pace_relay_upload(256)
                 peer.send_control({"kind": "file_relay_abort", "id": file_id})
             except (OSError, ConnectionError):
                 pass
@@ -2109,64 +2077,6 @@ class Wire:
             self.outgoing_files.pop(file_id, None)
             if state.get("cleanup"):
                 path.unlink(missing_ok=True)
-
-    def direct_send_worker(self, file_id: str) -> None:
-        state = self.outgoing_files.get(file_id)
-        if not state:
-            return
-        listener, peer, offer, path = state["listener"], state["peer"], state["offer"], state["path"]
-        connection: Optional[socket.socket] = None
-        completed = False
-        deadline = time.monotonic() + 600
-        try:
-            while time.monotonic() < deadline and not completed:
-                listener.settimeout(max(1, deadline - time.monotonic()))
-                try:
-                    connection, _address = listener.accept()
-                    connection.settimeout(30)
-                    hello = self.read_direct_packet(connection, peer.key)
-                    offset = hello.get("offset", 0)
-                    if hello.get("kind") != "hello" or hello.get("id") != file_id or not hmac.compare_digest(str(hello.get("token", "")), offer["token"]) or not isinstance(offset, int) or not 0 <= offset <= offer["size"]:
-                        raise ValueError("file receiver could not be verified")
-                    self.send_direct_packet(connection, peer.key, {"kind": "start", "id": file_id, "offset": offset})
-                    with path.open("rb") as handle:
-                        handle.seek(offset)
-                        sent = offset
-                        started, last_status = time.monotonic(), 0.0
-                        while chunk := handle.read(FILE_CHUNK_BYTES):
-                            self.send_direct_packet(connection, peer.key, {"kind": "chunk", "id": file_id, "data": b64(chunk)})
-                            sent += len(chunk)
-                            if time.monotonic() - last_status >= 0.5:
-                                self.transfer_status("uploading", path.name, sent, offer["size"], started)
-                                last_status = time.monotonic()
-                    self.send_direct_packet(connection, peer.key, {"kind": "end", "id": file_id, "size": sent})
-                    receipt = self.read_direct_packet(connection, peer.key)
-                    if receipt.get("kind") != "complete" or receipt.get("id") != file_id:
-                        raise ConnectionError("receiver did not verify the file")
-                    completed = True
-                    say(f"sent file directly: {path.name}")
-                    restart_blank_prompt_after_background_output()
-                except socket.timeout:
-                    break
-                except (ConnectionError, OSError):
-                    say(f"upload interrupted; waiting for {peer.name} to resume {path.name}")
-                finally:
-                    if connection:
-                        try: connection.close()
-                        except OSError: pass
-                        connection = None
-            if not completed:
-                say(f"file offer expired: {path.name}")
-        except Exception as exc:
-            say(f"file transfer stopped: {exc}")
-        finally:
-            self.outgoing_files.pop(file_id, None)
-            if state.get("cleanup"):
-                path.unlink(missing_ok=True)
-            try:
-                listener.close()
-            except OSError:
-                pass
 
     def answer_file_offer(self, code: str, accept: bool) -> None:
         matches = [key for key in self.pending_files if key.startswith(code.lower())]
@@ -2196,7 +2106,7 @@ class Wire:
             number += 1
         temp = files_dir / f".{name}.{file_id}.part"
         temp.unlink(missing_ok=True)
-        self.incoming_files[file_id] = {"peer": peer, "offer": offer, "path": target, "temp": temp, "written": 0, "hasher": hashlib.sha256(), "started": time.monotonic(), "last_status": 0.0}
+        self.incoming_files[file_id] = {"peer": peer, "offer": offer, "path": target, "temp": temp, "written": 0, "hasher": hashlib.sha256(), "started": time.monotonic(), "last_status": 0.0, "p2p": peer.sock is not None}
         peer.send_control({"kind": "file_relay_accept", "id": file_id})
         say("accepting encrypted file transfer...")
 
@@ -2212,11 +2122,19 @@ class Wire:
             if kind == "start":
                 if frame.get("name") != offer["name"] or frame.get("size") != offer["size"] or frame.get("sha256") != offer["sha256"]:
                     raise ValueError("sender changed the file offer")
-                state["temp"].write_bytes(b"")
+                if frame.get("offset", 0) != state["written"]:
+                    raise ValueError("sender resumed at the wrong place")
+                if state["written"] == 0:
+                    state["temp"].write_bytes(b"")
             elif kind == "chunk":
                 chunk = unb64(frame.get("data", ""))
-                if not chunk or len(chunk) > RELAY_FILE_CHUNK_BYTES or state["written"] + len(chunk) > offer["size"]:
+                if not chunk or len(chunk) > P2P_FILE_CHUNK_BYTES or state["written"] + len(chunk) > offer["size"]:
                     raise ValueError("invalid file chunk")
+                if frame.get("offset") != state["written"]:
+                    raise ValueError("invalid file chunk")
+                chunk_hash = frame.get("sha256")
+                if not (isinstance(chunk_hash, str) and hmac.compare_digest(hashlib.sha256(chunk).hexdigest(), chunk_hash)):
+                    raise ValueError("file chunk failed verification")
                 with state["temp"].open("ab") as handle:
                     handle.write(chunk)
                 state["hasher"].update(chunk)
@@ -2254,99 +2172,28 @@ class Wire:
         if len(matches) != 1:
             raise ValueError("no paused transfer with that code")
         state = self.paused_files[matches[0]]
-        self.start_worker(self.direct_receive_worker, state["peer"], state["host"], state["port"], state["offer"], state["target"])
-        say("resuming encrypted file transfer...")
+        self.resume_p2p_file(matches[0], state)
 
-    def direct_receive_worker(self, peer: Peer, host: str, port: int, offer: dict, target_override: Optional[Path] = None) -> None:
-        name = Path(str(offer.get("name", "file"))).name
-        size, file_id, token, expected_hash = offer.get("size"), offer.get("id"), offer.get("token"), offer.get("sha256")
-        if not name or not isinstance(size, int) or not 0 <= size <= MAX_FILE_BYTES or not valid_transfer_id(file_id) or not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{64}", token) or not isinstance(expected_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_hash):
-            say("file transfer rejected: invalid offer")
-            return
-        FILES_DIR = DOWNLOADS_DIR / "Files"
-        FILES_DIR.mkdir(parents=True, exist_ok=True)
-        target = target_override or FILES_DIR / name
-        if not target_override:
-            stem, suffix, number = target.stem, target.suffix, 2
-            while target.exists():
-                target = FILES_DIR / f"{stem} ({number}){suffix}"
-                number += 1
-        # The transfer ID makes the partial filename stable across reconnects.
-        temp = FILES_DIR / f".{name}.{file_id}.part"
-        connection: Optional[socket.socket] = None
-        try:
-            verified = False
-            # A short retry loop resumes transient disconnects without needing a
-            # new offer or another accept command.
-            for attempt in range(4):
-                written = temp.stat().st_size if temp.exists() else 0
-                if written > size:
-                    raise ValueError("saved partial file is larger than the offer")
-                digest = hashlib.sha256()
-                if written:
-                    with temp.open("rb") as previous:
-                        while chunk := previous.read(1024 * 1024): digest.update(chunk)
-                try:
-                    connection = socket.create_connection((host, port), timeout=15)
-                    connection.settimeout(30)
-                    self.send_direct_packet(connection, peer.key, {"kind": "hello", "id": file_id, "token": token, "offset": written})
-                    start = self.read_direct_packet(connection, peer.key)
-                    if start.get("kind") != "start" or start.get("id") != file_id or start.get("offset") != written:
-                        raise ValueError("sender did not verify the resume offset")
-                    started, last_status = time.monotonic(), 0.0
-                    with temp.open("ab") as handle:
-                        while True:
-                            frame = self.read_direct_packet(connection, peer.key)
-                            if frame.get("id") != file_id:
-                                raise ValueError("wrong file transfer")
-                            if frame.get("kind") == "end":
-                                if frame.get("size") != written:
-                                    raise ValueError("file size did not match")
-                                if written != size or not hmac.compare_digest(digest.hexdigest(), expected_hash):
-                                    raise ValueError("file failed verification")
-                                self.send_direct_packet(connection, peer.key, {"kind": "complete", "id": file_id})
-                                verified = True
-                                break
-                            if frame.get("kind") != "chunk" or not isinstance(frame.get("data"), str):
-                                raise ValueError("invalid file data")
-                            chunk = unb64(frame["data"])
-                            if not chunk or len(chunk) > FILE_CHUNK_BYTES or written + len(chunk) > size:
-                                raise ValueError("invalid file chunk")
-                            handle.write(chunk)
-                            digest.update(chunk)
-                            written += len(chunk)
-                            if time.monotonic() - last_status >= 0.5:
-                                self.transfer_status("downloading", name, written, size, started)
-                                last_status = time.monotonic()
-                    break
-                except (ConnectionError, OSError, socket.timeout):
-                    if attempt == 3:
-                        raise
-                    say(f"download interrupted at {written / 1024 / 1024:.1f} MB; resuming...")
-                    time.sleep(1)
-                finally:
-                    if connection:
-                        try: connection.close()
-                        except OSError: pass
-                        connection = None
-            if not verified:
-                raise ValueError("file failed verification")
-            temp.replace(target)
-            self.paused_files.pop(file_id, None)
-            say(f"\nfile received and verified: {target}")
-            toast(f"file received from {peer.name}: {name}")
-            if target.suffix.lower() in VIDEO_EXTENSIONS:
-                say(f"video received. Type /preview \"{target}\" to watch its first 5 seconds.")
-            restart_blank_prompt_after_background_output()
-        except Exception as exc:
-            self.paused_files[file_id] = {"peer": peer, "host": host, "port": port, "offer": offer, "target": target}
-            say(f"file transfer paused: {exc}; type /file resume {file_id[:6]} within 10 minutes")
-        finally:
-            if connection:
-                try:
-                    connection.close()
-                except OSError:
-                    pass
+    def resume_p2p_file(self, file_id: str, state: dict) -> None:
+        peer = self.peers.get(state["peer_name"].lower())
+        if not peer or not peer.sock:
+            raise ValueError("open a room with that person before accepting their file")
+        temp = state["temp"]
+        hasher, written = hashlib.sha256(), 0
+        if temp.exists():
+            with temp.open("rb") as handle:
+                while chunk := handle.read(1024 * 1024):
+                    hasher.update(chunk)
+                    written += len(chunk)
+        if written > state["offer"]["size"]:
+            temp.unlink(missing_ok=True)
+            hasher, written = hashlib.sha256(), 0
+        self.paused_files.pop(file_id, None)
+        self.incoming_files[file_id] = {"peer": peer, "offer": state["offer"], "path": state["target"], "temp": temp,
+                                        "written": written, "hasher": hasher, "started": time.monotonic(),
+                                        "last_status": 0.0, "p2p": True}
+        peer.send_control({"kind": "file_relay_accept", "id": file_id, "offset": written})
+        say("resuming encrypted file transfer...")
 
     def preview_video(self, value: str) -> None:
         path = Path(value.strip().strip('"')).expanduser()
@@ -2612,26 +2459,52 @@ class Wire:
         output.append("\x1b\\")
         say("".join(output))
 
-    def send_image(self, peer: Peer, value: str) -> None:
+    @staticmethod
+    def webp_copy(path: Path) -> Optional[Path]:
+        """Re-encode a large still image to WebP when that is clearly smaller."""
+        if path.suffix.lower() in (".gif", ".webp") or path.stat().st_size < WEBP_MIN_BYTES:
+            return None
+        TRANSFER_TEMP_DIR.mkdir(parents=True, exist_ok=True)
+        target = TRANSFER_TEMP_DIR / f"{path.stem}-{uuid.uuid4().hex[:8]}.webp"
+        try:
+            with Image.open(path) as image:
+                image.load()
+                lossless = path.suffix.lower() in (".png", ".bmp")
+                image.save(target, "WEBP", lossless=lossless, quality=90 if not lossless else 80, method=4)
+            if target.stat().st_size <= path.stat().st_size * 0.9:
+                return target
+        except Exception:
+            pass
+        target.unlink(missing_ok=True)
+        return None
+
+    def send_image(self, peer: Peer, value: str, original: bool = False) -> None:
         path = Path(value.strip().strip('"')).expanduser()
         if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS:
             raise ValueError("choose a PNG, JPG, GIF, BMP, or WEBP image")
+        name = path.name
+        converted = None if original else self.webp_copy(path)
+        if converted:
+            path, name = converted, f"{Path(name).stem}.webp"
         size = path.stat().st_size
         if size > MAX_IMAGE_BYTES:
             raise ValueError("images must be 20 MB or smaller")
         image_id = uuid.uuid4().hex
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        self.outgoing_images[image_id] = {"path": path, "name": path.name, "size": size, "sha256": digest}
-        peer.send_image_frame({"kind": "offer", "id": image_id, "name": path.name, "size": size, "sha256": digest})
-        say(f"image offer sent: {path.name} (waiting for them to accept)")
+        self.outgoing_images[image_id] = {"path": path, "name": name, "size": size, "sha256": digest}
+        peer.send_image_frame({"kind": "offer", "id": image_id, "name": name, "size": size, "sha256": digest})
+        say(f"image offer sent: {name} (waiting for them to accept)")
 
     def send_attachment(self, peer: Peer, value: str) -> None:
         """Use one send command: image flow for images, file flow for everything else."""
+        original = False
+        if value.strip().startswith("--original"):
+            original, value = True, value.strip()[len("--original"):].strip()
         path = Path(value.strip().strip('"')).expanduser()
         if not path.exists():
             raise ValueError(f"file or folder not found: {path}")
         if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
-            self.send_image(peer, value)
+            self.send_image(peer, value, original)
         else:
             self.send_file(peer, value)
 
@@ -2645,17 +2518,17 @@ class Wire:
             with path.open("rb") as handle:
                 index = 0
                 while chunk := handle.read(IMAGE_CHUNK_BYTES):
-                    self.pace_relay_upload(len(chunk))
                     peer.send_image_frame({"kind": "chunk", "id": image_id, "index": index, "data": b64(chunk)})
                     index += 1
             peer.send_image_frame({"kind": "end", "id": image_id})
-            say(f"sent image: {path.name}")
+            if path.parent == TRANSFER_TEMP_DIR:
+                path.unlink(missing_ok=True)
+            say(f"sent image: {state['name']}")
             # The recipient previews the received image. Do not open another
             # copy on the sender, especially when both Wire accounts happen
             # to be running on the same computer.
         except Exception as exc:
             try:
-                self.pace_relay_upload(256)
                 peer.send_control({"kind": "image_abort", "id": image_id})
             except (OSError, ConnectionError):
                 pass
@@ -2805,7 +2678,8 @@ class Wire:
         self.show_history(peer.name)
         restart_blank_prompt_after_background_output()
         redraw_prompt()
-        if peer.sock:
+        if peer.sock and not getattr(peer, "reader", False):
+            peer.reader = True
             self.start_worker(self.receive_loop, peer)
 
     def handle_message(self, peer: Peer, packet: dict) -> None:
@@ -2845,11 +2719,21 @@ class Wire:
                     say("screen share declined by the other person")
                 elif control.get("kind") in ("message_react", "message_edit", "message_delete", "message_delivered", "message_read"):
                     self.apply_message_control(peer, control)
+                elif control.get("kind") == "group_message":
+                    group = self.groups.get(str(control.get("group", "")).lower())
+                    text, message_id = control.get("text"), control.get("id")
+                    members = {str(member.get("name", "")).lower() for member in (group or {}).get("members", [])}
+                    if group and peer.name.lower() in members and isinstance(text, str) and len(text) <= MAX_MESSAGE_CHARS and isinstance(message_id, str) and not self.is_blocked(peer.name):
+                        self.show_group_message(group["name"], peer.name, text, message_id)
+                elif control.get("kind") == "file_offer" and isinstance(control.get("offer"), dict):
+                    self.show_file_offer(peer.name, control["offer"], None, None)
                 elif control.get("kind") == "file_relay_accept":
                     file_id = control.get("id")
                     state = self.outgoing_files.get(file_id) if isinstance(file_id, str) else None
-                    if state and state["peer"] is peer:
-                        self.start_worker(self.relay_send_file_worker, file_id)
+                    offset = control.get("offset", 0)
+                    if state and state["peer"].name.lower() == peer.name.lower() and isinstance(offset, int) and 0 <= offset <= state["offer"]["size"]:
+                        state["peer"] = peer
+                        self.start_worker(self.relay_send_file_worker, file_id, offset)
                 elif control.get("kind") == "file_relay_decline":
                     file_id = control.get("id")
                     state = self.outgoing_files.pop(file_id, None) if isinstance(file_id, str) else None
@@ -2957,7 +2841,7 @@ class Wire:
         self.save_history(peer.name, records, target)
         redraw_prompt()
 
-    def receive_loop(self, peer: Peer) -> None:
+    def receive_loop(self, peer: Peer, link: bool = False) -> None:
         try:
             while not self.closing.is_set():
                 packet = recv_frame(peer.sock)
@@ -2966,15 +2850,183 @@ class Wire:
             if not isinstance(exc, (ConnectionError, OSError)):
                 report_background_failure(f"room connection with {peer.name}", exc)
         finally:
-            self.peers.pop(peer.name.lower(), None)
-            if self.room == peer.name.lower():
-                self.room = None
+            key = peer.name.lower()
+            was_room = self.peers.get(key) is peer
+            if was_room:
+                self.peers.pop(key, None)
+                if self.room == key:
+                    self.room = None
+            if self.links.get(key) is peer:
+                self.links.pop(key, None)
             try:
                 peer.sock.close()
             except OSError:
                 pass
-            if not self.closing.is_set():
+            self.pause_peer_files(peer)
+            if not self.closing.is_set() and (was_room or not link):
                 say(f"\n{peer.name} disconnected")
+
+    # -- peer-to-peer connections ------------------------------------------
+    def p2p_allowed(self, name: str) -> bool:
+        if not isinstance(name, str) or self.is_blocked(name):
+            return False
+        key = name.lower()
+        return key in self.p2p_expected or self.group_member_entry(name) is not None
+
+    def group_member_entry(self, name: str) -> Optional[dict]:
+        for group in self.groups.values():
+            for member in group.get("members", []):
+                if isinstance(member, dict) and str(member.get("name", "")).lower() == name.lower():
+                    return member
+        return None
+
+    def p2p_expect(self, name: str, public: bytes, purpose: str) -> threading.Event:
+        with self.p2p_lock:
+            entry = self.p2p_expected.get(name.lower())
+            if entry and entry["public"] == public:
+                if purpose == "room":
+                    entry["purpose"] = "room"
+                return entry["event"]
+            entry = {"public": public, "purpose": purpose, "event": threading.Event()}
+            self.p2p_expected[name.lower()] = entry
+            return entry["event"]
+
+    def p2p_handshake(self, name: str, sock) -> Peer:
+        """Run Wire's signed v3 handshake over a fresh data channel.
+
+        Both sides send their hello first and then read the other's; the
+        channel buffers, so this is symmetric and cannot deadlock.
+        """
+        sock.settimeout(20)
+        mine = self.hello()
+        send_frame(sock, mine)
+        peer = self.make_peer(sock, recv_frame(sock), name, mine=mine)
+        sock.settimeout(None)
+        return peer
+
+    def p2p_ready(self, name: str, sock) -> None:
+        try:
+            with self.p2p_lock:
+                entry = self.p2p_expected.get(name.lower())
+            if entry is None:
+                member = self.group_member_entry(name)
+                if member is None:
+                    raise ValueError("unexpected peer-to-peer connection")
+                public, _ = self.verify_directory_peer(name, member.get("public"), member.get("sign_public"),
+                                                       member.get("identity_signature"))
+                self.p2p_expect(name, public, "link")
+                with self.p2p_lock:
+                    entry = self.p2p_expected.get(name.lower())
+            peer = self.p2p_handshake(name, sock)
+            if not hmac.compare_digest(peer.public_key, entry["public"]):
+                raise ValueError("peer key does not match the directory")
+        except Exception as exc:
+            sock.close()
+            if not self.closing.is_set() and not isinstance(exc, (ConnectionError, OSError)):
+                say(f"connection refused: {safe_terminal_text(exc)}")
+            return
+        with self.p2p_lock:
+            if self.p2p_expected.get(name.lower()) is entry:
+                self.p2p_expected.pop(name.lower(), None)
+        if getattr(sock, "relayed", False):
+            say(f"no direct path to {peer.name}; using the encrypted TURN relay (it cannot read your messages)")
+        if entry["purpose"] == "room":
+            self.links.pop(peer.name.lower(), None)
+            self.attach(peer)
+        else:
+            old = self.links.get(peer.name.lower())
+            self.links[peer.name.lower()] = peer
+            if old and old.sock:
+                old.sock.close()
+            peer.reader = True
+            self.start_worker(self.receive_loop, peer, True)
+        entry["event"].set()
+
+    def p2p_incoming(self, name: str, sock) -> None:
+        self.p2p_ready(name, sock)
+
+    def p2p_dial(self, name: str) -> None:
+        try:
+            sock = self.p2p.connect(name, timeout=P2P_CONNECT_SECONDS - 5)
+        except Exception:
+            return
+        self.p2p_ready(name, sock)
+
+    def open_p2p_room(self, name: str, public_value: str, sign_public_value: str, identity_signature: str) -> None:
+        """Turn a directory "accepted" into a direct, encrypted room."""
+        public, _ = self.verify_directory_peer(name, public_value, sign_public_value, identity_signature)
+        link = self.links.pop(name.lower(), None)
+        if link and link.sock and not getattr(link.sock, "closed", False):
+            self.attach(link)
+            return
+        event = self.p2p_expect(name, public, "room")
+        if self.p2p and self.p2p.offers_to(name):
+            self.p2p_dial(name)
+        if event.wait(P2P_CONNECT_SECONDS) or self.closing.is_set():
+            return
+        with self.p2p_lock:
+            self.p2p_expected.pop(name.lower(), None)
+        say(f"connection refused: could not reach {safe_terminal_text(name)} peer-to-peer")
+
+    def ensure_link(self, member: dict) -> Peer:
+        name = str(member.get("name", ""))
+        key = name.lower()
+        for table in (self.peers, self.links):
+            peer = table.get(key)
+            if peer and peer.sock and not getattr(peer.sock, "closed", False):
+                return peer
+        if not self.p2p:
+            raise ConnectionError("username directory is offline")
+        public, _ = self.verify_directory_peer(name, member.get("public"), member.get("sign_public"),
+                                               member.get("identity_signature"))
+        event = self.p2p_expect(name, public, "link")
+        if self.p2p.offers_to(name):
+            self.p2p_dial(name)
+        else:
+            self.p2p.ring(name)
+        event.wait(P2P_CONNECT_SECONDS)
+        peer = self.peers.get(key) or self.links.get(key)
+        if not peer:
+            with self.p2p_lock:
+                self.p2p_expected.pop(key, None)
+            raise ConnectionError(f"could not reach {name} peer-to-peer")
+        return peer
+
+    def queue_group_frame(self, member: dict, frame: dict) -> None:
+        key = str(member.get("name", "")).lower()
+        with self.p2p_lock:
+            self.group_outbox.setdefault(key, []).append((member, frame))
+            if key in self.group_senders:
+                return
+            self.group_senders.add(key)
+        self.start_worker(self.drain_group_outbox, key)
+
+    def drain_group_outbox(self, key: str) -> None:
+        while not self.closing.is_set():
+            with self.p2p_lock:
+                box = self.group_outbox.get(key) or []
+                if not box:
+                    self.group_outbox.pop(key, None)
+                    self.group_senders.discard(key)
+                    return
+                member, frame = box.pop(0)
+            try:
+                self.ensure_link(member).send_control(frame)
+            except Exception:
+                pass  # offline or unreachable: peer-to-peer has no server copy
+        with self.p2p_lock:
+            self.group_senders.discard(key)
+
+    def pause_peer_files(self, peer: Peer) -> None:
+        """Keep a partial peer-to-peer download so /file resume can finish it."""
+        for file_id, state in list(self.incoming_files.items()):
+            if state.get("peer") is not peer or not state.get("p2p"):
+                continue
+            self.incoming_files.pop(file_id, None)
+            self.paused_files[file_id] = {"p2p": True, "peer_name": peer.name, "offer": state["offer"],
+                                          "target": state["path"], "temp": state["temp"]}
+            if not self.closing.is_set():
+                say(f"file transfer paused: peer disconnected; type /file resume {file_id[:6]} within 10 minutes")
 
     def connect_server(self, host: Optional[str] = None, port: Optional[int] = None) -> None:
         self.require_login()
@@ -2988,7 +3040,7 @@ class Wire:
         sock, tls_public = open_directory_socket(str(host), int(port), timeout=8)
         self.directory_public = tls_public
         try:
-            send_frame(sock, {"type": "hello", "name": self.name, "public": b64(self.public),
+            send_frame(sock, {"type": "hello", "version": PROTOCOL_VERSION, "name": self.name, "public": b64(self.public),
                               "sign_public": b64(self.sign_public)})
             reply = recv_frame(sock)
             if reply.get("type") != "challenge":
@@ -3003,16 +3055,10 @@ class Wire:
             self.turn_configured = configure_turn(reply.get("turn"))
             sock.settimeout(None)
             self.server = sock
-            # New directories advertise their wire-byte relay allowance. Keep
-            # headroom for encryption/base64 expansion and normal chat/voice
-            # packets. This is fast on a LAN without exceeding the server's
-            # anti-flood budget; old servers retain the safe fallback.
-            advertised_rate = reply.get("relay_rate")
-            if isinstance(advertised_rate, int) and 1 * 1024 * 1024 <= advertised_rate <= 64 * 1024 * 1024:
-                self.relay_upload_bytes_per_second = max(
-                    RELAY_UPLOAD_BYTES_PER_SECOND,
-                    int(advertised_rate / RELAY_UPLOAD_EXPANSION * 0.85),
-                )
+            if self.p2p:
+                self.p2p.close()
+            self.p2p = wire_p2p.P2PConnector(self.name, self.server_send, self.p2p_allowed, self.p2p_incoming,
+                                             lambda: ice_configuration())
             self.start_worker(self.server_loop, sock)
             self.server_send({"type": "sync_fetch"})
             self.sync_preferences()
@@ -3048,35 +3094,6 @@ class Wire:
             raise ConnectionError("username directory is offline")
         with self.server_lock:
             send_frame(self.server, packet)
-
-    def pace_relay_upload(self, raw_bytes: int) -> None:
-        """Reserve relay bandwidth before sending an encrypted attachment frame."""
-        expanded = max(1, int(raw_bytes * RELAY_UPLOAD_EXPANSION) + 256)
-        duration = expanded / self.relay_upload_bytes_per_second
-        with self.relay_upload_lock:
-            now = time.monotonic()
-            scheduled = max(now, self.relay_next_send_at)
-            self.relay_next_send_at = scheduled + duration
-        delay = scheduled - now
-        if delay > 0:
-            time.sleep(delay)
-
-    def relay_send(self, username: str, packet: dict) -> None:
-        self.server_send({"type": "relay", "to": username, "packet": packet})
-
-    def relay_peer(self, name: str, public: str, sign_public_value: str, identity_signature: str) -> Peer:
-        self.require_login()
-        peer_public, _ = self.verify_directory_peer(name, public, sign_public_value, identity_signature)
-        shared = self.private.exchange(x25519.X25519PublicKey.from_public_bytes(peer_public))
-        key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"wire-v1").derive(shared)
-        return Peer(name, None, key, peer_public, lambda packet: self.relay_send(name, packet))
-
-    def attach_relay_peer(self, name: str, public: str, sign_public_value: str, identity_signature: str) -> None:
-        self.require_login()
-        if self.is_blocked(name):
-            say(f"ignored room from blocked user {name}")
-            return
-        self.attach(self.relay_peer(name, public, sign_public_value, identity_signature))
 
     def update_groups(self, entries: object) -> None:
         if not isinstance(entries, list):
@@ -3115,33 +3132,20 @@ class Wire:
         group = self.groups.get(group_name.lower())
         if not group:
             raise ValueError("unknown group; use group list first")
-        packets: dict[str, dict] = {}
         message_id = uuid.uuid4().hex
+        # Mesh: every member gets their own copy, encrypted with that pair's
+        # session key, over a direct data channel. The directory sees none of it.
+        frame = {"kind": "group_message", "group": group["name"], "id": message_id, "text": text}
         for member in group.get("members", []):
             name, public, sign_public_value, identity_signature = member.get("name"), member.get("public"), member.get("sign_public"), member.get("identity_signature")
             if not isinstance(name, str) or not isinstance(public, str) or not isinstance(sign_public_value, str) or not isinstance(identity_signature, str) or name.lower() == self.name.lower():
                 continue
-            peer = self.relay_peer(name, public, sign_public_value, identity_signature)
-            nonce = os.urandom(12)
-            data = AESGCM(peer.key).encrypt(nonce, text.encode("utf-8"), b"wire-v1-message")
-            packets[name.lower()] = {"type": "msg", "id": message_id, "nonce": b64(nonce), "data": b64(data)}
-        self.server_send({"type": "group_send", "group": group["name"], "packets": packets})
+            if not member.get("online"):
+                continue
+            self.queue_group_frame(member, frame)
         self.record_history(f"group-{group['name']}", self.name or "me", text, message_id)
 
-    def handle_group_message(self, packet: dict) -> None:
-        group, sender, public, sign_public_value, identity_signature, encrypted = packet.get("group"), packet.get("from"), packet.get("public"), packet.get("sign_public"), packet.get("identity_signature"), packet.get("packet")
-        if not isinstance(group, str) or not isinstance(sender, str) or not isinstance(public, str) or not isinstance(sign_public_value, str) or not isinstance(identity_signature, str) or not isinstance(encrypted, dict) or self.is_blocked(sender):
-            return
-        try:
-            peer = self.relay_peer(sender, public, sign_public_value, identity_signature)
-            if encrypted.get("type") != "msg":
-                return
-            text = AESGCM(peer.key).decrypt(unb64(encrypted["nonce"]), unb64(encrypted["data"]), b"wire-v1-message").decode("utf-8")
-            if len(text) > MAX_MESSAGE_CHARS:
-                return
-        except Exception:
-            return
-        message_id = encrypted.get("id") if isinstance(encrypted.get("id"), str) else uuid.uuid4().hex
+    def show_group_message(self, group: str, sender: str, text: str, message_id: str) -> None:
         self.record_history(f"group-{group}", sender, text, message_id)
         say(f"\n[{safe_terminal_text(group)}] {safe_terminal_text(sender)} > {safe_terminal_text(text)}")
         redraw_prompt()
@@ -3176,6 +3180,15 @@ class Wire:
             raise ValueError("unknown group; use /group list first")
         _, record = self.matching_message(f"group-{group['name']}", prefix)
         say(self.render_record(record, show_id=True))
+
+    def show_file_offer(self, sender: object, offer: dict, host: object, port: object) -> None:
+        code = offer.get("id", "")
+        if valid_transfer_id(code) and isinstance(offer.get("name"), str) and isinstance(offer.get("size"), int):
+            self.pending_files[code] = {"from": sender, "host": host, "port": port, "offer": offer}
+            say(f"\n{safe_terminal_text(sender)} wants to send {safe_terminal_text(offer['name'])} ({offer['size'] // 1024 // 1024} MB)")
+            for item in offer.get("contents", [])[:20]: say(f"  {safe_terminal_text(item)}")
+            say(f"Type /file accept {code[:6]} or /file decline {code[:6]}")
+            redraw_prompt()
 
     def server_loop(self, sock: socket.socket) -> None:
         try:
@@ -3254,22 +3267,11 @@ class Wire:
                         self.group_invites[group_name.lower()] = group_name
                         say(f"\n{inviter} invited you to group {group_name}. Type /group accept {group_name}")
                         redraw_prompt()
-                elif kind == "group_message":
-                    self.handle_group_message(packet)
                 elif kind == "pong":
                     ping_id = packet.get("id", "")
                     started = self.pending_pings.pop(ping_id, None)
                     if started is not None:
                         say(f"ping: {round((time.monotonic() - started) * 1000)} ms")
-                elif kind == "direct_offer":
-                    offer = packet.get("offer", {})
-                    code = offer.get("id", "")
-                    if valid_transfer_id(code) and isinstance(offer.get("name"), str) and isinstance(offer.get("size"), int):
-                        self.pending_files[code] = {"from": packet.get("from"), "host": packet.get("host"), "port": packet.get("port"), "offer": offer}
-                        say(f"\n{safe_terminal_text(packet.get('from'))} wants to send {safe_terminal_text(offer['name'])} ({offer['size'] // 1024 // 1024} MB)")
-                        for item in offer.get("contents", [])[:20]: say(f"  {safe_terminal_text(item)}")
-                        say(f"Type /file accept {code[:6]} or /file decline {code[:6]}")
-                        redraw_prompt()
                 elif kind == "share_offer":
                     offer = packet.get("offer", {})
                     code = offer.get("id", "") if isinstance(offer, dict) else ""
@@ -3306,23 +3308,17 @@ class Wire:
                     say(f"online {packet.get('online', 0)}; accounts {packet.get('accounts', 0)}; groups {packet.get('groups', 0)}")
                     say(f"queued packets {packet.get('queued_packets', 0)}; TURN {'enabled' if packet.get('turn') else 'disabled'}")
                 elif kind == "accepted":
-                    self.attach_relay_peer(packet["name"], packet["public"], packet["sign_public"], packet["identity_signature"])
-                elif kind == "relay":
-                    sender = packet.get("from", "")
-                    if self.is_blocked(sender):
+                    if self.is_blocked(packet["name"]):
+                        say(f"ignored room from blocked user {packet['name']}")
                         continue
-                    peer = self.peers.get(sender.lower())
-                    if peer:
-                        self.handle_message(peer, packet["packet"])
+                    self.start_worker(self.open_p2p_room, packet["name"], packet["public"], packet["sign_public"], packet["identity_signature"])
+                elif kind == "p2p_signal":
+                    sender = packet.get("from")
+                    if self.p2p and isinstance(sender, str) and not self.is_blocked(sender):
+                        self.p2p.handle_signal(sender, packet)
                 elif kind == "error":
                     message = str(packet.get("message", "error"))
-                    if packet.get("code") == "relay_rate_limited" or message.startswith("relay rate limit reached"):
-                        # Attachment workers pace themselves below the relay
-                        # allowance. Never turn a stale server/client mismatch
-                        # into noisy terminal output.
-                        pass
-                    else:
-                        say(f"directory: {safe_terminal_text(message)}")
+                    say(f"directory: {safe_terminal_text(message)}")
         except Exception as exc:
             if self.server is sock:
                 self.server = None
@@ -3424,7 +3420,9 @@ class Wire:
         self.share_viewer_stops.clear()
         with self.pending_sockets_lock:
             pending_sockets = list(self.pending_sockets)
-        sockets = [self.listener, self.server] + [peer.sock for peer in self.peers.values()] + pending_sockets
+        if self.p2p:
+            self.p2p.close()
+        sockets = [self.listener, self.server] + [peer.sock for peer in list(self.peers.values()) + list(self.links.values())] + pending_sockets
         for connection in sockets:
             if not connection:
                 continue

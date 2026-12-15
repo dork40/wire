@@ -1,4 +1,8 @@
-"""Small username directory and encrypted-packet relay for wire."""
+"""Small username directory and WebRTC signaling rendezvous for Wire.
+
+The directory never stores or forwards message, file, image or video bytes:
+Wire 1.6+ clients exchange those peer-to-peer over WebRTC data channels.
+"""
 
 from __future__ import annotations
 
@@ -27,7 +31,7 @@ from cryptography.x509.oid import NameOID
 # restricted by the compose port mapping and firewall.
 HOST = os.environ.get("WIRE_HOST", "0.0.0.0")  # nosec B104
 PORT = int(os.environ.get("WIRE_PORT", "47666"))
-SERVER_VERSION = "1.4.35"
+SERVER_VERSION = "1.6.0"
 TURN_URLS = [item.strip() for item in os.environ.get("WIRE_TURN_URLS", "").split(",") if item.strip()]
 TURN_SECRET = os.environ.get("WIRE_TURN_SECRET", "")
 DEFAULT_STATE = (Path(sys.executable).parent / "wire-server-data") if getattr(sys, "frozen", False) else Path(__file__).with_name("wire-server-data")
@@ -35,7 +39,6 @@ STATE = Path(os.environ.get("WIRE_STATE", str(DEFAULT_STATE)))
 USERS_FILE = STATE / "users.json"
 GROUPS_FILE = STATE / "groups.json"
 BACKUPS_FILE = STATE / "identity-backups.json"
-QUEUES_FILE = STATE / "offline-queue.json"
 SYNC_FILE = STATE / "encrypted-sync.json"
 BACKUP_DIR = Path(os.environ["WIRE_BACKUP_DIR"]) if os.environ.get("WIRE_BACKUP_DIR") else None
 BACKUP_INTERVAL_SECONDS = max(900, int(os.environ.get("WIRE_BACKUP_INTERVAL", "21600")))
@@ -48,19 +51,37 @@ ONLINE: dict[str, tuple[str, socket.socket, str, str, str]] = {}
 # Keep a small lock per socket so every packet remains one complete frame.
 SEND_LOCKS: dict[int, threading.Lock] = {}
 SEND_LOCKS_LOCK = threading.Lock()
-MAX_RELAY_PACKET_BYTES = 100 * 1024
+# Wire 1.6 clients talk peer-to-peer; the directory only does presence and
+# WebRTC signaling. Older clients relied on a payload relay and are refused.
+MIN_CLIENT_VERSION = (1, 6, 0)
+P2P_SIGNAL_KINDS = ("offer", "answer", "ring")
+MAX_SDP_BYTES = 64 * 1024
+
+
+def valid_p2p_signal(packet: dict) -> bool:
+    """Shape check for a signaling packet: an SDP blob or an empty ring."""
+    session, kind, sdp = packet.get("id"), packet.get("kind"), packet.get("sdp")
+    if kind not in P2P_SIGNAL_KINDS or not isinstance(session, str) or len(session) != 32:
+        return False
+    if any(c not in "0123456789abcdef" for c in session):
+        return False
+    if kind == "ring":
+        return sdp in (None, "")
+    return isinstance(sdp, str) and sdp.startswith("v=0") and len(sdp.encode("utf-8")) <= MAX_SDP_BYTES
+
+
+def client_version_ok(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        return tuple(int(part) for part in value.split(".")[:3]) >= MIN_CLIENT_VERSION
+    except ValueError:
+        return False
+
+
 MAX_CLIENT_FRAME_BYTES = 256 * 1024
-MAX_OFFLINE_QUEUE_PACKETS = 250
-MAX_OFFLINE_QUEUE_BYTES = 5 * 1024 * 1024
-MAX_TOTAL_OFFLINE_QUEUE_BYTES = 512 * 1024 * 1024
-MAX_SYNC_MESSAGES_PER_USER = 1000
 MAX_SYNC_BLOB_BYTES = 64 * 1024
-MAX_SYNC_BYTES_PER_USER = 16 * 1024 * 1024
-MAX_SYNC_TOTAL_BYTES = 256 * 1024 * 1024
 MAX_GROUP_MEMBERS = 100
-RELAY_RATE_BYTES_PER_SECOND = 40 * 1024 * 1024
-RELAY_RATE_BURST_BYTES = 64 * 1024 * 1024
-RELAY_BUDGETS: dict[str, tuple[float, float]] = {}
 MAX_CONNECTIONS = 256
 CONNECTION_SLOTS = threading.BoundedSemaphore(MAX_CONNECTIONS)
 MAX_CONNECTIONS_PER_IP = 32
@@ -75,7 +96,7 @@ STARTED_AT = time.time()
 
 
 def state_file_names() -> tuple[str, ...]:
-    return ("users.json", "groups.json", "identity-backups.json", "offline-queue.json",
+    return ("users.json", "groups.json", "identity-backups.json",
             "encrypted-sync.json", "server-signing-key", "server-certificate.pem", "server-tls-key.pem")
 
 
@@ -284,17 +305,6 @@ def save_backups(backups: dict) -> None:
     replace_private_json(BACKUPS_FILE, json.dumps(backups))
 
 
-def load_queues() -> dict:
-    try:
-        value = json.loads(QUEUES_FILE.read_text(encoding="utf-8"))
-        return value if isinstance(value, dict) else {}
-    except (OSError, json.JSONDecodeError): return {}
-
-
-def save_queues(queues: dict) -> None:
-    replace_private_json(QUEUES_FILE, json.dumps(queues, separators=(",", ":")))
-
-
 def load_sync() -> dict:
     try:
         value = json.loads(SYNC_FILE.read_text(encoding="utf-8"))
@@ -417,19 +427,6 @@ def packet_size(packet: dict) -> int:
     return len(json.dumps(packet, separators=(",", ":")).encode("utf-8"))
 
 
-def allow_relay(sender: str, size: int) -> bool:
-    """Token bucket: file relay remains fast, but cannot monopolize the server."""
-    now = time.monotonic()
-    with LOCK:
-        tokens, previous = RELAY_BUDGETS.get(sender, (float(RELAY_RATE_BURST_BYTES), now))
-        tokens = min(float(RELAY_RATE_BURST_BYTES), tokens + (now - previous) * RELAY_RATE_BYTES_PER_SECOND)
-        if size > tokens:
-            RELAY_BUDGETS[sender] = (tokens, now)
-            return False
-        RELAY_BUDGETS[sender] = (tokens - size, now)
-        return True
-
-
 def deliver(username: str, packet: dict) -> bool:
     with LOCK:
         connection = ONLINE.get(username.lower())
@@ -440,27 +437,6 @@ def deliver(username: str, packet: dict) -> bool:
         return True
     except OSError:
         return False
-
-
-def deliver_or_queue(username: str, packet: dict) -> bool:
-    """The directory queues encrypted relay packets only; it cannot read them."""
-    size = packet_size(packet)
-    if size > MAX_RELAY_PACKET_BYTES:
-        return False
-    if deliver(username, packet):
-        return True
-    key = username.lower()
-    with LOCK:
-        if key not in load_users():
-            return False
-        queues = load_queues(); pending = queues.setdefault(key, [])
-        total_queued = sum(packet_size(item) for items in queues.values() if isinstance(items, list) for item in items if isinstance(item, dict))
-        if total_queued + size > MAX_TOTAL_OFFLINE_QUEUE_BYTES:
-            return False
-        if len(pending) >= MAX_OFFLINE_QUEUE_PACKETS or sum(packet_size(item) for item in pending if isinstance(item, dict)) + size > MAX_OFFLINE_QUEUE_BYTES:
-            return False
-        pending.append(packet); save_queues(queues)
-    return True
 
 
 def handle(sock: socket.socket, address: tuple[str, int]) -> None:
@@ -502,6 +478,10 @@ def handle(sock: socket.socket, address: tuple[str, int]) -> None:
                 send(sock, {"type": "error", "message": "identity recovery is unavailable"})
                 return
             send(sock, {"type": "identity_backup", "backup": backup})
+            return
+        if hello.get("type") == "hello" and not client_version_ok(hello.get("version")):
+            # 1.4/1.5 clients expect a payload relay that no longer exists.
+            send(sock, {"type": "error", "message": "this server needs Wire 1.6.0 or newer; run /update"})
             return
         if hello.get("type") != "hello" or not (details := valid_hello(hello)):
             send(sock, {"type": "error", "message": "bad login"})
@@ -548,12 +528,8 @@ def handle(sock: socket.socket, address: tuple[str, int]) -> None:
                           "friend_requests": [item for item in previous.get("friend_requests", []) if isinstance(item, str)]}
             save_users(users)
             ONLINE[key] = (name, sock, public, address[0], sign_public)
-            queues = load_queues()
-            queued_packets = queues.pop(key, [])
-            if queued_packets: save_queues(queues)
-        ready = {"type": "ready", "name": name, "version": SERVER_VERSION,
-                 "relay_rate": RELAY_RATE_BYTES_PER_SECOND}
-        # Every signed-in Wire identity can use the relay. Security comes from
+        ready = {"type": "ready", "name": name, "version": SERVER_VERSION}
+        # Every signed-in Wire identity can use the TURN relay. Security comes from
         # expiring credentials, quotas, and Coturn's private-network blocks,
         # not from limiting normal app features to friends.
         turn = turn_credentials(name)
@@ -561,20 +537,17 @@ def handle(sock: socket.socket, address: tuple[str, int]) -> None:
             ready["turn"] = turn
         send(sock, ready)
         sock.settimeout(None)
-        for queued in queued_packets:
-            if isinstance(queued, dict): send(sock, queued)
         print(f"online  {name}  {address[0]}")
 
         command_times: list[float] = []
         while True:
             packet = receive(sock)
             kind = packet.get("type")
-            if kind != "relay":
-                now = time.monotonic()
-                command_times = [stamp for stamp in command_times if now - stamp < 10]
-                if len(command_times) >= 500:
-                    raise ConnectionError("command rate limit exceeded")
-                command_times.append(now)
+            now = time.monotonic()
+            command_times = [stamp for stamp in command_times if now - stamp < 10]
+            if len(command_times) >= 500:
+                raise ConnectionError("command rate limit exceeded")
+            command_times.append(now)
             if kind == "open":
                 target = packet.get("to", "").lower()
                 with LOCK:
@@ -630,7 +603,7 @@ def handle(sock: socket.socket, address: tuple[str, int]) -> None:
                         send(sock, {"type": "error", "message": "that person is already your friend"}); continue
                     requests = users[target].setdefault("friend_requests", [])
                     if key not in requests: requests.append(key); save_users(users)
-                deliver_or_queue(target, {"type": "friend_request", "from": name})
+                deliver(target, {"type": "friend_request", "from": name})
                 send(sock, {"type": "friend_request_sent", "to": users[target]["name"]})
             elif kind in ("friend_accept", "friend_decline"):
                 target = str(packet.get("from", "")).lower()
@@ -646,7 +619,7 @@ def handle(sock: socket.socket, address: tuple[str, int]) -> None:
                             if right not in friends: friends.append(right)
                     save_users(users)
                 if accepted:
-                    deliver_or_queue(target, {"type": "friend_added", "name": name})
+                    deliver(target, {"type": "friend_added", "name": name})
                     send(sock, {"type": "friend_added", "name": users[target]["name"]})
                 else:
                     send(sock, {"type": "friend_declined", "name": users[target]["name"]})
@@ -659,7 +632,7 @@ def handle(sock: socket.socket, address: tuple[str, int]) -> None:
                     users[key]["friends"] = [item for item in users[key]["friends"] if item != target]
                     users[target]["friends"] = [item for item in users[target].get("friends", []) if item != key]
                     save_users(users)
-                deliver_or_queue(target, {"type": "friend_removed", "name": name})
+                deliver(target, {"type": "friend_removed", "name": name})
                 send(sock, {"type": "friend_removed", "name": users[target]["name"]})
             elif kind == "ping":
                 send(sock, {"type": "pong", "id": packet.get("id", "")})
@@ -676,60 +649,23 @@ def handle(sock: socket.socket, address: tuple[str, int]) -> None:
                 if not valid_sync_blob(blob):
                     send(sock, {"type": "error", "message": "invalid encrypted settings sync"}); continue
                 with LOCK:
-                    synced = load_sync(); account_sync = synced.setdefault(key, {"messages": {}})
+                    synced = load_sync(); account_sync = synced.setdefault(key, {})
+                    account_sync.pop("messages", None)
                     account_sync["settings"] = blob; save_sync(synced)
                 send(sock, {"type": "sync_saved", "kind": "settings"})
-            elif kind == "sync_put_message":
-                message_id, blob = packet.get("id"), packet.get("blob")
-                if not (isinstance(message_id, str) and len(message_id) == 32
-                        and all(char in "0123456789abcdef" for char in message_id) and valid_sync_blob(blob)):
-                    send(sock, {"type": "error", "message": "invalid encrypted message sync"}); continue
-                with LOCK:
-                    synced = load_sync(); account_sync = synced.setdefault(key, {"messages": {}})
-                    messages = account_sync.setdefault("messages", {})
-                    messages[message_id] = blob
-                    while (len(messages) > MAX_SYNC_MESSAGES_PER_USER
-                           or sum(len(item) for item in messages.values() if isinstance(item, str)) > MAX_SYNC_BYTES_PER_USER):
-                        messages.pop(next(iter(messages)))
-                    encoded = json.dumps(synced, separators=(",", ":"))
-                    if len(encoded.encode("utf-8")) <= MAX_SYNC_TOTAL_BYTES:
-                        replace_private_json(SYNC_FILE, encoded)
-                        saved = True
-                    else:
-                        saved = False
-                if saved:
-                    send(sock, {"type": "sync_saved", "kind": "message"})
-                else:
-                    send(sock, {"type": "error", "message": "encrypted sync storage is full"})
             elif kind == "sync_fetch":
+                # Only the encrypted settings blob is kept; message history
+                # stays on each device (the directory stores no message data).
                 with LOCK:
                     account_sync = load_sync().get(key, {})
                     setting_blob = account_sync.get("settings") if valid_sync_blob(account_sync.get("settings")) else None
-                    items = [[message_id, blob] for message_id, blob in account_sync.get("messages", {}).items()
-                             if isinstance(message_id, str) and valid_sync_blob(blob)]
-                if not items:
-                    send(sock, {"type": "sync_state", "settings": setting_blob, "messages": [], "done": True})
-                else:
-                    first = True
-                    while items:
-                        batch = []
-                        while items:
-                            trial = batch + [items[0]]
-                            candidate = {"type": "sync_state", "settings": setting_blob if first else None,
-                                         "messages": trial, "done": False}
-                            if batch and packet_size(candidate) > 200 * 1024:
-                                break
-                            batch.append(items.pop(0))
-                        send(sock, {"type": "sync_state", "settings": setting_blob if first else None,
-                                    "messages": batch, "done": not items})
-                        first = False
+                send(sock, {"type": "sync_state", "settings": setting_blob, "messages": [], "done": True})
             elif kind == "server_stats":
                 with LOCK:
-                    users, groups, queues = load_users(), load_groups(), load_queues()
-                    queued_packets = sum(len(items) for items in queues.values() if isinstance(items, list))
+                    users, groups = load_users(), load_groups()
                     status = {"type": "server_stats", "version": SERVER_VERSION, "uptime": int(time.time() - STARTED_AT),
                               "online": len(ONLINE), "accounts": len(users), "groups": len(groups),
-                              "queued_packets": queued_packets, "turn": bool(TURN_SECRET and TURN_URLS)}
+                              "queued_packets": 0, "turn": bool(TURN_SECRET and TURN_URLS)}
                 send(sock, status)
             elif kind == "identity_backup":
                 backup = packet.get("backup")
@@ -861,28 +797,13 @@ def handle(sock: socket.socket, address: tuple[str, int]) -> None:
                     if kind == "group_unpin": group["pins"] = [item for item in pins if item != message_id]
                     group["pins"] = group.get("pins", [])[-50:]; save_groups(groups); detail = group_details(group, users, set(ONLINE))
                 for member_key in group["members"]: deliver(member_key, {"type": "group_list", "groups": [detail]})
-            elif kind == "group_send":
-                group_key, packets = str(packet.get("group", "")).lower(), packet.get("packets")
-                with LOCK:
-                    group = load_groups().get(group_key)
-                    users = load_users()
-                if not group or key not in group.get("members", []) or not isinstance(packets, dict):
-                    send(sock, {"type": "error", "message": "group message was rejected"})
-                    continue
-                for member_key in group["members"]:
-                    encrypted = packets.get(member_key)
-                    if member_key != key and isinstance(encrypted, dict):
-                        deliver_or_queue(member_key, {"type": "group_message", "group": group["name"], "from": name, **signed_identity(name, public, sign_public), "packet": encrypted})
-            elif kind == "direct_offer":
-                target = packet.get("to", "").lower()
-                port = packet.get("port")
-                offer = packet.get("offer")
-                with LOCK:
-                    target_info = ONLINE.get(target)
-                if not target_info or not isinstance(port, int) or not 1 <= port <= 65535 or not isinstance(offer, dict):
-                    send(sock, {"type": "error", "message": "direct transfer unavailable"})
-                else:
-                    deliver(target, {"type": "direct_offer", "from": name, "host": address[0], "port": port, "offer": offer})
+            elif kind == "p2p_signal":
+                target = str(packet.get("to", "")).lower()
+                if not valid_p2p_signal(packet) or target == key:
+                    send(sock, {"type": "error", "message": "invalid peer-to-peer signal"})
+                elif not deliver(target, {"type": "p2p_signal", "from": name, "id": packet["id"],
+                                          "kind": packet["kind"], "sdp": packet.get("sdp") or ""}):
+                    send(sock, {"type": "error", "message": "user is offline or does not exist"})
             elif kind == "share_offer":
                 target = packet.get("to", "").lower()
                 offer = packet.get("offer")
@@ -910,20 +831,6 @@ def handle(sock: socket.socket, address: tuple[str, int]) -> None:
                 else:
                     deliver(source, {"type": "accepted", **signed_identity(name, public, sign_public)})
                     send(sock, {"type": "accepted", **signed_identity(source_info[0], source_info[2], source_info[4])})
-            elif kind == "relay":
-                target = packet.get("to", "").lower()
-                payload = packet.get("packet")
-                wrapped = {"type": "relay", "from": name, "packet": payload}
-                if not isinstance(payload, dict) or packet_size(wrapped) > MAX_RELAY_PACKET_BYTES:
-                    send(sock, {"type": "error", "message": "relay packet is too large"})
-                elif not allow_relay(key, packet_size(wrapped)):
-                    # The client paces attachment frames.  Silently drop an
-                    # unpaced excess frame rather than flooding its terminal.
-                    continue
-                elif deliver_or_queue(target, wrapped):
-                    continue
-                else:
-                    send(sock, {"type": "error", "message": "person is unavailable or their offline queue is full"})
             else:
                 send(sock, {"type": "error", "message": "unknown request"})
     except (ConnectionError, OSError, ValueError, json.JSONDecodeError):

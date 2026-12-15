@@ -68,17 +68,11 @@ class SessionCryptoTests(unittest.TestCase):
         with self.assertRaises(InvalidSignature):
             self.alice.make_peer(None, b_hello, "bob", mine=self.alice.hello())
 
-    def test_old_peer_without_ephemeral_still_connects_with_a_warning(self):
-        nonce, stamp = os.urandom(16), int(wire.time.time())
-        old_hello = {"type": "hello", "name": "bob", "public": wire.b64(self.bob.public),
-                     "sign_public": wire.b64(self.bob.sign_public), "nonce": wire.b64(nonce), "timestamp": stamp,
-                     "signature": wire.b64(self.bob.sign_private.sign(
-                         wire.peer_hello_bytes("bob", self.bob.public, self.bob.sign_public, nonce, stamp)))}
-        peer = self.alice.make_peer(None, old_hello, "bob", mine=self.alice.hello())
-        self.assertFalse(peer.forward_secret)
-        static = self.alice.private.exchange(x25519.X25519PublicKey.from_public_bytes(self.bob.public))
-        self.assertEqual(peer.key, wire.session_key(static, None, [], []))
-        self.assertTrue(any("older Wire" in line for line in self.lines))
+    def test_old_peer_without_ephemeral_is_refused(self):
+        hello = self.bob.hello()
+        hello.pop("ephemeral")
+        with self.assertRaises(ValueError):
+            self.alice.make_peer(None, hello, "bob", mine=self.alice.hello())
 
     def test_v1_key_derivation_known_answer(self):
         # Pin the legacy derivation so old clients keep interoperating.
