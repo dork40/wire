@@ -52,7 +52,7 @@ class VoiceDeviceTests(unittest.TestCase):
         app = wire.Wire.__new__(wire.Wire)
         app.settings = {"voice_input": None}
         app.sync_settings = lambda: None
-        with mock.patch.object(wire, "sd", self.fake_sd(self.DEVICES)), mock.patch.object(wire, "save_settings"):
+        with mock.patch.object(wire, "_sd", lambda: self.fake_sd(self.DEVICES)), mock.patch.object(wire, "save_settings"):
             app.set_voice_device("input", "pulse")
         self.assertEqual((app.settings["voice_input"], app.settings["voice_input_name"]), (2, "pulse"))
 

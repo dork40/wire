@@ -165,6 +165,8 @@ class P2PEndToEndTests(unittest.TestCase):
                 data[0] ^= 1
                 frame = dict(frame, data=base64.b64encode(bytes(data)).decode("ascii"))
             return frame
+        # JSON chunk path (peers without "file-bin"); test_8 covers binary.
+        self.alice.peers["bob"].caps = frozenset({"voice-dc"})
         source, code = self.offer_file(1024 * 1024 + 7, tamper)
         try:
             self.bob.answer_file_offer(code, True)
@@ -172,6 +174,7 @@ class P2PEndToEndTests(unittest.TestCase):
             self.assertFalse((wire.DOWNLOADS_DIR / "Files" / source.name).exists())
         finally:
             self.alice.peers["bob"].__dict__.pop("send_file_frame", None)
+            self.alice.peers["bob"].caps = frozenset(wire.PEER_CAPS)
             self.alice.outgoing_files.clear()
 
     def test_4_interrupted_file_resumes(self):
@@ -191,6 +194,110 @@ class P2PEndToEndTests(unittest.TestCase):
                    timeout=120, message="resumed file")
         received = wire.DOWNLOADS_DIR / "Files" / source.name
         self.assertEqual(received.read_bytes(), source.read_bytes())
+
+    def test_5_voice_rides_the_unreliable_channel(self):
+        alice_peer = self.alice.peers["bob"]
+        bob_peer = self.bob.peers["alice"]
+        self.assertIn("voice-dc", alice_peer.caps)
+        wait_until(lambda: alice_peer.sock.voice_open and bob_peer.sock.voice_open, message="voice channel")
+        channel = alice_peer.sock.voice
+        self.assertFalse(channel.ordered)
+        self.assertEqual(channel.maxRetransmits, 0)
+        got = []
+        original = self.bob.handle_authenticated_message
+        self.bob.handle_authenticated_message = lambda peer, packet: got.append(packet) if packet.get("type") == "audio" else original(peer, packet)
+        try:
+            stream_before = alice_peer.sock.channel.bufferedAmount, alice_peer.sock.bytes_sent
+            for _ in range(20):
+                alice_peer.send_audio(b"opus" * 20)
+            wait_until(lambda: len(got) >= 18, message="voice datagrams")  # loopback: all arrive
+            dgram_bytes = alice_peer.sock.bytes_sent - stream_before[1]
+            self.assertGreater(dgram_bytes, 0)
+            # Replays on the datagram path are still refused.
+            count = len(got)
+            raw = wire.json.dumps(got[0]).encode()
+            self.bob.handle_datagram(bob_peer, raw)
+            self.assertEqual(len(got), count)
+            # Non-audio packets are ignored on the voice channel.
+            self.bob.handle_datagram(bob_peer, b'{"type":"msg","nonce":"x","data":"y"}')
+            self.bob.handle_datagram(bob_peer, b"not json")
+            self.assertEqual(len(got), count)
+            # A peer without the capability gets audio on the reliable stream.
+            alice_peer.caps = frozenset()
+            sent = []
+            original_send = alice_peer._send_packet
+            alice_peer._send_packet = lambda packet: sent.append(packet)
+            alice_peer.send_audio(b"opus")
+            self.assertEqual(sent[0]["type"], "audio")
+        finally:
+            alice_peer.caps = frozenset(wire.PEER_CAPS)
+            alice_peer.__dict__.pop("_send_packet", None)
+            self.bob.__dict__.pop("handle_authenticated_message", None)
+
+    def test_6_file_chunks_use_binary_frames(self):
+        peer = self.alice.peers["bob"]
+        self.assertTrue(peer.binary_files)
+        frames = []
+        original = wire.send_binary_frame
+        def counting(sock, body):
+            frames.append(len(body))
+            original(sock, body)
+        with patch.object(wire, "send_binary_frame", counting):
+            source, code = self.offer_file(3 * 1024 * 1024 + 11)
+            self.bob.answer_file_offer(code, True)
+            wait_until(lambda: any("file received and verified" in line and source.name in line for line in self.lines),
+                       timeout=120, message="binary file")
+        self.assertEqual((wire.DOWNLOADS_DIR / "Files" / source.name).read_bytes(), source.read_bytes())
+        self.assertTrue(frames)
+        # Ciphertext + small header only: no base64 expansion.
+        self.assertLess(sum(frames), source.stat().st_size * 1.01 + 400 * len(frames))
+
+    def test_7_tampered_binary_chunk_is_dropped_and_old_peers_get_json(self):
+        peer = self.alice.peers["bob"]
+        bob_peer = self.bob.peers["alice"]
+        nonce = os.urandom(12)
+        sealed = bytearray(bob_peer.aead.encrypt(nonce, b"\0\2{}x", wire.FILE_BIN_AD))
+        sealed[-1] ^= 1
+        self.bob.handle_message(bob_peer, {"type": "file_bin", "nonce": wire.b64(nonce), "blob": bytes(sealed)})
+        # Authenticated garbage (header length past the end) is dropped too.
+        nonce = os.urandom(12)
+        self.bob.handle_message(bob_peer, {"type": "file_bin", "nonce": wire.b64(nonce),
+                                           "blob": bob_peer.aead.encrypt(nonce, b"\xff", wire.FILE_BIN_AD)})
+        self.assertIn("alice", self.bob.peers)
+        peer.caps = frozenset({"voice-dc"})
+        sent = []
+        peer.send_file_frame = sent.append
+        try:
+            peer.send_file_chunk("f" * 32, 0, b"abc")
+            self.assertEqual(sent[0]["data"], wire.b64(b"abc"))
+        finally:
+            peer.caps = frozenset(wire.PEER_CAPS)
+            peer.__dict__.pop("send_file_frame", None)
+
+    def test_8_tampered_binary_chunk_fails_verification(self):
+        peer = self.alice.peers["bob"]
+        original = peer.send_file_chunk
+        def tamper(file_id, offset, chunk):
+            if offset >= 256 * 1024:
+                # Bad data under the sender's own (honest) digest of the original.
+                digest = wire.hashlib.sha256(chunk).hexdigest()
+                chunk = bytes([chunk[0] ^ 1]) + chunk[1:]
+                header = wire.json.dumps({"kind": "chunk", "id": file_id, "offset": offset, "sha256": digest}).encode()
+                nonce = os.urandom(12)
+                body = nonce + peer.aead.encrypt(nonce, wire.struct.pack("!H", len(header)) + header + chunk, wire.FILE_BIN_AD)
+                with peer.send_lock:
+                    wire.send_binary_frame(peer.sock, body)
+                return
+            original(file_id, offset, chunk)
+        peer.send_file_chunk = tamper
+        try:
+            source, code = self.offer_file(1024 * 1024 + 9)
+            self.bob.answer_file_offer(code, True)
+            wait_until(lambda: sum("file chunk failed verification" in line for line in self.lines) >= 2, message="binary tamper")
+            self.assertFalse((wire.DOWNLOADS_DIR / "Files" / source.name).exists())
+        finally:
+            peer.__dict__.pop("send_file_chunk", None)
+            self.alice.outgoing_files.clear()
 
     def test_9_directory_never_saw_a_payload(self):
         types = {packet.get("type") for packet in self.received}

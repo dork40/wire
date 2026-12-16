@@ -278,10 +278,15 @@ class LiveWire(unittest.TestCase):
         a.send("/call carol1")
         c.wait("/acceptcall alice1", 60, mark)
         c.cmd("/acceptcall alice1")
-        time.sleep(12)
-        stats = {x.name: x.cmd("/voice stats", "voice:") for x in (a, b, c)}
-        for listener, speaker in (("carol1", "alice1"), ("carol1", "bob1"), ("bob1", "carol1"), ("alice1", "carol1")):
-            self.assertGreater(rx(stats[listener], speaker), 5, f"{listener} cannot hear {speaker}")
+        pairs = (("carol1", "alice1"), ("carol1", "bob1"), ("bob1", "carol1"), ("alice1", "carol1"))
+        deadline = time.time() + 40
+        while True:
+            time.sleep(4)
+            stats = {x.name: x.cmd("/voice stats", "voice:") for x in (a, b, c)}
+            silent = [(l, sp) for l, sp in pairs if rx(stats[l], sp) <= 5]
+            if not silent or time.time() > deadline:
+                break
+        self.assertEqual(silent, [], f"cannot hear: {silent}\n{stats}")
         for client in (a, b, c):
             client.cmd("/hangup")
 

@@ -24,31 +24,41 @@ import shutil
 import sys
 import threading
 import time
-import urllib.request
 import uuid
 import zipfile
+from collections import deque
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version as package_version
 from pathlib import Path
 from typing import Callable, Optional
 
-from cryptography import x509
 from cryptography.exceptions import InvalidTag
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from PIL import Image, ImageSequence
-try:
-    import tkinter as tk
-    from PIL import ImageTk
-except ImportError:
-    # Chat, encrypted files, and identity recovery must work on minimal Linux
-    # installs even when an optional graphical screen-share viewer is absent.
-    tk = None
-    ImageTk = None
-Image.MAX_IMAGE_PIXELS = 50_000_000
+from importlib.util import find_spec as _find_spec
+
+# Heavy/optional modules are imported on first use to keep `wire --version`
+# and chat startup fast (PIL, tkinter, x509 and urllib.request cost ~45 ms).
+_HAS_TK = _find_spec("tkinter") is not None
+
+
+def _pil_image():
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = 50_000_000
+    return Image
+
+
+def _tk_modules():
+    """Return (tkinter, PIL.ImageTk) or (None, None) on minimal installs."""
+    try:
+        import tkinter as tk
+        from PIL import ImageTk
+    except ImportError:
+        return None, None
+    return tk, ImageTk
 import numpy as np
 from pywebrtc_audio import AudioProcessor
 import wire_voice
@@ -74,12 +84,28 @@ try:
 except ImportError:
     msvcrt = None
 
-try:
-    import sounddevice as sd
-    from pynput import keyboard
-except ImportError:
-    sd = None
-    keyboard = None
+_AUDIO_MODULES: Optional[tuple] = None
+
+
+def _audio_modules() -> tuple:
+    """Lazily import (sounddevice, pynput.keyboard); ~95 ms, voice-only."""
+    global _AUDIO_MODULES
+    if _AUDIO_MODULES is None:
+        try:
+            import sounddevice as sd
+            from pynput import keyboard
+        except Exception:
+            sd = keyboard = None
+        _AUDIO_MODULES = (sd, keyboard)
+    return _AUDIO_MODULES
+
+
+def _sd():
+    return _audio_modules()[0]
+
+
+def _keyboard():
+    return _audio_modules()[1]
 
 APP = "wire"
 PORT = 46565
@@ -330,6 +356,7 @@ def open_directory_socket(host: str, port: int, timeout: float) -> tuple[ssl.SSL
         context.verify_mode = ssl.CERT_NONE
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         secure = context.wrap_socket(raw, server_hostname=host)
+        from cryptography import x509
         certificate = x509.load_der_x509_certificate(secure.getpeercert(binary_form=True))
         public = certificate.public_key()
         if not isinstance(public, ed25519.Ed25519PublicKey):
@@ -450,6 +477,7 @@ def verified_release_manifest() -> dict:
     # briefly after a release. A unique query bypasses that CDN object; the
     # Ed25519 signature remains the authority, not the transport cache.
     manifest_url = f"{RELEASE_MANIFEST_URL}&wire={time.time_ns()}"
+    import urllib.request
     request = urllib.request.Request(manifest_url, headers={"User-Agent": "Wire-Updater",
         "Accept": "application/vnd.github.raw+json", "Cache-Control": "no-cache"})
     with urllib.request.urlopen(request, timeout=10) as response:
@@ -495,6 +523,26 @@ def check_for_update(quiet: bool = False) -> None:
             say(f"update check unavailable: {exc}")
 
 
+# Transport features this build understands, advertised in the hello.  They
+# only choose *how* already-encrypted frames travel; stripping them (the hello
+# signature does not cover them, so old peers still verify) only falls back to
+# the reliable stream, it cannot weaken the encryption.
+PEER_CAPS = ("voice-dc", "file-bin")
+# A binary frame sets the top bit of the 4-byte length; old peers would
+# reject it as oversized, so it is only sent when the peer advertises
+# "file-bin".  Body: 12-byte nonce + AES-GCM(header_len:u16 | header JSON |
+# raw chunk), associated data FILE_BIN_AD.  It replaces base64 chunk data
+# inside JSON inside base64 (1.78x bytes on the wire).
+BINARY_FRAME_FLAG = 0x80000000
+FILE_BIN_AD = b"wire-v1-file-bin"
+
+
+def parse_peer_caps(value: object) -> frozenset:
+    if not isinstance(value, list):
+        return frozenset()
+    return frozenset(item for item in value[:32] if isinstance(item, str) and len(item) <= 32)
+
+
 def send_frame(sock: socket.socket, payload: dict) -> None:
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     sock.sendall(struct.pack("!I", len(raw)) + raw)
@@ -510,8 +558,18 @@ def recv_exact(sock: socket.socket, size: int) -> bytes:
     return bytes(data)
 
 
+def send_binary_frame(sock: socket.socket, body: bytes) -> None:
+    sock.sendall(struct.pack("!I", BINARY_FRAME_FLAG | len(body)) + body)
+
+
 def recv_frame(sock: socket.socket) -> dict:
     size = struct.unpack("!I", recv_exact(sock, 4))[0]
+    if size & BINARY_FRAME_FLAG:
+        size &= ~BINARY_FRAME_FLAG
+        if not 12 + 16 < size <= 4_000_000:
+            raise ValueError("invalid packet size")
+        body = recv_exact(sock, size)
+        return {"type": "file_bin", "nonce": b64(body[:12]), "blob": body[12:]}
     # Screen-share frames are direct, encrypted peer-to-peer JPEGs. 1080p
     # needs more than the small directory/control-packet size.
     if size > 4_000_000:
@@ -673,7 +731,7 @@ def screen_viewer_backend() -> Optional[str]:
     import importlib.util
     if importlib.util.find_spec("pygame") is not None:
         return "pygame"
-    return "tk" if tk is not None and ImageTk is not None else None
+    return "tk" if _HAS_TK and _tk_modules()[0] is not None else None
 
 
 def screen_viewer_process(frames: object, title: str, stop: object) -> None:
@@ -733,6 +791,8 @@ def screen_viewer_process(frames: object, title: str, stop: object) -> None:
             # renderer. The Tk path keeps those systems functional.
             pass
     # Tk owns its interpreter in this process; never create it on a worker thread.
+    tk, ImageTk = _tk_modules()
+    Image = _pil_image()
     if tk is None or ImageTk is None:
         print("wire: no screen-share viewer: install pygame-ce or Tk", file=sys.stderr)
         return
@@ -933,25 +993,44 @@ class Peer:
     # length-prefixed packets from being interleaved by those threads.
     send_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     seen_nonces: set[str] = field(default_factory=set, repr=False)
-    nonce_order: list[str] = field(default_factory=list, repr=False)
+    nonce_order: deque = field(default_factory=deque, repr=False)
+    # Relay and p2p paths can deliver on different threads; the check-then-add
+    # below must be atomic or a duplicated packet could pass twice.
+    nonce_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     sign_public: bytes = b""
     forward_secret: bool = False  # True when the session key used per-connection ephemeral keys
+    caps: frozenset = frozenset()  # transport features from the peer's hello (see PEER_CAPS)
+    _aead_cache: tuple = field(default=(b"", None), repr=False)
+
+    @property
+    def aead(self) -> AESGCM:
+        """AESGCM for the current session key, rebuilt only if the key changes."""
+        key, cipher = self._aead_cache
+        if cipher is None or key != self.key:
+            cipher = AESGCM(self.key)
+            self._aead_cache = (self.key, cipher)
+        return cipher
 
     def accept_nonce(self, packet: dict) -> bool:
         encoded = packet.get("nonce")
         if not isinstance(encoded, str):
             return False
         try:
-            if len(unb64(encoded)) != 12:
-                return False
+            raw = unb64(encoded)
         except Exception:
             return False
-        if encoded in self.seen_nonces:
+        # Python 3.11's b64decode(validate=True) still accepts trailing "="
+        # padding, so "nonce=" would slip past a string-keyed replay window.
+        # Only the canonical encoding of exactly 12 bytes is accepted.
+        if len(raw) != 12 or b64(raw) != encoded:
             return False
-        self.seen_nonces.add(encoded)
-        self.nonce_order.append(encoded)
-        if len(self.nonce_order) > 4096:
-            self.seen_nonces.discard(self.nonce_order.pop(0))
+        with self.nonce_lock:
+            if encoded in self.seen_nonces:
+                return False
+            self.seen_nonces.add(encoded)
+            self.nonce_order.append(encoded)
+            if len(self.nonce_order) > 4096:
+                self.seen_nonces.discard(self.nonce_order.popleft())
         return True
 
     def _send_packet(self, packet: dict) -> None:
@@ -965,41 +1044,65 @@ class Peer:
         if len(text) > MAX_MESSAGE_CHARS:
             raise ValueError(f"message is too long ({MAX_MESSAGE_CHARS} character maximum)")
         nonce = os.urandom(12)
-        data = AESGCM(self.key).encrypt(nonce, text.encode("utf-8"), b"wire-v1-message")
+        data = self.aead.encrypt(nonce, text.encode("utf-8"), b"wire-v1-message")
         packet = {"type": "msg", "id": message_id, "reply_to": reply_to, "nonce": b64(nonce), "data": b64(data)}
         self._send_packet(packet)
 
     def send_image_frame(self, frame: dict) -> None:
         nonce = os.urandom(12)
         raw = json.dumps(frame, separators=(",", ":")).encode("utf-8")
-        data = AESGCM(self.key).encrypt(nonce, raw, b"wire-v1-image")
+        data = self.aead.encrypt(nonce, raw, b"wire-v1-image")
         packet = {"type": "image", "nonce": b64(nonce), "data": b64(data)}
         self._send_packet(packet)
 
     def send_voice_frame(self, frame: dict) -> None:
         nonce = os.urandom(12)
-        data = AESGCM(self.key).encrypt(nonce, json.dumps(frame, separators=(",", ":")).encode("utf-8"), b"wire-v1-voice")
+        data = self.aead.encrypt(nonce, json.dumps(frame, separators=(",", ":")).encode("utf-8"), b"wire-v1-voice")
         packet = {"type": "voice", "nonce": b64(nonce), "data": b64(data)}
         self._send_packet(packet)
 
     def send_control(self, frame: dict) -> None:
         """Small encrypted control message; works through every deployed relay."""
         nonce = os.urandom(12)
-        data = AESGCM(self.key).encrypt(nonce, json.dumps(frame, separators=(",", ":")).encode("utf-8"), b"wire-v1-control")
+        data = self.aead.encrypt(nonce, json.dumps(frame, separators=(",", ":")).encode("utf-8"), b"wire-v1-control")
         packet = {"type": "control", "nonce": b64(nonce), "data": b64(data)}
         self._send_packet(packet)
 
     def send_audio(self, audio: bytes) -> None:
         nonce = os.urandom(12)
-        data = AESGCM(self.key).encrypt(nonce, audio, b"wire-v1-audio")
+        data = self.aead.encrypt(nonce, audio, b"wire-v1-audio")
         packet = {"type": "audio", "nonce": b64(nonce), "data": b64(data)}
+        sock = self.sock
+        if "voice-dc" in self.caps and getattr(sock, "voice_open", False):
+            if sock.send_datagram(json.dumps(packet, separators=(",", ":")).encode("utf-8")):
+                return
         self._send_packet(packet)
+
+    @property
+    def binary_files(self) -> bool:
+        # Peer-to-peer data channels only: the directory relay parses JSON.
+        return "file-bin" in self.caps and hasattr(self.sock, "open_voice")
+
+    def send_file_chunk(self, file_id: str, offset: int, chunk: bytes) -> None:
+        digest = hashlib.sha256(chunk).hexdigest()
+        if not self.binary_files:
+            self.send_file_frame({"kind": "chunk", "id": file_id, "offset": offset, "sha256": digest, "data": b64(chunk)})
+            return
+        header = json.dumps({"kind": "chunk", "id": file_id, "offset": offset, "sha256": digest},
+                            separators=(",", ":")).encode("utf-8")
+        nonce = os.urandom(12)
+        sealed = self.aead.encrypt(nonce, struct.pack("!H", len(header)) + header + chunk, FILE_BIN_AD)
+        if self.sock:
+            with self.send_lock:
+                send_binary_frame(self.sock, nonce + sealed)
+        else:
+            raise ConnectionError("room is no longer connected")
 
     def send_file_frame(self, frame: dict) -> None:
         """Send one encrypted attachment frame through the existing relay."""
         nonce = os.urandom(12)
         raw = json.dumps(frame, separators=(",", ":")).encode("utf-8")
-        data = AESGCM(self.key).encrypt(nonce, raw, b"wire-v1-file-relay")
+        data = self.aead.encrypt(nonce, raw, b"wire-v1-file-relay")
         packet = {"type": "file_relay", "nonce": b64(nonce), "data": b64(data)}
         self._send_packet(packet)
 
@@ -1013,11 +1116,11 @@ def ptt_key_label(name: object) -> str:
 def parse_ptt_key(name: str):
     """Map '/voice ptt <key>' names (f1-f24, a letter, space, ctrl_r ...) to pynput keys."""
     name = (name or "f12").strip().lower()
-    if keyboard is None:
+    if _keyboard() is None:
         return None
     if len(name) == 1:
-        return keyboard.KeyCode.from_char(name)
-    key = getattr(keyboard.Key, name, None)
+        return _keyboard().KeyCode.from_char(name)
+    key = getattr(_keyboard().Key, name, None)
     if key is None:
         raise ValueError("unknown key; use e.g. f12, f8, space, ctrl_r, alt_r, caps_lock or a letter")
     return key
@@ -1038,12 +1141,12 @@ def voice_processor_factory(settings: dict) -> Callable[[], object]:
 class VoiceHub:
     """Shared microphone/speaker for every live call (mesh group voice)."""
     def __init__(self, settings: dict, on_speaking: Callable[[], None]) -> None:
-        if sd is None or keyboard is None:
+        if _sd() is None or _keyboard() is None:
             raise ValueError("voice support is not installed; restart Wire after updating")
         self.settings = settings
-        self.engine = wire_voice.VoiceEngine(settings, voice_processor_factory(settings), sd=sd, notify=say, on_speaking=on_speaking)
+        self.engine = wire_voice.VoiceEngine(settings, voice_processor_factory(settings), sd=_sd(), notify=say, on_speaking=on_speaking)
         self.ptt_key = parse_ptt_key(settings.get("voice_ptt_key", "f12"))
-        self.listener = keyboard.Listener(on_press=self.press, on_release=self.release)
+        self.listener = _keyboard().Listener(on_press=self.press, on_release=self.release)
         self.listener.daemon = True
         self.listener.start()
         self.ticker_stop = threading.Event()
@@ -1353,7 +1456,7 @@ class Wire:
         say(f"client: {wire_version()}; {platform.system()} build {platform.version()}; Python {platform.python_version()}")
         say(f"directory: {'connected and authenticated' if self.server and self.directory_public else 'not connected'}")
         say(f"media: WebRTC {'ready' if caps['webrtc'] else 'unavailable'}; codecs {', '.join(caps['codecs']) or 'none'}")
-        say(f"encoder: {caps['hardware']}; displays: {self.monitor_count()}; viewer: {'ready' if tk and ImageTk else 'unavailable'}")
+        say(f"encoder: {caps['hardware']}; displays: {self.monitor_count()}; viewer: {'ready' if _HAS_TK and _tk_modules()[0] else 'unavailable'}")
         turn_ready = self.turn_configured or bool(os.environ.get("WIRE_TURN_URL", "").strip())
         say(f"audio: {audio}; TURN relay: {'configured' if turn_ready else 'not configured (direct/STUN only)'}")
         say(f"data: {DATA}; diagnostics: {DIAGNOSTIC_LOG}")
@@ -1448,6 +1551,7 @@ class Wire:
         peer = Peer(peer_name, sock, key, peer_public)
         peer.sign_public = sign_public
         peer.forward_secret = forward_secret
+        peer.caps = parse_peer_caps(hello.get("caps"))
         return peer
 
     def hello(self) -> dict:
@@ -1463,7 +1567,7 @@ class Wire:
             self.hello_ephemerals[b64(nonce)] = ephemeral
         return {"type": "hello", "name": self.name, "public": b64(self.public), "sign_public": b64(self.sign_public),
                 "ephemeral": b64(ephemeral_public), "nonce": b64(nonce), "timestamp": timestamp,
-                "signature": b64(signature)}
+                "signature": b64(signature), "caps": list(PEER_CAPS)}
 
     def history_path(self, peer_name: str) -> Path:
         self.require_login()
@@ -1640,10 +1744,10 @@ class Wire:
             call.apply_settings()
 
     def voice_devices(self, direction: str) -> list[tuple[int, str]]:
-        if sd is None:
+        if _sd() is None:
             return []
         channel_key = "max_input_channels" if direction == "input" else "max_output_channels"
-        return [(index, str(device["name"])) for index, device in enumerate(sd.query_devices()) if device[channel_key]]
+        return [(index, str(device["name"])) for index, device in enumerate(_sd().query_devices()) if device[channel_key]]
 
     def monitor_count(self) -> int:
         try:
@@ -1817,33 +1921,33 @@ class Wire:
                 return
 
     def show_voice_devices(self) -> None:
-        if sd is None:
+        if _sd() is None:
             say("voice support is not installed")
             return
         say("MICROPHONES")
-        for index, device in enumerate(sd.query_devices()):
+        for index, device in enumerate(_sd().query_devices()):
             if device["max_input_channels"]:
                 say(f"{index}: {device['name']}")
         say("SPEAKERS")
-        for index, device in enumerate(sd.query_devices()):
+        for index, device in enumerate(_sd().query_devices()):
             if device["max_output_channels"]:
                 say(f"{index}: {device['name']}")
         say("use: settings voice input <number>")
         say("use: settings voice output <number>")
 
     def set_voice_device(self, direction: str, value: str) -> None:
-        if sd is None or direction not in ("input", "output"):
+        if _sd() is None or direction not in ("input", "output"):
             raise ValueError("use: settings voice input|output <number>")
         key = "max_input_channels" if direction == "input" else "max_output_channels"
         try:
             if value.strip().isdigit():
                 index = int(value)
-                device = sd.query_devices(index)
+                device = _sd().query_devices(index)
             else:
                 # Device numbers shift when audio apps come and go; a name is stable.
                 wanted = value.strip().lower()
-                found = [(i, d) for i, d in enumerate(sd.query_devices()) if d[key] and d["name"].lower() == wanted] or \
-                        [(i, d) for i, d in enumerate(sd.query_devices()) if d[key] and wanted in d["name"].lower()]
+                found = [(i, d) for i, d in enumerate(_sd().query_devices()) if d[key] and d["name"].lower() == wanted] or \
+                        [(i, d) for i, d in enumerate(_sd().query_devices()) if d[key] and wanted in d["name"].lower()]
                 index, device = found[0]
             if not device[key]:
                 raise ValueError
@@ -2154,7 +2258,7 @@ class Wire:
                 while chunk := handle.read(P2P_FILE_CHUNK_BYTES):
                     # The data channel applies backpressure (bufferedAmount),
                     # so a large file never queues up in memory.
-                    peer.send_file_frame({"kind": "chunk", "id": file_id, "offset": sent, "sha256": hashlib.sha256(chunk).hexdigest(), "data": b64(chunk)})
+                    peer.send_file_chunk(file_id, sent, chunk)
                     sent += len(chunk)
                     if time.monotonic() - last_status >= 0.5:
                         self.transfer_status("uploading", path.name, sent, offer["size"], started)
@@ -2208,9 +2312,20 @@ class Wire:
         peer.send_control({"kind": "file_relay_accept", "id": file_id})
         say("accepting encrypted file transfer...")
 
-    def handle_file_relay(self, peer: Peer, packet: dict) -> None:
+    def handle_file_bin(self, peer: Peer, packet: dict) -> None:
+        """Binary file chunk (see BINARY_FRAME_FLAG): same checks as JSON chunks."""
+        plain = peer.aead.decrypt(unb64(packet["nonce"]), packet["blob"], FILE_BIN_AD)
+        header_len = struct.unpack_from("!H", plain)[0]
+        frame = json.loads(plain[2:2 + header_len].decode("utf-8"))
+        if not isinstance(frame, dict) or frame.get("kind") != "chunk":
+            return
+        self.handle_file_relay(peer, packet, frame, plain[2 + header_len:])
+
+    def handle_file_relay(self, peer: Peer, packet: dict, frame: Optional[dict] = None,
+                          chunk_bytes: Optional[bytes] = None) -> None:
         """Receive a bounded, end-to-end encrypted file stream via the relay."""
-        frame = json.loads(AESGCM(peer.key).decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-file-relay").decode("utf-8"))
+        if frame is None:
+            frame = json.loads(peer.aead.decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-file-relay").decode("utf-8"))
         file_id, kind = frame.get("id"), frame.get("kind")
         state = self.incoming_files.get(file_id) if isinstance(file_id, str) else None
         if not state or state["peer"] is not peer:
@@ -2225,7 +2340,7 @@ class Wire:
                 if state["written"] == 0:
                     state["temp"].write_bytes(b"")
             elif kind == "chunk":
-                chunk = unb64(frame.get("data", ""))
+                chunk = chunk_bytes if chunk_bytes is not None else unb64(frame.get("data", ""))
                 if not chunk or len(chunk) > P2P_FILE_CHUNK_BYTES or state["written"] + len(chunk) > offer["size"]:
                     raise ValueError("invalid file chunk")
                 if frame.get("offset") != state["written"]:
@@ -2445,6 +2560,7 @@ class Wire:
             say("screen share ended by the other person")
 
     def preview_image(self, path: Path) -> None:
+        Image = _pil_image()
         try:
             with Image.open(path) as probe:
                 if probe.format not in {"PNG", "JPEG", "GIF", "BMP", "WEBP"}:
@@ -2490,6 +2606,8 @@ class Wire:
     @staticmethod
     def gif_frame_text(image: Image.Image, name: str) -> tuple[str, int]:
         """Compact true-colour terminal frame; standard consoles lack GIF image APIs."""
+        Image = _pil_image()
+        from PIL import ImageSequence
         image = image.convert("RGB")
         image.thumbnail((36, 18), Image.Resampling.LANCZOS)
         pixels = image.load()
@@ -2504,6 +2622,8 @@ class Wire:
         return "\n".join(lines), len(lines)
 
     def preview_gif(self, value: str) -> None:
+        Image = _pil_image()
+        from PIL import ImageSequence
         path = Path(value.strip().strip('"')).expanduser()
         if not path.is_file() or path.suffix.lower() != ".gif":
             raise ValueError("choose a GIF file")
@@ -2545,6 +2665,7 @@ class Wire:
 
     def preview_sixel(self, image: Image.Image) -> None:
         """Render a real bitmap in modern Windows Terminal, limited to a chat card."""
+        Image = _pil_image()
         image.thumbnail((480, 360), Image.Resampling.LANCZOS)
         indexed = image.convert("P", palette=Image.Palette.ADAPTIVE, colors=128)
         width, height = indexed.size
@@ -2576,6 +2697,7 @@ class Wire:
     @staticmethod
     def webp_copy(path: Path) -> Optional[Path]:
         """Re-encode a large still image to WebP when that is clearly smaller."""
+        Image = _pil_image()
         if path.suffix.lower() in (".gif", ".webp") or path.stat().st_size < WEBP_MIN_BYTES:
             return None
         TRANSFER_TEMP_DIR.mkdir(parents=True, exist_ok=True)
@@ -2662,7 +2784,7 @@ class Wire:
         say("image accepted" if accept else "image declined")
 
     def handle_image(self, peer: Peer, packet: dict) -> None:
-        raw = AESGCM(peer.key).decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-image")
+        raw = peer.aead.decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-image")
         frame = json.loads(raw.decode("utf-8"))
         image_id = frame.get("id", "")
         if not valid_transfer_id(image_id):
@@ -2807,7 +2929,7 @@ class Wire:
         say(f"voice call with {peer.name} ended")
 
     def handle_voice(self, peer: Peer, packet: dict) -> None:
-        frame = json.loads(AESGCM(peer.key).decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-voice").decode("utf-8"))
+        frame = json.loads(peer.aead.decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-voice").decode("utf-8"))
         kind = frame.get("kind")
         opus = isinstance(frame.get("codecs"), list) and "opus" in frame["codecs"]
         if kind == "offer":
@@ -2888,7 +3010,7 @@ class Wire:
     def handle_audio(self, peer: Peer, packet: dict) -> None:
         call = self.calls.get(peer.name.lower())
         if call:
-            call.play(AESGCM(peer.key).decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-audio"))
+            call.play(peer.aead.decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-audio"))
 
     def attach(self, peer: Peer) -> None:
         old = self.peers.get(peer.name.lower())
@@ -2907,11 +3029,11 @@ class Wire:
             self.start_worker(self.receive_loop, peer)
 
     def handle_message(self, peer: Peer, packet: dict) -> None:
-        if packet.get("type") in {"control", "image", "voice", "audio", "file_relay", "msg"} and not peer.accept_nonce(packet):
+        if packet.get("type") in {"control", "image", "voice", "audio", "file_relay", "file_bin", "msg"} and not peer.accept_nonce(packet):
             return
         try:
             self.handle_authenticated_message(peer, packet)
-        except (InvalidTag, KeyError, TypeError, ValueError, UnicodeError):
+        except (InvalidTag, KeyError, TypeError, ValueError, UnicodeError, struct.error):
             # A corrupt authenticated media frame is untrusted network input.
             # Drop only that frame; do not let it tear down the whole room.
             return
@@ -2919,7 +3041,7 @@ class Wire:
     def handle_authenticated_message(self, peer: Peer, packet: dict) -> None:
         if packet.get("type") == "control":
             try:
-                control = json.loads(AESGCM(peer.key).decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-control").decode("utf-8"))
+                control = json.loads(peer.aead.decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-control").decode("utf-8"))
                 if control.get("kind") == "webrtc_answer" and isinstance(control.get("answer"), dict):
                     media = self.webrtc_shares.get(str(control.get("id", "")))
                     if media: media.call(media.remote(control["answer"]))
@@ -3015,10 +3137,13 @@ class Wire:
         if packet.get("type") == "file_relay":
             self.handle_file_relay(peer, packet)
             return
+        if packet.get("type") == "file_bin":
+            self.handle_file_bin(peer, packet)
+            return
         if packet.get("type") != "msg":
             return
         nonce, data = unb64(packet["nonce"]), unb64(packet["data"])
-        text = AESGCM(peer.key).decrypt(nonce, data, b"wire-v1-message").decode("utf-8")
+        text = peer.aead.decrypt(nonce, data, b"wire-v1-message").decode("utf-8")
         if len(text) > MAX_MESSAGE_CHARS:
             return
         message_id = packet.get("id") if valid_transfer_id(packet.get("id")) else uuid.uuid4().hex
@@ -3144,6 +3269,7 @@ class Wire:
             peer = self.p2p_handshake(name, sock)
             if not hmac.compare_digest(peer.public_key, entry["public"]):
                 raise ValueError("peer key does not match the directory")
+            self.p2p_bind_voice(peer, sock)
         except Exception as exc:
             sock.close()
             if not self.closing.is_set() and not isinstance(exc, (ConnectionError, OSError)):
@@ -3165,6 +3291,22 @@ class Wire:
             peer.reader = True
             self.start_worker(self.receive_loop, peer, True)
         entry["event"].set()
+
+    def p2p_bind_voice(self, peer: Peer, sock) -> None:
+        """Use the unreliable voice channel when both sides support it."""
+        if "voice-dc" not in peer.caps or not hasattr(sock, "open_voice"):
+            return
+        sock.on_datagram = lambda data: self.handle_datagram(peer, data)
+        sock.open_voice()
+
+    def handle_datagram(self, peer: Peer, data: bytes) -> None:
+        """One message from the unreliable voice channel: audio frames only."""
+        try:
+            packet = json.loads(data.decode("utf-8"))
+        except (UnicodeError, ValueError):
+            return
+        if isinstance(packet, dict) and packet.get("type") == "audio":
+            self.handle_message(peer, packet)
 
     def p2p_incoming(self, name: str, sock) -> None:
         self.p2p_ready(name, sock)

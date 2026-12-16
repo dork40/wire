@@ -126,7 +126,7 @@ class Client:
         m = self.mark()
         self.send(f"login {self.name}")
         self.send(self.password)
-        return self.wait(lambda t: any(k in t.lower() for k in ("signed in", "logged in", "welcome", "online as", "connected as", f"{self.name} >")), 40, m)
+        return self.wait(lambda t: "signed in" in t.lower() and "directory" in t.lower().split("signed in", 1)[1], 40, m)
 
     def stop(self):
         if self.proc and self.proc.poll() is None:
