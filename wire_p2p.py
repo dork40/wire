@@ -105,6 +105,52 @@ def _delay_sacks() -> None:
 _delay_sacks()
 
 
+# aiortc drains OpenSSL's memory BIO with bio_read(1500) until it raises
+# WantRead: one Python exception (plus pyOpenSSL's error-queue walk) after
+# every SCTP packet sent AND every one received, since the receive path
+# flushes too.  Reading the BIO through the same cffi binding returns <= 0
+# when empty instead of raising.  Records and datagram packing are unchanged;
+# falls back to aiortc's code if pyOpenSSL's internals ever move.
+def _fast_dtls_flush() -> None:
+    try:
+        from aiortc import rtcdtlstransport as dt
+        from OpenSSL._util import ffi, lib
+        read = lib.BIO_read
+    except Exception:
+        return
+    cls = dt.RTCDtlsTransport
+    if getattr(cls, "_wire_fast_flush", False):
+        return
+    original = cls._write_ssl
+    size = 65536
+    buf = ffi.new("char[]", size)
+    view = ffi.buffer
+    pack = dt.pack_dtls_records
+
+    async def write_ssl(self) -> None:
+        bio = getattr(self._ssl, "_from_ssl", None)
+        if bio is None:
+            return await original(self)
+        n = read(bio, buf, size)
+        if n <= 0:
+            return
+        data = view(buf, n)[:]
+        while n == size:
+            n = read(bio, buf, size)
+            if n > 0:
+                data += view(buf, n)[:]
+        for datagram in pack(data):
+            await self.transport._send(datagram)
+            self._RTCDtlsTransport__tx_bytes += len(datagram)
+            self._RTCDtlsTransport__tx_packets += 1
+
+    cls._write_ssl = write_ssl
+    cls._wire_fast_flush = True
+
+
+_fast_dtls_flush()
+
+
 def valid_signal(packet: object) -> bool:
     """Shape check shared by the client and the directory."""
     if not isinstance(packet, dict) or packet.get("kind") not in SIGNAL_KINDS:
