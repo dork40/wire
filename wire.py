@@ -26,6 +26,7 @@ import threading
 import time
 import uuid
 import zipfile
+from collections import deque
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version as package_version
 from pathlib import Path
@@ -958,9 +959,19 @@ class Peer:
     # length-prefixed packets from being interleaved by those threads.
     send_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     seen_nonces: set[str] = field(default_factory=set, repr=False)
-    nonce_order: list[str] = field(default_factory=list, repr=False)
+    nonce_order: deque = field(default_factory=deque, repr=False)
     sign_public: bytes = b""
     forward_secret: bool = False  # True when the session key used per-connection ephemeral keys
+    _aead_cache: tuple = field(default=(b"", None), repr=False)
+
+    @property
+    def aead(self) -> AESGCM:
+        """AESGCM for the current session key, rebuilt only if the key changes."""
+        key, cipher = self._aead_cache
+        if cipher is None or key != self.key:
+            cipher = AESGCM(self.key)
+            self._aead_cache = (self.key, cipher)
+        return cipher
 
     def accept_nonce(self, packet: dict) -> bool:
         encoded = packet.get("nonce")
@@ -976,7 +987,7 @@ class Peer:
         self.seen_nonces.add(encoded)
         self.nonce_order.append(encoded)
         if len(self.nonce_order) > 4096:
-            self.seen_nonces.discard(self.nonce_order.pop(0))
+            self.seen_nonces.discard(self.nonce_order.popleft())
         return True
 
     def _send_packet(self, packet: dict) -> None:
@@ -990,33 +1001,33 @@ class Peer:
         if len(text) > MAX_MESSAGE_CHARS:
             raise ValueError(f"message is too long ({MAX_MESSAGE_CHARS} character maximum)")
         nonce = os.urandom(12)
-        data = AESGCM(self.key).encrypt(nonce, text.encode("utf-8"), b"wire-v1-message")
+        data = self.aead.encrypt(nonce, text.encode("utf-8"), b"wire-v1-message")
         packet = {"type": "msg", "id": message_id, "reply_to": reply_to, "nonce": b64(nonce), "data": b64(data)}
         self._send_packet(packet)
 
     def send_image_frame(self, frame: dict) -> None:
         nonce = os.urandom(12)
         raw = json.dumps(frame, separators=(",", ":")).encode("utf-8")
-        data = AESGCM(self.key).encrypt(nonce, raw, b"wire-v1-image")
+        data = self.aead.encrypt(nonce, raw, b"wire-v1-image")
         packet = {"type": "image", "nonce": b64(nonce), "data": b64(data)}
         self._send_packet(packet)
 
     def send_voice_frame(self, frame: dict) -> None:
         nonce = os.urandom(12)
-        data = AESGCM(self.key).encrypt(nonce, json.dumps(frame, separators=(",", ":")).encode("utf-8"), b"wire-v1-voice")
+        data = self.aead.encrypt(nonce, json.dumps(frame, separators=(",", ":")).encode("utf-8"), b"wire-v1-voice")
         packet = {"type": "voice", "nonce": b64(nonce), "data": b64(data)}
         self._send_packet(packet)
 
     def send_control(self, frame: dict) -> None:
         """Small encrypted control message; works through every deployed relay."""
         nonce = os.urandom(12)
-        data = AESGCM(self.key).encrypt(nonce, json.dumps(frame, separators=(",", ":")).encode("utf-8"), b"wire-v1-control")
+        data = self.aead.encrypt(nonce, json.dumps(frame, separators=(",", ":")).encode("utf-8"), b"wire-v1-control")
         packet = {"type": "control", "nonce": b64(nonce), "data": b64(data)}
         self._send_packet(packet)
 
     def send_audio(self, audio: bytes) -> None:
         nonce = os.urandom(12)
-        data = AESGCM(self.key).encrypt(nonce, audio, b"wire-v1-audio")
+        data = self.aead.encrypt(nonce, audio, b"wire-v1-audio")
         packet = {"type": "audio", "nonce": b64(nonce), "data": b64(data)}
         self._send_packet(packet)
 
@@ -1024,7 +1035,7 @@ class Peer:
         """Send one encrypted attachment frame through the existing relay."""
         nonce = os.urandom(12)
         raw = json.dumps(frame, separators=(",", ":")).encode("utf-8")
-        data = AESGCM(self.key).encrypt(nonce, raw, b"wire-v1-file-relay")
+        data = self.aead.encrypt(nonce, raw, b"wire-v1-file-relay")
         packet = {"type": "file_relay", "nonce": b64(nonce), "data": b64(data)}
         self._send_packet(packet)
 
@@ -2202,7 +2213,7 @@ class Wire:
 
     def handle_file_relay(self, peer: Peer, packet: dict) -> None:
         """Receive a bounded, end-to-end encrypted file stream via the relay."""
-        frame = json.loads(AESGCM(peer.key).decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-file-relay").decode("utf-8"))
+        frame = json.loads(peer.aead.decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-file-relay").decode("utf-8"))
         file_id, kind = frame.get("id"), frame.get("kind")
         state = self.incoming_files.get(file_id) if isinstance(file_id, str) else None
         if not state or state["peer"] is not peer:
@@ -2661,7 +2672,7 @@ class Wire:
         say("image accepted" if accept else "image declined")
 
     def handle_image(self, peer: Peer, packet: dict) -> None:
-        raw = AESGCM(peer.key).decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-image")
+        raw = peer.aead.decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-image")
         frame = json.loads(raw.decode("utf-8"))
         image_id = frame.get("id", "")
         if not valid_transfer_id(image_id):
@@ -2771,7 +2782,7 @@ class Wire:
         say(f"voice call with {peer.name} ended")
 
     def handle_voice(self, peer: Peer, packet: dict) -> None:
-        frame = json.loads(AESGCM(peer.key).decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-voice").decode("utf-8"))
+        frame = json.loads(peer.aead.decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-voice").decode("utf-8"))
         kind = frame.get("kind")
         opus = isinstance(frame.get("codecs"), list) and "opus" in frame["codecs"]
         if kind == "offer":
@@ -2846,7 +2857,7 @@ class Wire:
     def handle_audio(self, peer: Peer, packet: dict) -> None:
         call = self.calls.get(peer.name.lower())
         if call:
-            call.play(AESGCM(peer.key).decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-audio"))
+            call.play(peer.aead.decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-audio"))
 
     def attach(self, peer: Peer) -> None:
         old = self.peers.get(peer.name.lower())
@@ -2877,7 +2888,7 @@ class Wire:
     def handle_authenticated_message(self, peer: Peer, packet: dict) -> None:
         if packet.get("type") == "control":
             try:
-                control = json.loads(AESGCM(peer.key).decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-control").decode("utf-8"))
+                control = json.loads(peer.aead.decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-control").decode("utf-8"))
                 if control.get("kind") == "webrtc_answer" and isinstance(control.get("answer"), dict):
                     media = self.webrtc_shares.get(str(control.get("id", "")))
                     if media: media.call(media.remote(control["answer"]))
@@ -2976,7 +2987,7 @@ class Wire:
         if packet.get("type") != "msg":
             return
         nonce, data = unb64(packet["nonce"]), unb64(packet["data"])
-        text = AESGCM(peer.key).decrypt(nonce, data, b"wire-v1-message").decode("utf-8")
+        text = peer.aead.decrypt(nonce, data, b"wire-v1-message").decode("utf-8")
         if len(text) > MAX_MESSAGE_CHARS:
             return
         message_id = packet.get("id") if valid_transfer_id(packet.get("id")) else uuid.uuid4().hex
