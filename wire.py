@@ -981,9 +981,13 @@ class Peer:
         if not isinstance(encoded, str):
             return False
         try:
-            if len(unb64(encoded)) != 12:
-                return False
+            raw = unb64(encoded)
         except Exception:
+            return False
+        # Python 3.11's b64decode(validate=True) still accepts trailing "="
+        # padding, so "nonce=" would slip past a string-keyed replay window.
+        # Only the canonical encoding of exactly 12 bytes is accepted.
+        if len(raw) != 12 or b64(raw) != encoded:
             return False
         with self.nonce_lock:
             if encoded in self.seen_nonces:
