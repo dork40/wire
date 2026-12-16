@@ -960,6 +960,9 @@ class Peer:
     send_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     seen_nonces: set[str] = field(default_factory=set, repr=False)
     nonce_order: deque = field(default_factory=deque, repr=False)
+    # Relay and p2p paths can deliver on different threads; the check-then-add
+    # below must be atomic or a duplicated packet could pass twice.
+    nonce_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     sign_public: bytes = b""
     forward_secret: bool = False  # True when the session key used per-connection ephemeral keys
     _aead_cache: tuple = field(default=(b"", None), repr=False)
@@ -982,12 +985,13 @@ class Peer:
                 return False
         except Exception:
             return False
-        if encoded in self.seen_nonces:
-            return False
-        self.seen_nonces.add(encoded)
-        self.nonce_order.append(encoded)
-        if len(self.nonce_order) > 4096:
-            self.seen_nonces.discard(self.nonce_order.popleft())
+        with self.nonce_lock:
+            if encoded in self.seen_nonces:
+                return False
+            self.seen_nonces.add(encoded)
+            self.nonce_order.append(encoded)
+            if len(self.nonce_order) > 4096:
+                self.seen_nonces.discard(self.nonce_order.popleft())
         return True
 
     def _send_packet(self, packet: dict) -> None:
