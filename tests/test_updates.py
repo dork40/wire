@@ -34,14 +34,14 @@ class SignedUpdateTests(TestCase):
     def test_valid_signed_manifest_is_accepted(self):
         _private, public, manifest = self.manifest()
         with mock.patch.object(wire, "RELEASE_SIGNING_PUBLIC_KEY", public), \
-             mock.patch.object(wire.urllib.request, "urlopen", return_value=_Response(manifest)):
+             mock.patch("urllib.request.urlopen", return_value=_Response(manifest)):
             self.assertEqual(wire.verified_release_manifest(), {"version": "9.8.7", "commit": "a" * 40})
 
     def test_tampered_manifest_is_rejected(self):
         _private, public, manifest = self.manifest()
         manifest["version"] = "9.8.8"
         with mock.patch.object(wire, "RELEASE_SIGNING_PUBLIC_KEY", public), \
-             mock.patch.object(wire.urllib.request, "urlopen", return_value=_Response(manifest)):
+             mock.patch("urllib.request.urlopen", return_value=_Response(manifest)):
             with self.assertRaisesRegex(ValueError, "signature verification failed"):
                 wire.verified_release_manifest()
 
