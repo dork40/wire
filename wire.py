@@ -24,7 +24,6 @@ import shutil
 import sys
 import threading
 import time
-import urllib.request
 import uuid
 import zipfile
 from dataclasses import dataclass, field
@@ -32,23 +31,33 @@ from importlib.metadata import PackageNotFoundError, version as package_version
 from pathlib import Path
 from typing import Callable, Optional
 
-from cryptography import x509
 from cryptography.exceptions import InvalidTag
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from PIL import Image, ImageSequence
-try:
-    import tkinter as tk
-    from PIL import ImageTk
-except ImportError:
-    # Chat, encrypted files, and identity recovery must work on minimal Linux
-    # installs even when an optional graphical screen-share viewer is absent.
-    tk = None
-    ImageTk = None
-Image.MAX_IMAGE_PIXELS = 50_000_000
+from importlib.util import find_spec as _find_spec
+
+# Heavy/optional modules are imported on first use to keep `wire --version`
+# and chat startup fast (PIL, tkinter, x509 and urllib.request cost ~45 ms).
+_HAS_TK = _find_spec("tkinter") is not None
+
+
+def _pil_image():
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = 50_000_000
+    return Image
+
+
+def _tk_modules():
+    """Return (tkinter, PIL.ImageTk) or (None, None) on minimal installs."""
+    try:
+        import tkinter as tk
+        from PIL import ImageTk
+    except ImportError:
+        return None, None
+    return tk, ImageTk
 import numpy as np
 from pywebrtc_audio import AudioProcessor
 import wire_voice
@@ -74,12 +83,28 @@ try:
 except ImportError:
     msvcrt = None
 
-try:
-    import sounddevice as sd
-    from pynput import keyboard
-except ImportError:
-    sd = None
-    keyboard = None
+_AUDIO_MODULES: Optional[tuple] = None
+
+
+def _audio_modules() -> tuple:
+    """Lazily import (sounddevice, pynput.keyboard); ~95 ms, voice-only."""
+    global _AUDIO_MODULES
+    if _AUDIO_MODULES is None:
+        try:
+            import sounddevice as sd
+            from pynput import keyboard
+        except Exception:
+            sd = keyboard = None
+        _AUDIO_MODULES = (sd, keyboard)
+    return _AUDIO_MODULES
+
+
+def _sd():
+    return _audio_modules()[0]
+
+
+def _keyboard():
+    return _audio_modules()[1]
 
 APP = "wire"
 PORT = 46565
@@ -326,6 +351,7 @@ def open_directory_socket(host: str, port: int, timeout: float) -> tuple[ssl.SSL
         context.verify_mode = ssl.CERT_NONE
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         secure = context.wrap_socket(raw, server_hostname=host)
+        from cryptography import x509
         certificate = x509.load_der_x509_certificate(secure.getpeercert(binary_form=True))
         public = certificate.public_key()
         if not isinstance(public, ed25519.Ed25519PublicKey):
@@ -446,6 +472,7 @@ def verified_release_manifest() -> dict:
     # briefly after a release. A unique query bypasses that CDN object; the
     # Ed25519 signature remains the authority, not the transport cache.
     manifest_url = f"{RELEASE_MANIFEST_URL}&wire={time.time_ns()}"
+    import urllib.request
     request = urllib.request.Request(manifest_url, headers={"User-Agent": "Wire-Updater",
         "Accept": "application/vnd.github.raw+json", "Cache-Control": "no-cache"})
     with urllib.request.urlopen(request, timeout=10) as response:
@@ -669,7 +696,7 @@ def screen_viewer_backend() -> Optional[str]:
     import importlib.util
     if importlib.util.find_spec("pygame") is not None:
         return "pygame"
-    return "tk" if tk is not None and ImageTk is not None else None
+    return "tk" if _HAS_TK and _tk_modules()[0] is not None else None
 
 
 def screen_viewer_process(frames: object, title: str, stop: object) -> None:
@@ -729,6 +756,8 @@ def screen_viewer_process(frames: object, title: str, stop: object) -> None:
             # renderer. The Tk path keeps those systems functional.
             pass
     # Tk owns its interpreter in this process; never create it on a worker thread.
+    tk, ImageTk = _tk_modules()
+    Image = _pil_image()
     if tk is None or ImageTk is None:
         print("wire: no screen-share viewer: install pygame-ce or Tk", file=sys.stderr)
         return
@@ -1003,11 +1032,11 @@ class Peer:
 def parse_ptt_key(name: str):
     """Map '/voice ptt <key>' names (f1-f24, a letter, space, ctrl_r ...) to pynput keys."""
     name = (name or "f12").strip().lower()
-    if keyboard is None:
+    if _keyboard() is None:
         return None
     if len(name) == 1:
-        return keyboard.KeyCode.from_char(name)
-    key = getattr(keyboard.Key, name, None)
+        return _keyboard().KeyCode.from_char(name)
+    key = getattr(_keyboard().Key, name, None)
     if key is None:
         raise ValueError("unknown key; use e.g. f12, f8, space, ctrl_r, alt_r, caps_lock or a letter")
     return key
@@ -1028,12 +1057,12 @@ def voice_processor_factory(settings: dict) -> Callable[[], object]:
 class VoiceHub:
     """Shared microphone/speaker for every live call (mesh group voice)."""
     def __init__(self, settings: dict, on_speaking: Callable[[], None]) -> None:
-        if sd is None or keyboard is None:
+        if _sd() is None or _keyboard() is None:
             raise ValueError("voice support is not installed; restart Wire after updating")
         self.settings = settings
-        self.engine = wire_voice.VoiceEngine(settings, voice_processor_factory(settings), sd=sd, notify=say, on_speaking=on_speaking)
+        self.engine = wire_voice.VoiceEngine(settings, voice_processor_factory(settings), sd=_sd(), notify=say, on_speaking=on_speaking)
         self.ptt_key = parse_ptt_key(settings.get("voice_ptt_key", "f12"))
-        self.listener = keyboard.Listener(on_press=self.press, on_release=self.release)
+        self.listener = _keyboard().Listener(on_press=self.press, on_release=self.release)
         self.listener.daemon = True
         self.listener.start()
         self.ticker_stop = threading.Event()
@@ -1331,7 +1360,7 @@ class Wire:
         say(f"client: {wire_version()}; {platform.system()} build {platform.version()}; Python {platform.python_version()}")
         say(f"directory: {'connected and authenticated' if self.server and self.directory_public else 'not connected'}")
         say(f"media: WebRTC {'ready' if caps['webrtc'] else 'unavailable'}; codecs {', '.join(caps['codecs']) or 'none'}")
-        say(f"encoder: {caps['hardware']}; displays: {self.monitor_count()}; viewer: {'ready' if tk and ImageTk else 'unavailable'}")
+        say(f"encoder: {caps['hardware']}; displays: {self.monitor_count()}; viewer: {'ready' if _HAS_TK and _tk_modules()[0] else 'unavailable'}")
         turn_ready = self.turn_configured or bool(os.environ.get("WIRE_TURN_URL", "").strip())
         say(f"audio: {audio}; TURN relay: {'configured' if turn_ready else 'not configured (direct/STUN only)'}")
         say(f"data: {DATA}; diagnostics: {DIAGNOSTIC_LOG}")
@@ -1611,10 +1640,10 @@ class Wire:
             call.apply_settings()
 
     def voice_devices(self, direction: str) -> list[tuple[int, str]]:
-        if sd is None:
+        if _sd() is None:
             return []
         channel_key = "max_input_channels" if direction == "input" else "max_output_channels"
-        return [(index, str(device["name"])) for index, device in enumerate(sd.query_devices()) if device[channel_key]]
+        return [(index, str(device["name"])) for index, device in enumerate(_sd().query_devices()) if device[channel_key]]
 
     def monitor_count(self) -> int:
         try:
@@ -1788,26 +1817,26 @@ class Wire:
                 return
 
     def show_voice_devices(self) -> None:
-        if sd is None:
+        if _sd() is None:
             say("voice support is not installed")
             return
         say("MICROPHONES")
-        for index, device in enumerate(sd.query_devices()):
+        for index, device in enumerate(_sd().query_devices()):
             if device["max_input_channels"]:
                 say(f"{index}: {device['name']}")
         say("SPEAKERS")
-        for index, device in enumerate(sd.query_devices()):
+        for index, device in enumerate(_sd().query_devices()):
             if device["max_output_channels"]:
                 say(f"{index}: {device['name']}")
         say("use: settings voice input <number>")
         say("use: settings voice output <number>")
 
     def set_voice_device(self, direction: str, value: str) -> None:
-        if sd is None or direction not in ("input", "output"):
+        if _sd() is None or direction not in ("input", "output"):
             raise ValueError("use: settings voice input|output <number>")
         try:
             index = int(value)
-            device = sd.query_devices(index)
+            device = _sd().query_devices(index)
             channels = device["max_input_channels"] if direction == "input" else device["max_output_channels"]
             if not channels:
                 raise ValueError
@@ -2408,6 +2437,7 @@ class Wire:
             say("screen share ended by the other person")
 
     def preview_image(self, path: Path) -> None:
+        Image = _pil_image()
         try:
             with Image.open(path) as probe:
                 if probe.format not in {"PNG", "JPEG", "GIF", "BMP", "WEBP"}:
@@ -2453,6 +2483,8 @@ class Wire:
     @staticmethod
     def gif_frame_text(image: Image.Image, name: str) -> tuple[str, int]:
         """Compact true-colour terminal frame; standard consoles lack GIF image APIs."""
+        Image = _pil_image()
+        from PIL import ImageSequence
         image = image.convert("RGB")
         image.thumbnail((36, 18), Image.Resampling.LANCZOS)
         pixels = image.load()
@@ -2467,6 +2499,8 @@ class Wire:
         return "\n".join(lines), len(lines)
 
     def preview_gif(self, value: str) -> None:
+        Image = _pil_image()
+        from PIL import ImageSequence
         path = Path(value.strip().strip('"')).expanduser()
         if not path.is_file() or path.suffix.lower() != ".gif":
             raise ValueError("choose a GIF file")
@@ -2508,6 +2542,7 @@ class Wire:
 
     def preview_sixel(self, image: Image.Image) -> None:
         """Render a real bitmap in modern Windows Terminal, limited to a chat card."""
+        Image = _pil_image()
         image.thumbnail((480, 360), Image.Resampling.LANCZOS)
         indexed = image.convert("P", palette=Image.Palette.ADAPTIVE, colors=128)
         width, height = indexed.size
@@ -2539,6 +2574,7 @@ class Wire:
     @staticmethod
     def webp_copy(path: Path) -> Optional[Path]:
         """Re-encode a large still image to WebP when that is clearly smaller."""
+        Image = _pil_image()
         if path.suffix.lower() in (".gif", ".webp") or path.stat().st_size < WEBP_MIN_BYTES:
             return None
         TRANSFER_TEMP_DIR.mkdir(parents=True, exist_ok=True)
