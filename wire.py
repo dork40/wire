@@ -523,7 +523,14 @@ def check_for_update(quiet: bool = False) -> None:
 # only choose *how* already-encrypted frames travel; stripping them (the hello
 # signature does not cover them, so old peers still verify) only falls back to
 # the reliable stream, it cannot weaken the encryption.
-PEER_CAPS = ("voice-dc",)
+PEER_CAPS = ("voice-dc", "file-bin")
+# A binary frame sets the top bit of the 4-byte length; old peers would
+# reject it as oversized, so it is only sent when the peer advertises
+# "file-bin".  Body: 12-byte nonce + AES-GCM(header_len:u16 | header JSON |
+# raw chunk), associated data FILE_BIN_AD.  It replaces base64 chunk data
+# inside JSON inside base64 (1.78x bytes on the wire).
+BINARY_FRAME_FLAG = 0x80000000
+FILE_BIN_AD = b"wire-v1-file-bin"
 
 
 def parse_peer_caps(value: object) -> frozenset:
@@ -547,8 +554,18 @@ def recv_exact(sock: socket.socket, size: int) -> bytes:
     return bytes(data)
 
 
+def send_binary_frame(sock: socket.socket, body: bytes) -> None:
+    sock.sendall(struct.pack("!I", BINARY_FRAME_FLAG | len(body)) + body)
+
+
 def recv_frame(sock: socket.socket) -> dict:
     size = struct.unpack("!I", recv_exact(sock, 4))[0]
+    if size & BINARY_FRAME_FLAG:
+        size &= ~BINARY_FRAME_FLAG
+        if not 12 + 16 < size <= 4_000_000:
+            raise ValueError("invalid packet size")
+        body = recv_exact(sock, size)
+        return {"type": "file_bin", "nonce": b64(body[:12]), "blob": body[12:]}
     # Screen-share frames are direct, encrypted peer-to-peer JPEGs. 1080p
     # needs more than the small directory/control-packet size.
     if size > 4_000_000:
@@ -1056,6 +1073,26 @@ class Peer:
             if sock.send_datagram(json.dumps(packet, separators=(",", ":")).encode("utf-8")):
                 return
         self._send_packet(packet)
+
+    @property
+    def binary_files(self) -> bool:
+        # Peer-to-peer data channels only: the directory relay parses JSON.
+        return "file-bin" in self.caps and hasattr(self.sock, "open_voice")
+
+    def send_file_chunk(self, file_id: str, offset: int, chunk: bytes) -> None:
+        digest = hashlib.sha256(chunk).hexdigest()
+        if not self.binary_files:
+            self.send_file_frame({"kind": "chunk", "id": file_id, "offset": offset, "sha256": digest, "data": b64(chunk)})
+            return
+        header = json.dumps({"kind": "chunk", "id": file_id, "offset": offset, "sha256": digest},
+                            separators=(",", ":")).encode("utf-8")
+        nonce = os.urandom(12)
+        sealed = self.aead.encrypt(nonce, struct.pack("!H", len(header)) + header + chunk, FILE_BIN_AD)
+        if self.sock:
+            with self.send_lock:
+                send_binary_frame(self.sock, nonce + sealed)
+        else:
+            raise ConnectionError("room is no longer connected")
 
     def send_file_frame(self, frame: dict) -> None:
         """Send one encrypted attachment frame through the existing relay."""
@@ -2184,7 +2221,7 @@ class Wire:
                 while chunk := handle.read(P2P_FILE_CHUNK_BYTES):
                     # The data channel applies backpressure (bufferedAmount),
                     # so a large file never queues up in memory.
-                    peer.send_file_frame({"kind": "chunk", "id": file_id, "offset": sent, "sha256": hashlib.sha256(chunk).hexdigest(), "data": b64(chunk)})
+                    peer.send_file_chunk(file_id, sent, chunk)
                     sent += len(chunk)
                     if time.monotonic() - last_status >= 0.5:
                         self.transfer_status("uploading", path.name, sent, offer["size"], started)
@@ -2238,9 +2275,20 @@ class Wire:
         peer.send_control({"kind": "file_relay_accept", "id": file_id})
         say("accepting encrypted file transfer...")
 
-    def handle_file_relay(self, peer: Peer, packet: dict) -> None:
+    def handle_file_bin(self, peer: Peer, packet: dict) -> None:
+        """Binary file chunk (see BINARY_FRAME_FLAG): same checks as JSON chunks."""
+        plain = peer.aead.decrypt(unb64(packet["nonce"]), packet["blob"], FILE_BIN_AD)
+        header_len = struct.unpack_from("!H", plain)[0]
+        frame = json.loads(plain[2:2 + header_len].decode("utf-8"))
+        if not isinstance(frame, dict) or frame.get("kind") != "chunk":
+            return
+        self.handle_file_relay(peer, packet, frame, plain[2 + header_len:])
+
+    def handle_file_relay(self, peer: Peer, packet: dict, frame: Optional[dict] = None,
+                          chunk_bytes: Optional[bytes] = None) -> None:
         """Receive a bounded, end-to-end encrypted file stream via the relay."""
-        frame = json.loads(peer.aead.decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-file-relay").decode("utf-8"))
+        if frame is None:
+            frame = json.loads(peer.aead.decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-file-relay").decode("utf-8"))
         file_id, kind = frame.get("id"), frame.get("kind")
         state = self.incoming_files.get(file_id) if isinstance(file_id, str) else None
         if not state or state["peer"] is not peer:
@@ -2255,7 +2303,7 @@ class Wire:
                 if state["written"] == 0:
                     state["temp"].write_bytes(b"")
             elif kind == "chunk":
-                chunk = unb64(frame.get("data", ""))
+                chunk = chunk_bytes if chunk_bytes is not None else unb64(frame.get("data", ""))
                 if not chunk or len(chunk) > P2P_FILE_CHUNK_BYTES or state["written"] + len(chunk) > offer["size"]:
                     raise ValueError("invalid file chunk")
                 if frame.get("offset") != state["written"]:
@@ -2903,11 +2951,11 @@ class Wire:
             self.start_worker(self.receive_loop, peer)
 
     def handle_message(self, peer: Peer, packet: dict) -> None:
-        if packet.get("type") in {"control", "image", "voice", "audio", "file_relay", "msg"} and not peer.accept_nonce(packet):
+        if packet.get("type") in {"control", "image", "voice", "audio", "file_relay", "file_bin", "msg"} and not peer.accept_nonce(packet):
             return
         try:
             self.handle_authenticated_message(peer, packet)
-        except (InvalidTag, KeyError, TypeError, ValueError, UnicodeError):
+        except (InvalidTag, KeyError, TypeError, ValueError, UnicodeError, struct.error):
             # A corrupt authenticated media frame is untrusted network input.
             # Drop only that frame; do not let it tear down the whole room.
             return
@@ -3010,6 +3058,9 @@ class Wire:
             return
         if packet.get("type") == "file_relay":
             self.handle_file_relay(peer, packet)
+            return
+        if packet.get("type") == "file_bin":
+            self.handle_file_bin(peer, packet)
             return
         if packet.get("type") != "msg":
             return

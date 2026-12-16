@@ -70,7 +70,10 @@ def _delay_sacks() -> None:
         self._wire_sack_timer = None
         if self._sack_needed:
             self._wire_sack_count = 0
-            await send_sack(self)
+            try:
+                await send_sack(self)
+            except ConnectionError:
+                pass  # association closed while the delayed SACK waited
 
     async def delayed_send_sack(self) -> None:
         if not getattr(self, "_wire_in_data", False) or self._sack_misordered or self._sack_duplicates:
