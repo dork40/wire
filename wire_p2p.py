@@ -35,7 +35,120 @@ LOW_WATER_BYTES = 256 * 1024
 CONNECT_TIMEOUT = 30.0
 MAX_SDP_BYTES = 64 * 1024
 SIGNAL_KINDS = ("offer", "answer", "ring")
+# Voice rides a second, unreliable + unordered channel so a lost packet is
+# just a lost 20 ms frame (Opus FEC/PLC covers it) instead of stalling every
+# frame behind it.  Only opened when the peer's hello advertises VOICE_CAP;
+# older answerers bind the first channel they see, so it is opened only after
+# the main channel is up and the handshake has confirmed support.
+VOICE_LABEL = "wire-voice"
+VOICE_CAP = "voice-dc"
+MAX_DATAGRAM_BYTES = 8 * 1024
+VOICE_QUEUE_LIMIT = 64 * 1024
 _SESSION_ID = re.compile(r"[0-9a-f]{32}")
+
+
+# aiortc acknowledges every received SCTP packet; at ~1.2 KB per packet the
+# SACK round trip (build, DTLS-encrypt, send, parse) is about a third of the
+# CPU of a file transfer.  RFC 9260 section 6.2 allows one SACK per two
+# packets (with a 200 ms cap); gaps and duplicates still SACK immediately.
+SACK_EVERY = 2
+SACK_DELAY = 0.02
+_ORIGINAL_SEND_SACK = None
+
+
+def _delay_sacks() -> None:
+    from aiortc.rtcsctptransport import RTCSctpTransport
+    if getattr(RTCSctpTransport, "_wire_delayed_sack", False):
+        return
+    global _ORIGINAL_SEND_SACK
+    _ORIGINAL_SEND_SACK = RTCSctpTransport._send_sack
+
+    def send_sack(self):
+        return _ORIGINAL_SEND_SACK(self)
+
+    async def flush(self) -> None:
+        self._wire_sack_timer = None
+        if self._sack_needed:
+            self._wire_sack_count = 0
+            try:
+                await send_sack(self)
+            except ConnectionError:
+                pass  # association closed while the delayed SACK waited
+
+    async def delayed_send_sack(self) -> None:
+        if not getattr(self, "_wire_in_data", False) or self._sack_misordered or self._sack_duplicates:
+            self._wire_sack_count = 0
+            await send_sack(self)
+            return
+        self._wire_sack_count = getattr(self, "_wire_sack_count", 0) + 1
+        if self._wire_sack_count >= SACK_EVERY:
+            self._wire_sack_count = 0
+            await send_sack(self)
+        elif getattr(self, "_wire_sack_timer", None) is None:
+            self._wire_sack_timer = self._loop.call_later(
+                SACK_DELAY, lambda: asyncio.ensure_future(flush(self)))
+
+    handle_data = RTCSctpTransport._handle_data
+
+    async def counted_handle_data(self, data: bytes) -> None:
+        self._wire_in_data = True
+        try:
+            await handle_data(self, data)
+        finally:
+            self._wire_in_data = False
+
+    RTCSctpTransport._send_sack = delayed_send_sack
+    RTCSctpTransport._handle_data = counted_handle_data
+    RTCSctpTransport._wire_delayed_sack = True
+
+
+_delay_sacks()
+
+
+# aiortc drains OpenSSL's memory BIO with bio_read(1500) until it raises
+# WantRead: one Python exception (plus pyOpenSSL's error-queue walk) after
+# every SCTP packet sent AND every one received, since the receive path
+# flushes too.  Reading the BIO through the same cffi binding returns <= 0
+# when empty instead of raising.  Records and datagram packing are unchanged;
+# falls back to aiortc's code if pyOpenSSL's internals ever move.
+def _fast_dtls_flush() -> None:
+    try:
+        from aiortc import rtcdtlstransport as dt
+        from OpenSSL._util import ffi, lib
+        read = lib.BIO_read
+    except Exception:
+        return
+    cls = dt.RTCDtlsTransport
+    if getattr(cls, "_wire_fast_flush", False):
+        return
+    original = cls._write_ssl
+    size = 65536
+    buf = ffi.new("char[]", size)
+    view = ffi.buffer
+    pack = dt.pack_dtls_records
+
+    async def write_ssl(self) -> None:
+        bio = getattr(self._ssl, "_from_ssl", None)
+        if bio is None:
+            return await original(self)
+        n = read(bio, buf, size)
+        if n <= 0:
+            return
+        data = view(buf, n)[:]
+        while n == size:
+            n = read(bio, buf, size)
+            if n > 0:
+                data += view(buf, n)[:]
+        for datagram in pack(data):
+            await self.transport._send(datagram)
+            self._RTCDtlsTransport__tx_bytes += len(datagram)
+            self._RTCDtlsTransport__tx_packets += 1
+
+    cls._write_ssl = write_ssl
+    cls._wire_fast_flush = True
+
+
+_fast_dtls_flush()
 
 
 def valid_signal(packet: object) -> bool:
@@ -93,6 +206,9 @@ class DataChannelSocket:
         self._low = asyncio.Event()  # created on the loop thread (see _bind callers)
         self.bytes_sent = 0
         self.bytes_received = 0
+        self.offerer = False
+        self.voice = None
+        self.on_datagram: Optional[Callable[[bytes], None]] = None
         channel.bufferedAmountLowThreshold = LOW_WATER_BYTES
         channel.on("message", self._on_message)
         channel.on("close", self._on_close)
@@ -117,6 +233,52 @@ class DataChannelSocket:
             self._closed = True
             self._condition.notify_all()
         self._low.set()
+
+    def bind_voice(self, channel) -> None:
+        """Attach the unreliable voice channel (loop thread)."""
+        def _message(data) -> None:
+            if isinstance(data, str):
+                data = data.encode("utf-8")
+            handler = self.on_datagram
+            if handler and len(data) <= MAX_DATAGRAM_BYTES:
+                try:
+                    handler(data)
+                except Exception:
+                    pass  # one bad voice datagram must not hurt the loop
+        channel.on("message", _message)
+        self.voice = channel
+
+    # -- unreliable voice ----------------------------------------------------
+    def open_voice(self) -> None:
+        """Offerer side: open the unordered, no-retransmit voice channel."""
+        if not self.offerer or self.voice is not None or self._closed:
+            return
+
+        def _open() -> None:
+            if self.voice is None and not self._closed:
+                self.bind_voice(self.pc.createDataChannel(VOICE_LABEL, ordered=False, maxRetransmits=0))
+        self.loop.call_soon_threadsafe(_open)
+
+    @property
+    def voice_open(self) -> bool:
+        return self.voice is not None and self.voice.readyState == "open" and not self._closed
+
+    def send_datagram(self, data: bytes) -> bool:
+        """Queue one voice message; False means use the reliable stream."""
+        if not self.voice_open or len(data) > MAX_DATAGRAM_BYTES:
+            return False
+        channel = self.voice
+
+        def _send() -> None:
+            # Real-time audio: drop instead of queueing behind a full buffer.
+            if channel.readyState == "open" and channel.bufferedAmount < VOICE_QUEUE_LIMIT:
+                try:
+                    channel.send(data)
+                except Exception:
+                    pass
+        self.loop.call_soon_threadsafe(_send)
+        self.bytes_sent += len(data)
+        return True
 
     # -- socket API ---------------------------------------------------------
     def settimeout(self, value: Optional[float]) -> None:
@@ -246,6 +408,7 @@ class P2PConnector:
         pc = RTCPeerConnection(self.ice_configuration())
         channel = pc.createDataChannel("wire", ordered=True)
         sock = DataChannelSocket(pc, channel, loop)
+        sock.offerer = True
         opened = asyncio.Event()
         channel.on("open", opened.set)
         answer_future = loop.create_future()
@@ -300,12 +463,20 @@ class P2PConnector:
         loop = asyncio.get_running_loop()
         pc = RTCPeerConnection(self.ice_configuration())
         ready: asyncio.Future = loop.create_future()
+        bound: list = []
 
         @pc.on("datachannel")
         def _channel(channel) -> None:
+            if channel.label == VOICE_LABEL:
+                if bound:
+                    bound[0].bind_voice(channel)
+                return
+            if bound:
+                return
             # Bind the receive buffer immediately: the caller's handshake
             # frame can arrive right behind the channel-open message.
             sock = DataChannelSocket(pc, channel, loop)
+            bound.append(sock)
             if channel.readyState == "open":
                 ready.done() or ready.set_result(sock)
             else:

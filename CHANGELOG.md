@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.8.1
+
+Fixes from the laptop full test (live multi-client harness in `tests/harness.py`,
+`WIRE_E2E=1 python -m unittest tests.test_e2e_live`):
+
+- Group voice: adding a third person now completes the mesh (call partners get
+  a roster and dial each other), so everyone hears everyone, not only the host.
+- Group messages to an offline member are held and retried while you stay
+  online instead of being dropped silently.
+- The directory reconnects by itself (with backoff) after a server restart or
+  network drop; open rooms keep running.
+- `/logout` signs out without closing Wire.
+- `/group open` right after login no longer fails with "groups refreshed".
+- Voice devices are remembered by name (PortAudio numbers shift when audio apps
+  start), and device/display picks are no longer synced to your other devices.
+- `/voice stats` drops to 0 kbps while muted or with push-to-talk released; the
+  push-to-talk message names the configured key instead of always F12.
+- Files up to 2 GB (was 500 MB); 1 GB tested with a mid-transfer drop + resume.
+- A changed identity key now shows the SAFETY WARNING line instead of a traceback;
+  background errors no longer print tracebacks over the prompt.
+- Help lists slash forms (`/friends`, `/open`, ...) that also work inside a room.
+
 ## 1.8.0
 
 - Voice: Opus 48 kHz (32-64 kbps, adapts to reported loss/jitter/RTT) with
