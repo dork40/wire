@@ -38,6 +38,61 @@ SIGNAL_KINDS = ("offer", "answer", "ring")
 _SESSION_ID = re.compile(r"[0-9a-f]{32}")
 
 
+# aiortc acknowledges every received SCTP packet; at ~1.2 KB per packet the
+# SACK round trip (build, DTLS-encrypt, send, parse) is about a third of the
+# CPU of a file transfer.  RFC 9260 section 6.2 allows one SACK per two
+# packets (with a 200 ms cap); gaps and duplicates still SACK immediately.
+SACK_EVERY = 2
+SACK_DELAY = 0.02
+_ORIGINAL_SEND_SACK = None
+
+
+def _delay_sacks() -> None:
+    from aiortc.rtcsctptransport import RTCSctpTransport
+    if getattr(RTCSctpTransport, "_wire_delayed_sack", False):
+        return
+    global _ORIGINAL_SEND_SACK
+    _ORIGINAL_SEND_SACK = RTCSctpTransport._send_sack
+
+    def send_sack(self):
+        return _ORIGINAL_SEND_SACK(self)
+
+    async def flush(self) -> None:
+        self._wire_sack_timer = None
+        if self._sack_needed:
+            self._wire_sack_count = 0
+            await send_sack(self)
+
+    async def delayed_send_sack(self) -> None:
+        if not getattr(self, "_wire_in_data", False) or self._sack_misordered or self._sack_duplicates:
+            self._wire_sack_count = 0
+            await send_sack(self)
+            return
+        self._wire_sack_count = getattr(self, "_wire_sack_count", 0) + 1
+        if self._wire_sack_count >= SACK_EVERY:
+            self._wire_sack_count = 0
+            await send_sack(self)
+        elif getattr(self, "_wire_sack_timer", None) is None:
+            self._wire_sack_timer = self._loop.call_later(
+                SACK_DELAY, lambda: asyncio.ensure_future(flush(self)))
+
+    handle_data = RTCSctpTransport._handle_data
+
+    async def counted_handle_data(self, data: bytes) -> None:
+        self._wire_in_data = True
+        try:
+            await handle_data(self, data)
+        finally:
+            self._wire_in_data = False
+
+    RTCSctpTransport._send_sack = delayed_send_sack
+    RTCSctpTransport._handle_data = counted_handle_data
+    RTCSctpTransport._wire_delayed_sack = True
+
+
+_delay_sacks()
+
+
 def valid_signal(packet: object) -> bool:
     """Shape check shared by the client and the directory."""
     if not isinstance(packet, dict) or packet.get("kind") not in SIGNAL_KINDS:
