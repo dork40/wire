@@ -75,6 +75,12 @@ class PeerAeadCacheTests(unittest.TestCase):
         self.assertTrue(a.accept_nonce({"nonce": wire.b64(nonce)}))
         self.assertTrue(b.accept_nonce({"nonce": wire.b64(nonce)}))
 
+    def test_peer_caps_parsing_is_bounded(self):
+        self.assertEqual(wire.parse_peer_caps(None), frozenset())
+        self.assertEqual(wire.parse_peer_caps("voice-dc"), frozenset())
+        self.assertEqual(wire.parse_peer_caps(["voice-dc", 3, "x" * 99]), frozenset({"voice-dc"}))
+        self.assertEqual(len(wire.parse_peer_caps([str(i) for i in range(100)])), 32)
+
 
 if __name__ == "__main__":
     unittest.main()
