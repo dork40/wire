@@ -50,6 +50,11 @@ def nal_type(nal: bytes) -> int:
     return nal[0] & 0x1F
 
 
+def is_keyframe(data: bytes) -> bool:
+    """True when an access unit holds an IDR slice (SPS/PPS/SEI come first)."""
+    return any(nal_type(nal) == NAL_IDR for nal in split_nals(data[:4096]) if nal)
+
+
 def first_slice(nal: bytes) -> bool:
     """True for a VCL NAL whose first_mb_in_slice is 0 (ue(v) '1' bit)."""
     return nal_type(nal) in (NAL_SLICE, NAL_IDR) and len(nal) > 1 and bool(nal[1] & 0x80)
@@ -160,8 +165,18 @@ def find_player() -> Optional[list[str]]:
                 # paced a 60 fps share down to ~25. A huge rate = show at once.
                 "--demuxer-lavf-o-add=framerate=1000",
                 "--demuxer-lavf-probe-info=nostreams", "--demuxer-lavf-analyzeduration=0",
-                "--hwdec=auto-safe", "--video-sync=desync", "--vd-lavc-threads=1",
-                "--keep-open=no", "--force-window=immediate", "--no-audio"]
+                # Measured glass-to-glass on the laptop: hwdec with default queues
+                # 255 ms, these latency settings 92 ms (software decode 125 ms).
+                "--hwdec=auto-safe", "--hwdec-extra-frames=0", "--vd-queue-enable=no",
+                "--video-latency-hacks=yes", "--vd-lavc-o=flags=+low_delay",
+                "--demuxer-lavf-probesize=32", "--video-sync=desync", "--vd-lavc-threads=1",
+                "--keep-open=no", "--force-window=immediate", "--no-audio",
+                # Presenting on vsync capped an unfocused Hyprland window at
+                # ~49 fps, so a 60 fps share fell further behind every second.
+                # dmabuf-wayland hands VA-API frames to the compositor
+                # (152 fps max); elsewhere present without waiting for vsync.
+                *(["--vo=dmabuf-wayland,gpu-next", "--hwdec=vaapi"] if os.environ.get("WAYLAND_DISPLAY") else
+                  ["--vulkan-swap-mode=immediate", "--opengl-swapinterval=0", "--d3d11-sync-interval=0"])]
     ffmpeg = find_ffmpeg()
     ffplay = shutil.which("ffplay") or (os.path.join(os.path.dirname(ffmpeg), "ffplay.exe") if ffmpeg else None)
     if ffplay and os.path.exists(ffplay):
@@ -182,8 +197,10 @@ def windows_command(ffmpeg: str, encoder: str, monitor: int, width: int, height:
                     fps: int, bitrate: int, scale: bool = True) -> list[str]:
     """FFmpeg ddagrab -> GPU H.264 encoder; frames never leave the GPU."""
     graph = f"ddagrab=output_idx={max(0, monitor - 1)}:framerate={fps}:draw_mouse=1"
-    if scale and width and height:
-        graph += f",scale_d3d11=w={width}:h={height}"
+    if encoder in ("h264_nvenc", "h264_amf") and scale:
+        # Scale and convert BGRA->NV12 on the GPU; the encoder reads the D3D11
+        # texture directly (format is required or the filter cannot configure).
+        graph += f",scale_d3d11=width={width or 'iw'}:height={height or 'ih'}:format=nv12"
     kbps = max(300, bitrate // 1000)
     common = ["-b:v", f"{kbps}k", "-maxrate", f"{kbps}k", "-bufsize", f"{max(kbps // 4, 200)}k",
               "-g", str(fps), "-bf", "0"]
@@ -403,6 +420,9 @@ class NativeViewer:
         self.frames = self.received = 0
         self.closed = threading.Event()
         self.waiting_key = True
+        self.pending: list = []
+        self.cond = threading.Condition()
+        self.skipped = 0
 
     def start(self):
         command = find_player()
@@ -414,22 +434,45 @@ class NativeViewer:
             command += ["-window_title", self.title, "-i", "-"]
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                         stderr=subprocess.DEVNULL)
+        threading.Thread(target=self._writer, daemon=True).start()
         return self
 
+    MAX_BACKLOG = 12  # frames (~200 ms at 60 fps) before skipping to a keyframe
+
     def write(self, data: bytes):
+        """Called from aiortc's decoder thread; never blocks on the player."""
         self.received += 1
         if self.closed.is_set() or not self.process:
             return
-        if self.waiting_key:
-            if not any(nal_type(n) == NAL_IDR for n in split_nals(data)):
-                return
-            self.waiting_key = False
-        try:
-            self.process.stdin.write(data)
-            self.process.stdin.flush()
-            self.frames += 1
-        except (OSError, ValueError):
-            self.closed.set()
+        key = is_keyframe(data)
+        if self.waiting_key and not key:
+            return
+        self.waiting_key = False
+        with self.cond:
+            self.pending.append((data, key))
+            if len(self.pending) > self.MAX_BACKLOG:
+                # The player fell behind: jump to the newest keyframe rather
+                # than letting latency grow without bound.
+                keys = [i for i, (_d, k) in enumerate(self.pending) if k]
+                if keys and keys[-1] > 0:
+                    self.skipped += keys[-1]
+                    del self.pending[:keys[-1]]
+            self.cond.notify()
+
+    def _writer(self):
+        while not self.closed.is_set():
+            with self.cond:
+                while not self.pending and not self.closed.is_set():
+                    self.cond.wait(0.5)
+                if self.closed.is_set():
+                    return
+                data, _key = self.pending.pop(0)
+            try:
+                self.process.stdin.write(data)
+                self.process.stdin.flush()
+                self.frames += 1
+            except (OSError, ValueError):
+                self.closed.set()
 
     def alive(self) -> bool:
         return bool(self.process) and self.process.poll() is None
