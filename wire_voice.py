@@ -487,14 +487,44 @@ class Remote:
             return self.decoder.decode_fec(payload)
         return self.decoder.conceal()
 
-    def rx_kbps(self) -> float:
-        if len(self.rx_bytes) < 2:
-            return 0.0
-        span = self.rx_bytes[-1][0] - self.rx_bytes[0][0]
-        return sum(n for _, n in self.rx_bytes) * 8 / span / 1000 if span > 0 else 0.0
+    def rx_kbps(self, now: Optional[float] = None) -> float:
+        return window_kbps(self.rx_bytes, time.monotonic() if now is None else now)
 
 
 # --------------------------------------------------------------------- engine
+RATE_WINDOW_SECONDS = 2.0
+
+
+def window_kbps(samples, now: float, window: float = RATE_WINDOW_SECONDS) -> float:
+    """kbit/s over the last `window` seconds.  Silence (mute, PTT released, DTX)
+    must read as ~0 instead of repeating the last talk spurt's rate forever."""
+    recent = [(t, n) for t, n in list(samples) if now - t <= window]
+    if not recent:
+        return 0.0
+    span = max(now - recent[0][0], 0.02 * len(recent), 0.02)
+    return sum(n for _, n in recent) * 8 / span / 1000
+
+
+def resolve_device(sd, settings: dict, direction: str) -> Optional[int]:
+    """Saved device -> current index.  Prefer the saved name: PortAudio numbers
+    shift when JACK/PipeWire clients appear, so index 9 can become another device."""
+    index = settings.get(f"voice_{direction}")
+    name = settings.get(f"voice_{direction}_name") or ""
+    if not name:
+        return index
+    key = "max_input_channels" if direction == "input" else "max_output_channels"
+    try:
+        devices = list(sd.query_devices())
+    except Exception:
+        return index
+    if isinstance(index, int) and 0 <= index < len(devices) and devices[index]["name"] == name and devices[index][key]:
+        return index
+    for number, device in enumerate(devices):
+        if device["name"] == name and device[key]:
+            return number
+    return None  # saved device is gone: use the system default
+
+
 class VoiceEngine:
     """One microphone + one speaker shared by every call (mesh group voice).
 
@@ -582,7 +612,7 @@ class VoiceEngine:
         with self.stream_lock:
             self._close_streams()
             for direction in ("input", "output"):
-                device = self.settings.get(f"voice_{direction}")
+                device = resolve_device(sd, self.settings, direction)
                 if device is None:
                     device = self.default_device(direction)
                 kind = sd.RawInputStream if direction == "input" else sd.RawOutputStream
@@ -783,10 +813,7 @@ class VoiceEngine:
         self.encoder.set_bitrate(choose_bitrate(loss, jitter, rtt))
 
     def tx_kbps(self) -> float:
-        items = list(self.tx_bytes)
-        if len(items) < 2 or items[-1][0] - items[0][0] <= 0:
-            return 0.0
-        return sum(n for _, n in items) * 8 / (items[-1][0] - items[0][0]) / 1000 / max(1, len(self.remotes))
+        return window_kbps(self.tx_bytes, time.monotonic()) / max(1, len(self.remotes))
 
     def mouth_to_ear_ms(self, remote: Remote) -> float:
         """Estimate: capture block + Opus lookahead + one-way network + jitter
