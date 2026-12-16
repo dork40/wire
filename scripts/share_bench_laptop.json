@@ -1,0 +1,118 @@
+{
+ "machine": "laptop eDP-1 1920x1200@165 (scale 1.25), laptop->laptop over 127.0.0.1",
+ "gears_baseline": 1710.5,
+ "gpu_idle": {
+  "card1": 4.8,
+  "card2": 0
+ },
+ "legacy": {
+  "engine": "legacy",
+  "idle": {
+   "sharer": {
+    "cpu_percent": 0.1,
+    "procs": [
+     "python"
+    ]
+   },
+   "viewer": {
+    "cpu_percent": 0.1,
+    "procs": [
+     "python"
+    ]
+   }
+  },
+  "usage": {
+   "sharer": {
+    "cpu_percent": 218.2,
+    "procs": [
+     "python",
+     "wf-recorder"
+    ]
+   },
+   "viewer": {
+    "cpu_percent": 78.0,
+    "procs": [
+     "python"
+    ]
+   }
+  },
+  "gpu_busy": {
+   "card1": 7.9,
+   "card2": 0
+  },
+  "gears_with_share": 214.2,
+  "latency": {
+   "median_ms": 214.0,
+   "min_ms": 133,
+   "max_ms": 322,
+   "n": 24
+  },
+  "sharer_stats": "share 6eb72c: connected; wayland-screencopy; codec H264/libx264; target 8.0 Mbps; capture 59.9 fps (3.1 ms); encode 44.3 fps (0.0 ms); receive 0.0 fps; 3.15 Mbps; route DIRECT (host/host); lost 0; RTT 4 ms; loss 0.0%; live rate 8.0 Mbps; latency ~35 ms",
+  "viewer_stats": "share 6eb72c: connected; waiting; codec auto/pending; target 8.0 Mbps; capture 0.0 fps (0.0 ms); encode 0.0 fps (0.0 ms); receive 44.3 fps; 3.15 Mbps; route DIRECT (host/host); lost 0; RTT 0 ms",
+  "fps": {
+   "sharer_capture": 59.9,
+   "sharer_encode": 44.3,
+   "sharer_receive": 0.0,
+   "viewer_capture": 0.0,
+   "viewer_encode": 0.0,
+   "viewer_receive": 44.3
+  },
+  "errors": []
+ },
+ "native": {
+  "engine": "native",
+  "idle": {
+   "sharer": {
+    "cpu_percent": 0.1,
+    "procs": [
+     "python"
+    ]
+   },
+   "viewer": {
+    "cpu_percent": 0.1,
+    "procs": [
+     "python"
+    ]
+   }
+  },
+  "usage": {
+   "sharer": {
+    "cpu_percent": 14.1,
+    "procs": [
+     "gpu-screen-recorder",
+     "gsr-kms-server",
+     "python"
+    ]
+   },
+   "viewer": {
+    "cpu_percent": 14.7,
+    "procs": [
+     "mpv",
+     "python"
+    ]
+   }
+  },
+  "gpu_busy": {
+   "card1": 6.8,
+   "card2": 0
+  },
+  "gears_with_share": 1166.2,
+  "latency": {
+   "median_ms": 113.0,
+   "min_ms": 63,
+   "max_ms": 143,
+   "n": 24
+  },
+  "sharer_stats": "share 5ecee5: connected; waiting; codec H264/gpu-screen-recorder (vaapi); target 8.0 Mbps; capture 59.8 fps (0.0 ms); encode 59.8 fps (0.0 ms); receive 0.0 fps; 7.97 Mbps; route DIRECT (host/host); lost 0; RTT 1 ms; loss 0.0%; live rate 8.0 Mbps",
+  "viewer_stats": "share 5ecee5: connected; waiting; codec auto/pending; target 8.0 Mbps; capture 0.0 fps (0.0 ms); encode 0.0 fps (0.0 ms); receive 59.8 fps; 7.97 Mbps; route DIRECT (host/host); lost 0; RTT 0 ms",
+  "fps": {
+   "sharer_capture": 59.8,
+   "sharer_encode": 59.8,
+   "sharer_receive": 0.0,
+   "viewer_capture": 0.0,
+   "viewer_encode": 0.0,
+   "viewer_receive": 59.8
+  },
+  "errors": []
+ }
+}
