@@ -1604,7 +1604,7 @@ class WebRTCShare:
                            "capture_fps": native["encode_fps"], "native_dropped": native["dropped"]})
             if native["error"]: result["native_error"] = native["error"]
         if self.native_viewer:
-            result["viewer"] = "native"; result["viewer_frames"] = self.native_viewer.frames; result["viewer_received"] = self.native_viewer.received
+            result["viewer"] = "native"; result["viewer_frames"] = self.native_viewer.frames; result["viewer_received"] = self.native_viewer.received; result["viewer_skipped"] = self.native_viewer.skipped
             result["receive_fps"] = self.native_viewer.frames / max(result.get("seconds", 1), 0.001)
         if self.network:
             result["loss_pct"] = round(self.network["loss"] * 100, 1)
