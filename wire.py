@@ -519,6 +519,19 @@ def check_for_update(quiet: bool = False) -> None:
             say(f"update check unavailable: {exc}")
 
 
+# Transport features this build understands, advertised in the hello.  They
+# only choose *how* already-encrypted frames travel; stripping them (the hello
+# signature does not cover them, so old peers still verify) only falls back to
+# the reliable stream, it cannot weaken the encryption.
+PEER_CAPS = ("voice-dc",)
+
+
+def parse_peer_caps(value: object) -> frozenset:
+    if not isinstance(value, list):
+        return frozenset()
+    return frozenset(item for item in value[:32] if isinstance(item, str) and len(item) <= 32)
+
+
 def send_frame(sock: socket.socket, payload: dict) -> None:
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     sock.sendall(struct.pack("!I", len(raw)) + raw)
@@ -965,6 +978,7 @@ class Peer:
     nonce_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     sign_public: bytes = b""
     forward_secret: bool = False  # True when the session key used per-connection ephemeral keys
+    caps: frozenset = frozenset()  # transport features from the peer's hello (see PEER_CAPS)
     _aead_cache: tuple = field(default=(b"", None), repr=False)
 
     @property
@@ -1037,6 +1051,10 @@ class Peer:
         nonce = os.urandom(12)
         data = self.aead.encrypt(nonce, audio, b"wire-v1-audio")
         packet = {"type": "audio", "nonce": b64(nonce), "data": b64(data)}
+        sock = self.sock
+        if "voice-dc" in self.caps and getattr(sock, "voice_open", False):
+            if sock.send_datagram(json.dumps(packet, separators=(",", ":")).encode("utf-8")):
+                return
         self._send_packet(packet)
 
     def send_file_frame(self, frame: dict) -> None:
@@ -1474,6 +1492,7 @@ class Wire:
         peer = Peer(peer_name, sock, key, peer_public)
         peer.sign_public = sign_public
         peer.forward_secret = forward_secret
+        peer.caps = parse_peer_caps(hello.get("caps"))
         return peer
 
     def hello(self) -> dict:
@@ -1489,7 +1508,7 @@ class Wire:
             self.hello_ephemerals[b64(nonce)] = ephemeral
         return {"type": "hello", "name": self.name, "public": b64(self.public), "sign_public": b64(self.sign_public),
                 "ephemeral": b64(ephemeral_public), "nonce": b64(nonce), "timestamp": timestamp,
-                "signature": b64(signature)}
+                "signature": b64(signature), "caps": list(PEER_CAPS)}
 
     def history_path(self, peer_name: str) -> Path:
         self.require_login()
@@ -3121,6 +3140,7 @@ class Wire:
             peer = self.p2p_handshake(name, sock)
             if not hmac.compare_digest(peer.public_key, entry["public"]):
                 raise ValueError("peer key does not match the directory")
+            self.p2p_bind_voice(peer, sock)
         except Exception as exc:
             sock.close()
             if not self.closing.is_set() and not isinstance(exc, (ConnectionError, OSError)):
@@ -3142,6 +3162,22 @@ class Wire:
             peer.reader = True
             self.start_worker(self.receive_loop, peer, True)
         entry["event"].set()
+
+    def p2p_bind_voice(self, peer: Peer, sock) -> None:
+        """Use the unreliable voice channel when both sides support it."""
+        if "voice-dc" not in peer.caps or not hasattr(sock, "open_voice"):
+            return
+        sock.on_datagram = lambda data: self.handle_datagram(peer, data)
+        sock.open_voice()
+
+    def handle_datagram(self, peer: Peer, data: bytes) -> None:
+        """One message from the unreliable voice channel: audio frames only."""
+        try:
+            packet = json.loads(data.decode("utf-8"))
+        except (UnicodeError, ValueError):
+            return
+        if isinstance(packet, dict) and packet.get("type") == "audio":
+            self.handle_message(peer, packet)
 
     def p2p_incoming(self, name: str, sock) -> None:
         self.p2p_ready(name, sock)

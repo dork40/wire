@@ -35,6 +35,15 @@ LOW_WATER_BYTES = 256 * 1024
 CONNECT_TIMEOUT = 30.0
 MAX_SDP_BYTES = 64 * 1024
 SIGNAL_KINDS = ("offer", "answer", "ring")
+# Voice rides a second, unreliable + unordered channel so a lost packet is
+# just a lost 20 ms frame (Opus FEC/PLC covers it) instead of stalling every
+# frame behind it.  Only opened when the peer's hello advertises VOICE_CAP;
+# older answerers bind the first channel they see, so it is opened only after
+# the main channel is up and the handshake has confirmed support.
+VOICE_LABEL = "wire-voice"
+VOICE_CAP = "voice-dc"
+MAX_DATAGRAM_BYTES = 8 * 1024
+VOICE_QUEUE_LIMIT = 64 * 1024
 _SESSION_ID = re.compile(r"[0-9a-f]{32}")
 
 
@@ -148,6 +157,9 @@ class DataChannelSocket:
         self._low = asyncio.Event()  # created on the loop thread (see _bind callers)
         self.bytes_sent = 0
         self.bytes_received = 0
+        self.offerer = False
+        self.voice = None
+        self.on_datagram: Optional[Callable[[bytes], None]] = None
         channel.bufferedAmountLowThreshold = LOW_WATER_BYTES
         channel.on("message", self._on_message)
         channel.on("close", self._on_close)
@@ -172,6 +184,52 @@ class DataChannelSocket:
             self._closed = True
             self._condition.notify_all()
         self._low.set()
+
+    def bind_voice(self, channel) -> None:
+        """Attach the unreliable voice channel (loop thread)."""
+        def _message(data) -> None:
+            if isinstance(data, str):
+                data = data.encode("utf-8")
+            handler = self.on_datagram
+            if handler and len(data) <= MAX_DATAGRAM_BYTES:
+                try:
+                    handler(data)
+                except Exception:
+                    pass  # one bad voice datagram must not hurt the loop
+        channel.on("message", _message)
+        self.voice = channel
+
+    # -- unreliable voice ----------------------------------------------------
+    def open_voice(self) -> None:
+        """Offerer side: open the unordered, no-retransmit voice channel."""
+        if not self.offerer or self.voice is not None or self._closed:
+            return
+
+        def _open() -> None:
+            if self.voice is None and not self._closed:
+                self.bind_voice(self.pc.createDataChannel(VOICE_LABEL, ordered=False, maxRetransmits=0))
+        self.loop.call_soon_threadsafe(_open)
+
+    @property
+    def voice_open(self) -> bool:
+        return self.voice is not None and self.voice.readyState == "open" and not self._closed
+
+    def send_datagram(self, data: bytes) -> bool:
+        """Queue one voice message; False means use the reliable stream."""
+        if not self.voice_open or len(data) > MAX_DATAGRAM_BYTES:
+            return False
+        channel = self.voice
+
+        def _send() -> None:
+            # Real-time audio: drop instead of queueing behind a full buffer.
+            if channel.readyState == "open" and channel.bufferedAmount < VOICE_QUEUE_LIMIT:
+                try:
+                    channel.send(data)
+                except Exception:
+                    pass
+        self.loop.call_soon_threadsafe(_send)
+        self.bytes_sent += len(data)
+        return True
 
     # -- socket API ---------------------------------------------------------
     def settimeout(self, value: Optional[float]) -> None:
@@ -301,6 +359,7 @@ class P2PConnector:
         pc = RTCPeerConnection(self.ice_configuration())
         channel = pc.createDataChannel("wire", ordered=True)
         sock = DataChannelSocket(pc, channel, loop)
+        sock.offerer = True
         opened = asyncio.Event()
         channel.on("open", opened.set)
         answer_future = loop.create_future()
@@ -355,12 +414,20 @@ class P2PConnector:
         loop = asyncio.get_running_loop()
         pc = RTCPeerConnection(self.ice_configuration())
         ready: asyncio.Future = loop.create_future()
+        bound: list = []
 
         @pc.on("datachannel")
         def _channel(channel) -> None:
+            if channel.label == VOICE_LABEL:
+                if bound:
+                    bound[0].bind_voice(channel)
+                return
+            if bound:
+                return
             # Bind the receive buffer immediately: the caller's handshake
             # frame can arrive right behind the channel-open message.
             sock = DataChannelSocket(pc, channel, loop)
+            bound.append(sock)
             if channel.readyState == "open":
                 ready.done() or ready.set_result(sock)
             else:

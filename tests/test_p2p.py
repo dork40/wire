@@ -192,6 +192,45 @@ class P2PEndToEndTests(unittest.TestCase):
         received = wire.DOWNLOADS_DIR / "Files" / source.name
         self.assertEqual(received.read_bytes(), source.read_bytes())
 
+    def test_5_voice_rides_the_unreliable_channel(self):
+        alice_peer = self.alice.peers["bob"]
+        bob_peer = self.bob.peers["alice"]
+        self.assertIn("voice-dc", alice_peer.caps)
+        wait_until(lambda: alice_peer.sock.voice_open and bob_peer.sock.voice_open, message="voice channel")
+        channel = alice_peer.sock.voice
+        self.assertFalse(channel.ordered)
+        self.assertEqual(channel.maxRetransmits, 0)
+        got = []
+        original = self.bob.handle_authenticated_message
+        self.bob.handle_authenticated_message = lambda peer, packet: got.append(packet) if packet.get("type") == "audio" else original(peer, packet)
+        try:
+            stream_before = alice_peer.sock.channel.bufferedAmount, alice_peer.sock.bytes_sent
+            for _ in range(20):
+                alice_peer.send_audio(b"opus" * 20)
+            wait_until(lambda: len(got) >= 18, message="voice datagrams")  # loopback: all arrive
+            dgram_bytes = alice_peer.sock.bytes_sent - stream_before[1]
+            self.assertGreater(dgram_bytes, 0)
+            # Replays on the datagram path are still refused.
+            count = len(got)
+            raw = wire.json.dumps(got[0]).encode()
+            self.bob.handle_datagram(bob_peer, raw)
+            self.assertEqual(len(got), count)
+            # Non-audio packets are ignored on the voice channel.
+            self.bob.handle_datagram(bob_peer, b'{"type":"msg","nonce":"x","data":"y"}')
+            self.bob.handle_datagram(bob_peer, b"not json")
+            self.assertEqual(len(got), count)
+            # A peer without the capability gets audio on the reliable stream.
+            alice_peer.caps = frozenset()
+            sent = []
+            original_send = alice_peer._send_packet
+            alice_peer._send_packet = lambda packet: sent.append(packet)
+            alice_peer.send_audio(b"opus")
+            self.assertEqual(sent[0]["type"], "audio")
+        finally:
+            alice_peer.caps = frozenset(wire.PEER_CAPS)
+            alice_peer.__dict__.pop("_send_packet", None)
+            self.bob.__dict__.pop("handle_authenticated_message", None)
+
     def test_9_directory_never_saw_a_payload(self):
         types = {packet.get("type") for packet in self.received}
         self.assertTrue(types <= SIGNALING_TYPES, types - SIGNALING_TYPES)
