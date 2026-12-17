@@ -548,6 +548,13 @@ def send_frame(sock: socket.socket, payload: dict) -> None:
     sock.sendall(struct.pack("!I", len(raw)) + raw)
 
 
+def close_incoming_handle(state: dict) -> None:
+    """Close a download's cached append handle (no-op if none is open)."""
+    handle = state.pop("handle", None)
+    if handle is not None:
+        handle.close()
+
+
 def recv_exact(sock: socket.socket, size: int) -> bytes:
     data = bytearray()
     while len(data) < size:
@@ -2319,7 +2326,8 @@ class Wire:
         frame = json.loads(plain[2:2 + header_len].decode("utf-8"))
         if not isinstance(frame, dict) or frame.get("kind") != "chunk":
             return
-        self.handle_file_relay(peer, packet, frame, plain[2 + header_len:])
+        # memoryview: no 128 KB copy of the chunk out of the plaintext.
+        self.handle_file_relay(peer, packet, frame, memoryview(plain)[2 + header_len:])
 
     def handle_file_relay(self, peer: Peer, packet: dict, frame: Optional[dict] = None,
                           chunk_bytes: Optional[bytes] = None) -> None:
@@ -2348,8 +2356,12 @@ class Wire:
                 chunk_hash = frame.get("sha256")
                 if not (isinstance(chunk_hash, str) and hmac.compare_digest(hashlib.sha256(chunk).hexdigest(), chunk_hash)):
                     raise ValueError("file chunk failed verification")
-                with state["temp"].open("ab") as handle:
-                    handle.write(chunk)
+                # One append handle per transfer instead of open/close per
+                # 128 KB chunk (~17 us of ~300 us per chunk).
+                handle = state.get("handle")
+                if handle is None:
+                    handle = state["handle"] = state["temp"].open("ab")
+                handle.write(chunk)
                 state["hasher"].update(chunk)
                 state["written"] += len(chunk)
                 if time.monotonic() - state["last_status"] >= 0.5:
@@ -2358,6 +2370,7 @@ class Wire:
             elif kind == "end":
                 if frame.get("size") != state["written"] or state["written"] != offer["size"] or not hmac.compare_digest(state["hasher"].hexdigest(), offer["sha256"]):
                     raise ValueError("file failed verification")
+                close_incoming_handle(state)
                 state["temp"].replace(state["path"])
                 self.incoming_files.pop(file_id, None)
                 peer.send_control({"kind": "file_relay_complete", "id": file_id})
@@ -2368,6 +2381,7 @@ class Wire:
                 restart_blank_prompt_after_background_output()
         except Exception as exc:
             self.incoming_files.pop(file_id, None)
+            close_incoming_handle(state)
             state["temp"].unlink(missing_ok=True)
             say(f"file transfer failed: {exc}")
 
@@ -2377,6 +2391,7 @@ class Wire:
         if not state or state.get("peer") is not peer:
             return
         self.incoming_files.pop(file_id, None)
+        close_incoming_handle(state)
         state["temp"].unlink(missing_ok=True)
         say(f"file transfer stopped by {peer.name}")
 
@@ -3428,6 +3443,7 @@ class Wire:
             if state.get("peer") is not peer or not state.get("p2p"):
                 continue
             self.incoming_files.pop(file_id, None)
+            close_incoming_handle(state)
             self.paused_files[file_id] = {"p2p": True, "peer_name": peer.name, "offer": state["offer"],
                                           "target": state["path"], "temp": state["temp"]}
             if not self.closing.is_set():
@@ -3829,6 +3845,7 @@ class Wire:
             timer.cancel()
         self.typing_timers.clear()
         for state in list(self.incoming_images.values()) + list(self.incoming_files.values()):
+            close_incoming_handle(state)
             temp = state.get("temp")
             if isinstance(temp, Path):
                 temp.unlink(missing_ok=True)
