@@ -29,6 +29,21 @@ STEPS = ["cryptography.hazmat.primitives.ciphers.aead", "numpy", "pywebrtc_audio
 
 
 def rss_kb() -> int:
+    if not os.path.exists("/proc/self/status"):  # Windows/macOS
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            class Counters(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + \
+                           [(n, ctypes.c_size_t) for n in ("Peak", "WorkingSet", "a", "b", "c", "d", "e", "f")]
+            c = Counters(cb=ctypes.sizeof(Counters))
+            psapi, kernel = ctypes.WinDLL("psapi"), ctypes.WinDLL("kernel32")
+            kernel.GetCurrentProcess.restype = wintypes.HANDLE
+            psapi.GetProcessMemoryInfo(kernel.GetCurrentProcess(), ctypes.byref(c), c.cb)
+            return c.WorkingSet // 1024
+        import resource
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024  # macOS: bytes, peak only
     with open("/proc/self/status") as f:
         for line in f:
             if line.startswith("VmRSS:"):
