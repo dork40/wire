@@ -22,15 +22,27 @@ except ImportError:  # PyAV < 14 has no hardware encode contexts
     HWAccel = None
 from av.video.reformatter import Interpolation, VideoReformatter
 
-try:
-    import dxcam
-except Exception:  # COMError too: dxcam probes the GPU on import and fails without a desktop (SSH, services)
-    dxcam = None
-else:
-    # Access-loss warnings are handled by the bounded fallback below. DXcam
-    # can otherwise print the same warning hundreds of times into Wire.
-    logging.getLogger("dxcam.dxcam").setLevel(logging.ERROR)
-    logging.getLogger("dxcam.core.dxgi_duplicator").setLevel(logging.ERROR)
+# dxcam imports numpy (~19 MB RSS) at module level; lazy-load it.
+_DXCAM = None
+_DXCAM_LOADED = False
+
+
+def _dxcam():
+    """Lazily import dxcam (Windows DXGI capture); returns module or None."""
+    global _DXCAM, _DXCAM_LOADED
+    if _DXCAM_LOADED:
+        return _DXCAM
+    _DXCAM_LOADED = True
+    try:
+        import dxcam as _dx
+        # Access-loss warnings are handled by the bounded fallback below. DXcam
+        # can otherwise print the same warning hundreds of times into Wire.
+        logging.getLogger("dxcam.dxcam").setLevel(logging.ERROR)
+        logging.getLogger("dxcam.core.dxgi_duplicator").setLevel(logging.ERROR)
+        _DXCAM = _dx
+    except Exception:  # COMError too: dxcam probes the GPU on import and fails without a desktop (SSH, services)
+        pass
+    return _DXCAM
 
 try:
     import soundcard as sc
@@ -788,7 +800,7 @@ class LatestFrameCapture:
             else:
                 mon = monitors[monitor_index]
                 publish_area = mon
-        camera = dxcam.create(output_idx=max(0, monitor_index - 1), output_color="BGRA", max_buffer_len=2)
+        camera = _dxcam().create(output_idx=max(0, monitor_index - 1), output_color="BGRA", max_buffer_len=2)
         try:
             # A selected application may be completely static when sharing
             # starts. DXcam's change-only mode then returns no first frame and
@@ -913,7 +925,7 @@ class LatestFrameCapture:
                 # A full-monitor fallback would violate the user's explicit
                 # window selection. DXGI may capture occlusion, but crops to
                 # the selected HWND and never exposes the rest of the desktop.
-                if dxcam is not None and self.window_hwnd:
+                if _dxcam() is not None and self.window_hwnd:
                     try:
                         self.backend = "dxgi-window"
                         self._run_dxcam()
@@ -923,7 +935,7 @@ class LatestFrameCapture:
                 self.stop.set()
                 self.ready.set()
                 return
-        if os.name == "nt" and dxcam is not None:
+        if os.name == "nt" and _dxcam() is not None:
             try:
                 self.backend = "dxgi"
                 self._run_dxcam()
