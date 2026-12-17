@@ -31,6 +31,19 @@ class LazyImportTest(unittest.TestCase):
                           "print('numpy' in sys.modules, a.dtype, v.np.__name__)")
         self.assertEqual(out, "True int16 numpy")
 
+    def test_capture_loader_keeps_patched_backends(self):
+        try:
+            import wire_webrtc
+        except Exception as exc:
+            self.skipTest(f"wire_webrtc not importable: {exc}")
+        from unittest import mock
+        fake = object()
+        with mock.patch("wire_webrtc.dxcam", fake):
+            wire_webrtc._load_capture_modules()
+            self.assertIs(wire_webrtc.dxcam, fake)
+        wire_webrtc._load_capture_modules()
+        self.assertIsNot(wire_webrtc.sc, wire_webrtc._UNLOADED)
+
     def test_load_prompt_toolkit_sets_globals(self):
         try:
             import prompt_toolkit  # noqa: F401
