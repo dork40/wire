@@ -2086,11 +2086,36 @@ class Wire:
         self.require_login()
         if not self.history_key:
             raise ValueError("sign in first")
-        plaintext = json.dumps(records[-500:], separators=(",", ":")).encode("utf-8")
-        encrypted = Fernet(self.history_key).encrypt(plaintext)
         path = self.history_path(peer_name)
-        replace_private_bytes(path, encrypted)
-        self.remember_history_plaintext(path, plaintext)
+        with self.history_lock:
+            records = records[-500:]
+            parts = self.replaced_history_parts(path, records, changed)
+            if parts is None:
+                parts = [json.dumps(saved, separators=(",", ":")).encode("utf-8") for saved in records]
+            plaintext = b"[" + b",".join(parts) + b"]"
+            encrypted = Fernet(self.history_key).encrypt(plaintext)
+            replace_private_bytes(path, encrypted)
+            self.remember_history_plaintext(path, plaintext, parts)
+
+    def replaced_history_parts(self, path: Path, records: list[dict], changed: dict | None) -> list[bytes] | None:
+        """Cached encoded records with only `changed` re-encoded, or None.
+
+        Edits, reactions and delivered/read receipts touch one record; the
+        other up-to-499 encodings are reused when the cache still matches the
+        file and the record at that index has the same id."""
+        if changed is None:
+            return None
+        parts = self.cached_history_parts(path)
+        if parts is None or len(parts) != len(records):
+            return None
+        index = next((i for i, saved in enumerate(records) if saved is changed), None)
+        if index is None or not isinstance(changed.get("id"), str):
+            return None
+        if not parts[index].startswith(b'{"id":' + json.dumps(changed["id"]).encode("utf-8") + b","):
+            return None
+        parts = list(parts)
+        parts[index] = json.dumps(changed, separators=(",", ":")).encode("utf-8")
+        return parts
 
     def matching_message(self, peer_name: str, prefix: str, own_only: bool = False) -> tuple[list[dict], dict]:
         records = self.read_history(peer_name)
