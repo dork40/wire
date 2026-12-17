@@ -13,6 +13,12 @@ import unittest
 import json
 from pathlib import Path
 
+import os as _os
+import sys as _sys
+
+# Test the checkout, not a wire installed in site-packages.
+_sys.path.insert(0, _os.path.join(_os.path.dirname(__file__), ".."))
+
 import wire
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM

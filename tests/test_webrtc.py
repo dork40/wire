@@ -8,6 +8,12 @@ from av import VideoFrame
 
 import numpy as np
 
+import os as _os
+import sys as _sys
+
+# Test the checkout, not a wire installed in site-packages.
+_sys.path.insert(0, _os.path.join(_os.path.dirname(__file__), ".."))
+
 from wire_webrtc import LatestFrameCapture, ScreenTrack, ShareStats, SystemAudioTrack, _wgc_capture_process, configure_turn, ice_configuration
 
 

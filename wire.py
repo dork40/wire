@@ -3268,9 +3268,11 @@ class Wire:
         message_id = packet.get("id") if valid_transfer_id(packet.get("id")) else uuid.uuid4().hex
         reply_to = packet.get("reply_to") if valid_transfer_id(packet.get("reply_to")) else None
         self.record_history(peer.name, peer.name, text, message_id, reply_to)
-        peer.send_control({"kind": "message_delivered", "id": message_id})
         # Wire renders incoming room messages immediately, so that is the
-        # honest moment to acknowledge them as read.
+        # honest moment to acknowledge them as read. One receipt is enough:
+        # every receipt-aware Wire (desktop and Android) treats message_read
+        # as delivered too, and a separate message_delivered just cost the
+        # sender a second history rewrite.
         peer.send_control({"kind": "message_read", "id": message_id})
         say(f"\n{self.render_record({'id': message_id, 'from': peer.name, 'text': text, 'reply_to': reply_to})}")
         redraw_prompt()

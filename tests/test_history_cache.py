@@ -6,6 +6,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import os as _os
+import sys as _sys
+
+# Test the checkout, not a wire installed in site-packages.
+_sys.path.insert(0, _os.path.join(_os.path.dirname(__file__), ".."))
+
 import wire
 
 
@@ -149,3 +155,36 @@ class RecordUpdateTests(HistoryCacheTests):
         self.control(kind="message_delete", id=theirs)
         self.assertEqual(self.on_disk()[0]["deleted"], True)
         self.assertNotIn("delivered", self.on_disk()[0])
+
+
+class SingleReadReceiptTests(unittest.TestCase):
+    setUp = HistoryCacheTests.setUp
+    on_disk = HistoryCacheTests.on_disk
+
+    def test_incoming_message_sends_one_read_receipt(self):
+        peer = FakePeer()
+        peer.aead = wire.AESGCM(wire.AESGCM.generate_key(bit_length=256))
+        sent = []
+        peer.send_control = sent.append
+        nonce = wire.os.urandom(12)
+        data = peer.aead.encrypt(nonce, "hi".encode("utf-8"), b"wire-v1-message")
+        packet = {"type": "msg", "id": "a" * 32, "nonce": wire.b64(nonce), "data": wire.b64(data)}
+        self.client.notifications_allowed = lambda: False
+        with mock.patch.object(wire, "say"), mock.patch.object(wire, "redraw_prompt"):
+            self.client.handle_authenticated_message(peer, packet)
+        self.assertEqual(sent, [{"kind": "message_read", "id": "a" * 32}])
+
+    def test_read_alone_marks_delivered_with_one_write(self):
+        mine = self.client.record_history("bob", "alice", "mine")
+        with mock.patch.object(wire, "replace_private_bytes", wraps=wire.replace_private_bytes) as write:
+            with mock.patch.object(wire, "say"), mock.patch.object(wire, "redraw_prompt"):
+                self.client.apply_message_control(FakePeer(), {"kind": "message_read", "id": mine})
+            self.assertEqual(write.call_count, 1)
+        record = self.on_disk()[0]
+        self.assertEqual((record["delivered"], record["read"]), (True, True))
+
+
+class ImportsCheckoutTests(unittest.TestCase):
+    def test_wire_comes_from_this_checkout(self):
+        checkout = Path(__file__).resolve().parent.parent
+        self.assertEqual(Path(wire.__file__).resolve().parent, checkout)
