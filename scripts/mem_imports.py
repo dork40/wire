@@ -40,6 +40,7 @@ def rss_kb() -> int:
             c = Counters(cb=ctypes.sizeof(Counters))
             psapi, kernel = ctypes.WinDLL("psapi"), ctypes.WinDLL("kernel32")
             kernel.GetCurrentProcess.restype = wintypes.HANDLE
+            psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
             psapi.GetProcessMemoryInfo(kernel.GetCurrentProcess(), ctypes.byref(c), c.cb)
             return c.WorkingSet // 1024
         import resource
