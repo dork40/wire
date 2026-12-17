@@ -1,12 +1,14 @@
 """30-minute two-client soak + idle CPU/RAM.  Writes JSON results to argv[1]."""
 import json
+import os
 import re
 import sys
 import time
 
 import psutil
 
-sys.path.insert(0, "/home/dorki/projects/wire-native")
+# Repo root (override with WIRE_ROOT) so "from tests import harness" works from anywhere.
+sys.path.insert(0, os.environ.get("WIRE_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tests import harness  # noqa: E402
 
 out_path = sys.argv[1]

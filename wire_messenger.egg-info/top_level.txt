@@ -1,0 +1,5 @@
+wire
+wire-server
+wire_p2p
+wire_voice
+wire_webrtc
