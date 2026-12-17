@@ -87,8 +87,11 @@ class Client:
         try:
             self.proc.stdin.write(text + "\n")
             self.proc.stdin.flush()
-        except BrokenPipeError:
-            self.proc.wait(5)
+        except OSError as exc:  # BrokenPipeError on Linux, EINVAL on Windows
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                raise exc from None  # still running: a real I/O error
             time.sleep(0.2)  # let the reader thread drain the traceback
             raise RuntimeError(f"{self.name}: wire client exited (code {self.proc.returncode}) before {text.split()[0]!r}; "
                                "missing deps? set WIRE_TEST_PYTHON to an env with `pip install .`; tail:\n"
