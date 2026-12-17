@@ -1738,8 +1738,11 @@ class Wire:
                         records.append(record)
                     else:
                         records[existing] = record
-                    encrypted = Fernet(self.history_key).encrypt(json.dumps(records[-500:], separators=(",", ":")).encode("utf-8"))
-                    replace_private_bytes(self.history_path(peer_name), encrypted)
+                    plaintext = json.dumps(records[-500:], separators=(",", ":")).encode("utf-8")
+                    encrypted = Fernet(self.history_key).encrypt(plaintext)
+                    path = self.history_path(peer_name)
+                    replace_private_bytes(path, encrypted)
+                    self.remember_history_plaintext(path, plaintext)
             except (ValueError, TypeError, KeyError, InvalidTag, InvalidToken, json.JSONDecodeError):
                 continue
 
@@ -2019,30 +2022,75 @@ class Wire:
         if not path.exists():
             return []
         try:
-            plaintext = Fernet(self.history_key).decrypt(path.read_bytes())
+            plaintext = self.cached_history_plaintext(path)
+            if plaintext is None:
+                plaintext = Fernet(self.history_key).decrypt(path.read_bytes())
+                self.remember_history_plaintext(path, plaintext)
             records = json.loads(plaintext.decode("utf-8"))
             return records if isinstance(records, list) else []
         except Exception:
             return []
 
+    def cached_history_plaintext(self, path: Path) -> bytes | None:
+        """Decrypted history we last read or wrote, if the file is unchanged.
+
+        Every chat line used to re-read and re-decrypt the whole (up to 500
+        message) history file.  The cache is keyed on the file's identity, so
+        an edit by another process (or a restore) is picked up again."""
+        cache = getattr(self, "_history_plain", None)
+        entry = cache.get(path) if cache else None
+        if entry is None:
+            return None
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        if entry[0] != (st.st_ino, st.st_mtime_ns, st.st_size) or entry[2] != self.history_key:
+            return None
+        return entry[1]
+
+    def cached_history_parts(self, path: Path) -> list[bytes] | None:
+        if self.cached_history_plaintext(path) is None:
+            return None
+        return self._history_plain[path][3]
+
+    def remember_history_plaintext(self, path: Path, plaintext: bytes, parts: list[bytes] | None = None) -> None:
+        try:
+            st = path.stat()
+        except OSError:
+            return
+        cache = self.__dict__.setdefault("_history_plain", {})
+        cache[path] = ((st.st_ino, st.st_mtime_ns, st.st_size), plaintext, self.history_key, parts)
+
     def record_history(self, peer_name: str, sender: str, text: str, message_id: str | None = None, reply_to: str | None = None) -> str:
         if not self.history_key:
             return ""
         message_id = message_id or uuid.uuid4().hex
+        record = {"id": message_id, "at": time.strftime("%Y-%m-%d %H:%M"), "from": sender, "text": text, "reply_to": reply_to, "reactions": []}
         with self.history_lock:
-            records = self.read_history(peer_name)
-            records.append({"id": message_id, "at": time.strftime("%Y-%m-%d %H:%M"), "from": sender, "text": text, "reply_to": reply_to, "reactions": []})
-            encrypted = Fernet(self.history_key).encrypt(json.dumps(records[-500:], separators=(",", ":")).encode("utf-8"))
-            replace_private_bytes(self.history_path(peer_name), encrypted)
-            changed = records[-1]
+            path = self.history_path(peer_name)
+            # The saved file is a compact JSON list, i.e. "[" + ",".join(each
+            # record) + "]".  Keep the encoded records of the last write so a
+            # new line costs one record encode instead of a full parse+encode.
+            parts = self.cached_history_parts(path)
+            if parts is None:
+                parts = [json.dumps(saved, separators=(",", ":")).encode("utf-8") for saved in self.read_history(peer_name)]
+            parts = parts[-499:] + [json.dumps(record, separators=(",", ":")).encode("utf-8")]
+            plaintext = b"[" + b",".join(parts) + b"]"
+            encrypted = Fernet(self.history_key).encrypt(plaintext)
+            replace_private_bytes(path, encrypted)
+            self.remember_history_plaintext(path, plaintext, parts)
         return message_id
 
     def save_history(self, peer_name: str, records: list[dict], changed: dict | None = None) -> None:
         self.require_login()
         if not self.history_key:
             raise ValueError("sign in first")
-        encrypted = Fernet(self.history_key).encrypt(json.dumps(records[-500:], separators=(",", ":")).encode("utf-8"))
-        replace_private_bytes(self.history_path(peer_name), encrypted)
+        plaintext = json.dumps(records[-500:], separators=(",", ":")).encode("utf-8")
+        encrypted = Fernet(self.history_key).encrypt(plaintext)
+        path = self.history_path(peer_name)
+        replace_private_bytes(path, encrypted)
+        self.remember_history_plaintext(path, plaintext)
 
     def matching_message(self, peer_name: str, prefix: str, own_only: bool = False) -> tuple[list[dict], dict]:
         records = self.read_history(peer_name)

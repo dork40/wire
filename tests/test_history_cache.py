@@ -1,0 +1,77 @@
+import json
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import wire
+
+
+def make_client(directory: Path) -> wire.Wire:
+    client = wire.Wire.__new__(wire.Wire)
+    client.history_lock = threading.Lock()
+    client.history_key = wire.Fernet.generate_key()
+    client.name = "alice"
+    client.require_login = lambda: None
+    return client
+
+
+class HistoryCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        patcher = mock.patch.object(wire, "HISTORY_DIR", self.dir)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.tmp.cleanup)
+        self.client = make_client(self.dir)
+
+    def on_disk(self, client=None):
+        client = client or self.client
+        raw = client.history_path("bob").read_bytes()
+        return json.loads(wire.Fernet(client.history_key).decrypt(raw))
+
+    def test_file_matches_old_format_and_keeps_500(self):
+        for i in range(520):
+            self.client.record_history("bob", "bob", f"line {i} é")
+        records = self.on_disk()
+        self.assertEqual(len(records), 500)
+        self.assertEqual(records[0]["text"], "line 20 é")
+        self.assertEqual(records[-1]["text"], "line 519 é")
+        plaintext = wire.Fernet(self.client.history_key).decrypt(self.client.history_path("bob").read_bytes())
+        self.assertEqual(plaintext, json.dumps(records, separators=(",", ":")).encode("utf-8"))
+        self.assertEqual(self.client.read_history("bob"), records)
+
+    def test_external_change_is_picked_up(self):
+        self.client.record_history("bob", "bob", "first")
+        other = make_client(self.dir)
+        other.history_key = self.client.history_key
+        time.sleep(0.01)
+        other.record_history("bob", "alice", "from another process")
+        self.client.record_history("bob", "bob", "third")
+        self.assertEqual([r["text"] for r in self.on_disk()], ["first", "from another process", "third"])
+
+    def test_save_history_edit_then_record(self):
+        self.client.record_history("bob", "bob", "hi")
+        records = self.client.read_history("bob")
+        records[0]["text"] = "edited"
+        self.client.save_history("bob", records)
+        self.client.record_history("bob", "bob", "again")
+        self.assertEqual([r["text"] for r in self.on_disk()], ["edited", "again"])
+
+    def test_mutating_read_result_does_not_touch_cache(self):
+        self.client.record_history("bob", "bob", "hi")
+        self.client.read_history("bob")[0]["text"] = "not saved"
+        self.client.record_history("bob", "bob", "two")
+        self.assertEqual([r["text"] for r in self.on_disk()], ["hi", "two"])
+
+    def test_new_key_does_not_reuse_plaintext(self):
+        self.client.record_history("bob", "bob", "secret")
+        self.client.history_key = wire.Fernet.generate_key()
+        self.assertEqual(self.client.read_history("bob"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
