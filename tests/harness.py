@@ -84,8 +84,18 @@ class Client:
             self.q.put(line)
 
     def send(self, text):
-        self.proc.stdin.write(text + "\n")
-        self.proc.stdin.flush()
+        try:
+            self.proc.stdin.write(text + "\n")
+            self.proc.stdin.flush()
+        except OSError as exc:  # BrokenPipeError on Linux, EINVAL on Windows
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                raise exc from None  # still running: a real I/O error
+            time.sleep(0.2)  # let the reader thread drain the traceback
+            raise RuntimeError(f"{self.name}: wire client exited (code {self.proc.returncode}) before {text.split()[0]!r}; "
+                               "missing deps? set WIRE_TEST_PYTHON to an env with `pip install .`; tail:\n"
+                               + "\n".join(self.lines[-20:])) from None
 
     def output(self):
         return "\n".join(self.lines)
@@ -126,7 +136,12 @@ class Client:
         m = self.mark()
         self.send(f"login {self.name}")
         self.send(self.password)
-        return self.wait(lambda t: "signed in" in t.lower() and "directory" in t.lower().split("signed in", 1)[1], 40, m)
+        out = self.wait(lambda t: "signed in" in t.lower() and "directory" in t.lower().split("signed in", 1)[1], 40, m)
+        # "directory online" can print before the server has stored the account,
+        # so a friend request sent right away may hit "cannot be added". A
+        # /friends round-trip is only answered after the login is registered.
+        self.cmd("/friends", lambda t: "FRIENDS" in t, 20)
+        return out
 
     def stop(self):
         if self.proc and self.proc.poll() is None:
