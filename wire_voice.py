@@ -23,7 +23,17 @@ import time
 from collections import deque
 from typing import Callable, Optional
 
-import numpy as np
+class _LazyNumpy:
+    """numpy (~19 MB RSS) is only needed once voice/screen share runs."""
+    __slots__ = ()
+
+    def __getattr__(self, name):
+        import numpy
+        globals()["np"] = numpy
+        return getattr(numpy, name)
+
+
+np = _LazyNumpy()
 
 RATE = 48000
 FRAME = 960            # 20 ms

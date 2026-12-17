@@ -9,7 +9,7 @@ from multiprocessing import shared_memory
 from fractions import Fraction
 import av
 import mss
-import numpy as np
+from wire_voice import np  # lazy numpy
 from aiortc import AudioStreamTrack, RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription, VideoStreamTrack, MediaStreamError
 import aiortc.codecs.h264 as aiortc_h264
 from aiortc.rtcrtpsender import RTCRtpSender
@@ -22,25 +22,38 @@ except ImportError:  # PyAV < 14 has no hardware encode contexts
     HWAccel = None
 from av.video.reformatter import Interpolation, VideoReformatter
 
-try:
-    import dxcam
-except Exception:  # COMError too: dxcam probes the GPU on import and fails without a desktop (SSH, services)
-    dxcam = None
-else:
-    # Access-loss warnings are handled by the bounded fallback below. DXcam
-    # can otherwise print the same warning hundreds of times into Wire.
-    logging.getLogger("dxcam.dxcam").setLevel(logging.ERROR)
-    logging.getLogger("dxcam.core.dxgi_duplicator").setLevel(logging.ERROR)
+# Windows capture backends (dxcam, soundcard, windows_capture) all pull in
+# numpy (~19 MB RSS) and dxcam probes the GPU, so load them on first use.
+_UNLOADED = object()
+dxcam = sc = WindowsCapture = _UNLOADED
 
-try:
-    import soundcard as sc
-except ImportError:
-    sc = None
 
-try:
-    from windows_capture import WindowsCapture
-except (ImportError, OSError):
-    WindowsCapture = None
+def _load_capture_modules() -> None:
+    """Import the optional capture backends once; keeps values tests patched in."""
+    global dxcam, sc, WindowsCapture
+    if dxcam is _UNLOADED:
+        try:
+            import dxcam as _dxcam
+        except Exception:  # COMError too: dxcam probes the GPU on import and fails without a desktop (SSH, services)
+            _dxcam = None
+        else:
+            # Access-loss warnings are handled by the bounded fallback below. DXcam
+            # can otherwise print the same warning hundreds of times into Wire.
+            logging.getLogger("dxcam.dxcam").setLevel(logging.ERROR)
+            logging.getLogger("dxcam.core.dxgi_duplicator").setLevel(logging.ERROR)
+        dxcam = _dxcam
+    if sc is _UNLOADED:
+        try:
+            import soundcard as _sc
+        except ImportError:
+            _sc = None
+        sc = _sc
+    if WindowsCapture is _UNLOADED:
+        try:
+            from windows_capture import WindowsCapture as _wc
+        except (ImportError, OSError):
+            _wc = None
+        WindowsCapture = _wc
 
 
 _H264_PROBE_LOCK = threading.Lock()
@@ -53,6 +66,7 @@ _DIRECTORY_TURN = None
 def _wgc_capture_process(width, height, fps, window_name, window_hwnd,
                          memory_name, sequence, status, stop, errors):
     """Own WGC in another process so its native wait cannot freeze Wire's GIL."""
+    _load_capture_modules()
     memory = shared_memory.SharedMemory(name=memory_name)
     destination = np.ndarray((height, width, 4), dtype=np.uint8, buffer=memory.buf)
     reformatter = VideoReformatter()
@@ -642,7 +656,7 @@ class _WindowsCursor:
 _CURSOR = _WindowsCursor()
 
 
-def draw_windows_cursor(frame: np.ndarray, monitor: dict) -> None:
+def draw_windows_cursor(frame: "np.ndarray", monitor: dict) -> None:
     """Composite the real pointer; fall back to a plain arrow if GDI fails."""
     if os.name != "nt": return
     try:
@@ -712,6 +726,7 @@ class LatestFrameCapture:
 
     def _run_wgc(self):
         """Capture one application through Windows.Graphics.Capture."""
+        _load_capture_modules()
         if WindowsCapture is None or not (self.window_name or self.window_hwnd):
             raise RuntimeError("Windows.Graphics.Capture is unavailable")
         self.backend = "windows-graphics-capture"
@@ -757,6 +772,7 @@ class LatestFrameCapture:
             errors.close()
 
     def _run_dxcam(self):
+        _load_capture_modules()
         # DXcam uses Windows Desktop Duplication. It is much faster than a GDI
         # screenshot on high-refresh displays, but may be unavailable on older
         # drivers / remote desktop sessions, where MSS remains the fallback.
@@ -895,6 +911,7 @@ class LatestFrameCapture:
                 except subprocess.TimeoutExpired: process.kill()
 
     def _run(self):
+        _load_capture_modules()
         lower_current_thread_priority()
         if os.name != "nt" and wayland_capture_available():
             try:
@@ -1056,6 +1073,7 @@ class ScreenTrack(VideoStreamTrack):
 class SystemAudioCapture:
     """Bounded WASAPI loopback capture; a slow sender drops old audio blocks."""
     def __init__(self):
+        _load_capture_modules()
         if os.name != "nt":
             # Linux: record the default sink's monitor through PulseAudio or
             # pipewire-pulse. parec ships with both; no Python dependency.
@@ -1087,6 +1105,7 @@ class SystemAudioCapture:
             raise RuntimeError(f"Windows system audio capture failed: {self.error or 'startup timed out'}")
 
     def _run(self):
+        _load_capture_modules()
         com_initialized = False
         try:
             result = ctypes.windll.ole32.CoInitializeEx(None, 0)
@@ -1183,6 +1202,7 @@ class SystemAudioTrack(AudioStreamTrack):
 class SystemAudioPlayback:
     """Dedicated COM/WASAPI output worker with a bounded low-latency queue."""
     def __init__(self):
+        _load_capture_modules()
         self.blocks = queue.Queue(maxsize=5)
         self.stop = threading.Event()
         self.ready = threading.Event()
@@ -1194,6 +1214,7 @@ class SystemAudioPlayback:
             raise RuntimeError(f"system audio playback failed: {self.error or 'startup timed out'}")
 
     def _run(self):
+        _load_capture_modules()
         if os.name != "nt":
             return self._run_sounddevice()
         com_initialized = False
@@ -1339,6 +1360,7 @@ class WebRTCShare:
         except (MediaStreamError, asyncio.CancelledError):
             self.on_state("stream ended")
     async def _receive_audio(self, track):
+        _load_capture_modules()
         if os.name == "nt" and sc is None:
             return
         resampler = AudioResampler(format="flt", layout="stereo", rate=48_000)
