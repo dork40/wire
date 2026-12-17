@@ -13,6 +13,9 @@ from tests import harness  # noqa: E402
 
 out_path = sys.argv[1]
 duration = float(sys.argv[2]) if len(sys.argv) > 2 else 1800
+# Pause between messages (argv[3], default 10 s). A file goes on the 1st message and then every
+# 10th, so even a short smoke run (e.g. 30 s) checks a file transfer instead of files_ok=0.
+interval = float(sys.argv[3]) if len(sys.argv) > 3 else 10.0
 s = harness.Server().start()
 a = harness.Client("soaka1", s).start()
 b = harness.Client("soakb1", s).start()
@@ -49,7 +52,7 @@ while time.time() - start < duration:
     except AssertionError as exc:
         errors.append(f"msg {i}: {str(exc)[-300:]}")
     sent += 1
-    if i % 10 == 0:
+    if i % 10 == 1:
         mb = b.mark()
         a.send(f"/send {media / 'note.txt'}")
         try:
@@ -65,11 +68,11 @@ while time.time() - start < duration:
     if any(c.proc.poll() is not None for c in (a, b)) or s.proc.poll() is not None:
         errors.append("a process exited")
         break
-    time.sleep(10)
+    time.sleep(interval)
 text = a.output() + b.output()
 result = {
     "idle_1min": idle,
-    "duration_s": round(time.time() - start),
+    "duration_s": round(time.time() - start), "interval_s": interval,
     "messages_sent": sent, "messages_received": received, "files_ok": files,
     "rss_first": samples[0] if samples else None, "rss_last": samples[-1] if samples else None,
     "tracebacks": text.count("Traceback"), "stopped_unexpectedly": text.count("stopped unexpectedly"),
