@@ -22,6 +22,12 @@ from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 
+import os as _os
+import sys as _sys
+
+# Test the checkout, not a wire installed in site-packages.
+_sys.path.insert(0, _os.path.join(_os.path.dirname(__file__), ".."))
+
 import wire
 
 SIGNALING_TYPES = {"hello", "prove", "open", "accept", "p2p_signal", "sync_fetch", "preferences",

@@ -1,6 +1,12 @@
 import json
 import unittest
 
+import os as _os
+import sys as _sys
+
+# Test the checkout, not a wire installed in site-packages.
+_sys.path.insert(0, _os.path.join(_os.path.dirname(__file__), ".."))
+
 import wire
 from wire_webrtc import QualityLadder, AdaptiveBitrate, capture_overloaded, h264_encoder_candidates, interval_loss, parse_hyprland_clients, scaled_size, select_h264_encoder
 
