@@ -9,7 +9,7 @@ from multiprocessing import shared_memory
 from fractions import Fraction
 import av
 import mss
-import numpy as np
+from wire_voice import np  # lazy numpy
 from aiortc import AudioStreamTrack, RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription, VideoStreamTrack, MediaStreamError
 import aiortc.codecs.h264 as aiortc_h264
 from aiortc.rtcrtpsender import RTCRtpSender
@@ -642,7 +642,7 @@ class _WindowsCursor:
 _CURSOR = _WindowsCursor()
 
 
-def draw_windows_cursor(frame: np.ndarray, monitor: dict) -> None:
+def draw_windows_cursor(frame: "np.ndarray", monitor: dict) -> None:
     """Composite the real pointer; fall back to a plain arrow if GDI fails."""
     if os.name != "nt": return
     try:

@@ -11,7 +11,8 @@ tracemalloc growth.
 Result on Linux/py3.14 (run 26): ~118 MB total, of which aiortc 35, numpy 19,
 av 18, prompt_toolkit 15, cryptography 9; a connected aiortc data-channel peer
 costs ~0.25 MB. wire_p2p needs aiortc (and so av) as soon as the client is
-online, so lazy imports only help startup, not resident memory.
+online, so lazy imports only help startup, not resident memory. Run 27: numpy
+and prompt_toolkit are now lazy; bare `import wire` RSS 88.6 -> 70.0 MB.
 """
 from __future__ import annotations
 

@@ -59,25 +59,34 @@ def _tk_modules():
     except ImportError:
         return None, None
     return tk, ImageTk
-import numpy as np
+from wire_voice import np  # lazy: numpy loads on first use
 from pywebrtc_audio import AudioProcessor
 import wire_voice
 import mss
 from wire_webrtc import WebRTCShare, configure_turn, ice_configuration, network_diagnostics, probe_h264_hardware, wayland_capture_available, wayland_windows
 import wire_p2p
 
-try:
-    from prompt_toolkit import PromptSession
-    from prompt_toolkit.filters import Condition
-    from prompt_toolkit.layout.containers import ConditionalContainer, Window
-    from prompt_toolkit.layout.controls import FormattedTextControl
-    from prompt_toolkit.patch_stdout import patch_stdout
-    from prompt_toolkit.utils import is_dumb_terminal
-except ImportError:
-    PromptSession = None
-    Condition = ConditionalContainer = Window = FormattedTextControl = None
-    patch_stdout = None
-    is_dumb_terminal = None
+# prompt_toolkit (~15 MB RSS) is only needed by the interactive terminal loop;
+# main() loads it, so importing wire (web/GUI paths, tests) stays lighter.
+PromptSession = None
+Condition = ConditionalContainer = Window = FormattedTextControl = None
+patch_stdout = None
+is_dumb_terminal = None
+
+
+def load_prompt_toolkit() -> bool:
+    global PromptSession, Condition, ConditionalContainer, Window, FormattedTextControl, patch_stdout, is_dumb_terminal
+    try:
+        from prompt_toolkit import PromptSession as _ps
+        from prompt_toolkit.filters import Condition as _c
+        from prompt_toolkit.layout.containers import ConditionalContainer as _cc, Window as _w
+        from prompt_toolkit.layout.controls import FormattedTextControl as _f
+        from prompt_toolkit.patch_stdout import patch_stdout as _p
+        from prompt_toolkit.utils import is_dumb_terminal as _d
+    except ImportError:
+        return False
+    PromptSession, Condition, ConditionalContainer, Window, FormattedTextControl, patch_stdout, is_dumb_terminal = _ps, _c, _cc, _w, _f, _p, _d
+    return True
 
 try:
     import msvcrt
@@ -4282,6 +4291,7 @@ def main() -> None:
     # Some Windows launchers provide stdin/stdout but not a full console
     # screen buffer.  prompt_toolkit cannot attach there, so use normal
     # input() rather than crashing before Wire can start.
+    load_prompt_toolkit()
     try:
         typing_toolbar = ConditionalContainer(
             Window(content=FormattedTextControl(text=app.typing_label), height=1),
