@@ -108,3 +108,44 @@ class HistoryCacheTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakePeer:
+    name = "bob"
+
+
+class RecordUpdateTests(HistoryCacheTests):
+    def control(self, **c):
+        with mock.patch.object(wire, "say"), mock.patch.object(wire, "redraw_prompt"):
+            self.client.apply_message_control(FakePeer(), c)
+
+    def test_receipt_and_edit_update_one_record_byte_identical(self):
+        mine = self.client.record_history("bob", "alice", "mine")
+        theirs = self.client.record_history("bob", "bob", "theirs")
+        self.control(kind="message_read", id=mine)
+        self.control(kind="message_edit", id=theirs, text="new")
+        self.control(kind="message_react", id=mine, reaction="+1")
+        records = self.on_disk()
+        self.assertEqual(records[0]["read"], True)
+        self.assertEqual(records[0]["delivered"], True)
+        self.assertEqual(records[0]["reactions"], ["bob:+1"])
+        self.assertEqual((records[1]["text"], records[1]["edited"]), ("new", True))
+        plaintext = wire.Fernet(self.client.history_key).decrypt(self.client.history_path("bob").read_bytes())
+        self.assertEqual(plaintext, json.dumps(records, separators=(",", ":")).encode("utf-8"))
+
+    def test_duplicate_or_late_receipt_does_not_rewrite(self):
+        mine = self.client.record_history("bob", "alice", "mine")
+        self.control(kind="message_read", id=mine)
+        with mock.patch.object(wire, "replace_private_bytes") as write:
+            self.control(kind="message_read", id=mine)
+            self.control(kind="message_delivered", id=mine)
+            self.control(kind="message_read", id="0" * 32)
+            write.assert_not_called()
+
+    def test_cold_cache_and_forbidden_edit(self):
+        theirs = self.client.record_history("bob", "bob", "theirs")
+        self.client._history_plain.clear()
+        self.control(kind="message_delivered", id=theirs)  # not ours: ignored
+        self.control(kind="message_delete", id=theirs)
+        self.assertEqual(self.on_disk()[0]["deleted"], True)
+        self.assertNotIn("delivered", self.on_disk()[0])
