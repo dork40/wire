@@ -2097,6 +2097,37 @@ class Wire:
             replace_private_bytes(path, encrypted)
             self.remember_history_plaintext(path, plaintext, parts)
 
+    def update_history_record(self, peer_name: str, message_id: str, mutate) -> bool:
+        """Apply `mutate(record) -> changed` to one history record by id.
+
+        With a warm cache only that record is parsed and re-encoded; the
+        other up-to-499 records are neither json-loaded nor re-dumped, and
+        nothing is written when `mutate` reports no change.  Runs under
+        history_lock so a concurrent chat line cannot be lost."""
+        if not self.history_key:
+            return False
+        path = self.history_path(peer_name)
+        with self.history_lock:
+            parts = self.cached_history_parts(path)
+            if parts is None:
+                records = self.read_history(peer_name)
+                if not records:
+                    return False
+                parts = [json.dumps(saved, separators=(",", ":")).encode("utf-8") for saved in records]
+            prefix = b'{"id":' + json.dumps(message_id).encode("utf-8") + b","
+            index = next((i for i, part in enumerate(parts) if part.startswith(prefix)), None)
+            if index is None:
+                return False
+            target = json.loads(parts[index].decode("utf-8"))
+            if not isinstance(target, dict) or target.get("id") != message_id or not mutate(target):
+                return False
+            parts = list(parts)
+            parts[index] = json.dumps(target, separators=(",", ":")).encode("utf-8")
+            plaintext = b"[" + b",".join(parts) + b"]"
+            replace_private_bytes(path, Fernet(self.history_key).encrypt(plaintext))
+            self.remember_history_plaintext(path, plaintext, parts)
+            return True
+
     def replaced_history_parts(self, path: Path, records: list[dict], changed: dict | None) -> list[bytes] | None:
         """Cached encoded records with only `changed` re-encoded, or None.
 
@@ -3250,33 +3281,36 @@ class Wire:
         message_id = control.get("id")
         if not isinstance(message_id, str):
             return
-        records = self.read_history(peer.name)
-        target = next((record for record in records if record.get("id") == message_id), None)
-        if not target:
-            return
         kind = control["kind"]
-        if kind in ("message_delivered", "message_read"):
-            if target.get("from") != self.name:
-                return
-            target["delivered"] = True
-            if kind == "message_read": target["read"] = True
-            self.save_history(peer.name, records, target)
-            return
-        if kind == "message_react" and isinstance(control.get("reaction"), str) and 0 < len(control["reaction"]) <= 24:
-            reaction = control["reaction"]
-            token = f"{peer.name}:{reaction}"
-            target["reactions"] = [item for item in target.get("reactions", []) if not str(item).startswith(f"{peer.name}:")] + [token]
-            say(f"\n{peer.name} reacted {reaction} to {message_id[:6]}")
-        elif kind == "message_edit" and target.get("from") == peer.name and isinstance(control.get("text"), str) and len(control["text"]) <= MAX_MESSAGE_CHARS:
-            target["text"], target["edited"] = control["text"], True
-            say(f"\n{peer.name} edited message {message_id[:6]}")
-        elif kind == "message_delete" and target.get("from") == peer.name:
-            target["deleted"], target["text"] = True, ""
-            say(f"\n{peer.name} deleted message {message_id[:6]}")
-        else:
-            return
-        self.save_history(peer.name, records, target)
-        redraw_prompt()
+
+        def mutate(target: dict) -> bool:
+            if kind in ("message_delivered", "message_read"):
+                if target.get("from") != self.name:
+                    return False
+                # Repeated or late receipts (delivered after read) are a no-op:
+                # no Fernet rewrite of the whole history file.
+                if target.get("delivered") and (kind == "message_delivered" or target.get("read")):
+                    return False
+                target["delivered"] = True
+                if kind == "message_read": target["read"] = True
+                return True
+            if kind == "message_react" and isinstance(control.get("reaction"), str) and 0 < len(control["reaction"]) <= 24:
+                reaction = control["reaction"]
+                token = f"{peer.name}:{reaction}"
+                target["reactions"] = [item for item in target.get("reactions", []) if not str(item).startswith(f"{peer.name}:")] + [token]
+                say(f"\n{peer.name} reacted {reaction} to {message_id[:6]}")
+            elif kind == "message_edit" and target.get("from") == peer.name and isinstance(control.get("text"), str) and len(control["text"]) <= MAX_MESSAGE_CHARS:
+                target["text"], target["edited"] = control["text"], True
+                say(f"\n{peer.name} edited message {message_id[:6]}")
+            elif kind == "message_delete" and target.get("from") == peer.name:
+                target["deleted"], target["text"] = True, ""
+                say(f"\n{peer.name} deleted message {message_id[:6]}")
+            else:
+                return False
+            redraw_prompt()
+            return True
+
+        self.update_history_record(peer.name, message_id, mutate)
 
     def receive_loop(self, peer: Peer, link: bool = False) -> None:
         try:
