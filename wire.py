@@ -60,7 +60,6 @@ def _tk_modules():
         return None, None
     return tk, ImageTk
 from wire_voice import np  # lazy: numpy loads on first use
-from pywebrtc_audio import AudioProcessor
 import wire_voice
 import mss
 from wire_webrtc import WebRTCShare, configure_turn, ice_configuration, network_diagnostics, probe_h264_hardware, wayland_capture_available, wayland_windows
@@ -1143,7 +1142,10 @@ def parse_ptt_key(name: str):
 
 
 def voice_processor_factory(settings: dict) -> Callable[[], object]:
-    def make() -> AudioProcessor:
+    def make() -> object:
+        # Imported on first call: keeps the native module out of idle clients and
+        # lets headless/test runs import wire without pywebrtc-audio installed.
+        from pywebrtc_audio import AudioProcessor
         noise_level = int(settings.get("voice_noise", 2))
         return AudioProcessor(sample_rate=48000, num_channels=1,
                               echo_cancellation=bool(settings.get("voice_echo", True)),

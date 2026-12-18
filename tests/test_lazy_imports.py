@@ -22,6 +22,17 @@ class LazyImportTest(unittest.TestCase):
         out = self.run_py("import sys, wire; print('numpy' in sys.modules, 'prompt_toolkit' in sys.modules)")
         self.assertEqual(out, "False False")
 
+    def test_import_wire_without_pywebrtc_audio(self):
+        try:
+            import wire  # noqa: F401
+        except Exception as exc:
+            self.skipTest(f"wire not importable: {exc}")
+        out = self.run_py("import sys; sys.modules['pywebrtc_audio'] = None; import wire; "
+                          "f = wire.voice_processor_factory({}); print(callable(f))")
+        self.assertEqual(out, "True")
+        out = self.run_py("import sys, wire; print('pywebrtc_audio' in sys.modules)")
+        self.assertEqual(out, "False")
+
     def test_lazy_numpy_loads_on_first_use(self):
         try:
             import numpy  # noqa: F401
