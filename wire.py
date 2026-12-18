@@ -1161,6 +1161,11 @@ class VoiceHub:
     def __init__(self, settings: dict, on_speaking: Callable[[], None]) -> None:
         if _sd() is None or _keyboard() is None:
             raise ValueError("voice support is not installed; restart Wire after updating")
+        try:
+            import pywebrtc_audio  # noqa: F401  (checked here so a missing APM gives a clear message)
+        except ImportError:
+            raise ValueError("voice processing (pywebrtc-audio) is not installed; "
+                             "run: pip install pywebrtc-audio, then restart Wire") from None
         self.settings = settings
         self.engine = wire_voice.VoiceEngine(settings, voice_processor_factory(settings), sd=_sd(), notify=say, on_speaking=on_speaking)
         self.ptt_key = parse_ptt_key(settings.get("voice_ptt_key", "f12"))

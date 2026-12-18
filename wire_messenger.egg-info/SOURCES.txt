@@ -11,11 +11,15 @@ tests/test_dtls_flush.py
 tests/test_e2e_live.py
 tests/test_file_receive.py
 tests/test_fulltest_regressions.py
+tests/test_harness.py
 tests/test_history_cache.py
+tests/test_lazy_imports.py
+tests/test_mem_imports.py
 tests/test_no_personal_paths.py
 tests/test_p2p.py
 tests/test_peer_crypto.py
 tests/test_private_server.py
+tests/test_room_imports.py
 tests/test_screenshare.py
 tests/test_sctp_sack.py
 tests/test_session_crypto.py
