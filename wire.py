@@ -1277,6 +1277,10 @@ class Wire:
         self.share_peers: dict[str, str] = {}
         self.share_viewers: dict[str, mp.Process] = {}
         self.share_viewer_stops: dict[str, object] = {}
+        # Shares this client sends. webrtc_shares also holds incoming (viewer)
+        # sessions: both people in a room can share at the same time, each on
+        # its own peer connection, so only an outgoing share blocks /share.
+        self.outgoing_shares: set[str] = set()
         self.groups: dict[str, dict] = {}
         self.group_invites: dict[str, str] = {}
         self.typing_until: dict[str, float] = {}
@@ -2559,7 +2563,7 @@ class Wire:
         native = (options.get("engine") or self.settings.get("stream_engine", "legacy")) == "native"
         if not native and os.name != "nt" and os.environ.get("WAYLAND_DISPLAY") and not wayland_capture_available():
             raise ValueError("Wayland screen sharing needs wf-recorder (wlroots/Hyprland/Sway); install it and try again")
-        if self.webrtc_shares:
+        if any(share_id in self.webrtc_shares for share_id in self.outgoing_shares):
             raise ValueError("you are already sharing a screen")
         share_id = uuid.uuid4().hex
         resolution = options.get("res") or STREAM_RESOLUTIONS[self.settings["stream_resolution"]]
@@ -2586,6 +2590,7 @@ class Wire:
         media = WebRTCShare(lambda _: None, lambda _: None, lambda state: say(f"screen share: {state}"), *resolution, fps, monitor, self.settings["stream_codec"], STREAM_BITRATES[self.settings["stream_bitrate"]] * 1_000_000, self.settings["stream_hardware"], quality == "auto", system_audio, window_name, window_hwnd, options.get("engine") or self.settings.get("stream_engine", "legacy"))
         self.webrtc_shares[share_id] = media
         self.share_peers[share_id] = peer.name
+        self.outgoing_shares.add(share_id)
         try:
             offer = media.call(media.offer()).result(timeout=35); offer["id"] = share_id
             # SDP and ICE candidates stay inside the existing end-to-end
@@ -2593,32 +2598,28 @@ class Wire:
             peer.send_control({"kind": "webrtc_offer", "id": share_id, "offer": offer})
         except Exception:
             self.webrtc_shares.pop(share_id, None); self.share_peers.pop(share_id, None); media.close()
+            self.outgoing_shares.discard(share_id)
             raise
         say(f"WebRTC screen-share offer sent to {peer.name}; waiting for them to accept")
 
     def stop_screen_share(self) -> None:
-        """Cancel an unanswered offer or end an active share immediately."""
-        had_webrtc = bool(self.webrtc_shares)
-        for share_id, media in list(self.webrtc_shares.items()):
+        """End your own share (or cancel its unanswered offer) immediately.
+
+        A share you are watching keeps running; with nothing of your own to
+        stop, /share stop closes the shares you are watching instead."""
+        outgoing = [share_id for share_id in self.webrtc_shares if share_id in self.outgoing_shares]
+        targets = outgoing or list(self.webrtc_shares)
+        if not targets:
+            say("no screen share is active")
+            return
+        for share_id in targets:
             peer_name = self.share_peers.get(share_id)
             peer = self.peers.get(str(peer_name).lower()) if peer_name else None
             if peer:
                 try: peer.send_control({"kind": "webrtc_stop", "id": share_id})
                 except (OSError, ConnectionError): pass
-            media.close()
-        self.webrtc_shares.clear()
-        self.share_peers.clear()
-        for stop in list(self.share_viewer_stops.values()):
-            stop.set()
-        for viewer in list(self.share_viewers.values()):
-            if viewer.is_alive(): viewer.join(timeout=3)
-            if viewer.is_alive(): viewer.terminate()
-        self.share_viewers.clear()
-        self.share_viewer_stops.clear()
-        if not had_webrtc:
-            say("no screen share is active")
-            return
-        say("screen share stopped")
+            self.stop_share_id(share_id)
+        say("screen share stopped" if outgoing else "stopped watching the screen share")
 
     def answer_share_offer(self, code: str, accept: bool) -> None:
         matches = [key for key in self.pending_shares if key.startswith(code.lower())]
@@ -2688,6 +2689,7 @@ class Wire:
 
     def stop_share_id(self, share_id: str, remote: bool = False) -> None:
         media = self.webrtc_shares.pop(share_id, None)
+        self.outgoing_shares.discard(share_id)
         self.share_peers.pop(share_id, None)
         viewer = self.share_viewers.pop(share_id, None)
         viewer_stop = self.share_viewer_stops.pop(share_id, None)
@@ -3204,6 +3206,7 @@ class Wire:
                     share_id = control["id"]
                     media = self.webrtc_shares.pop(share_id, None)
                     self.share_peers.pop(share_id, None)
+                    self.outgoing_shares.discard(share_id)
                     if media: media.close()
                     say("screen share declined by the other person")
                 elif control.get("kind") in ("message_react", "message_edit", "message_delete", "message_delivered", "message_read"):
@@ -4141,6 +4144,7 @@ HELP_SECTIONS = [
         ("/share accept|decline <code>", "Answer a screen-share request."),
         ("/share pause|resume", "Freeze or continue your outgoing picture."),
         ("/share stats", "fps, encoder, bitrate, loss and latency."),
+        ("/share (both ways)", "Both people can share at once; each sees the other in its own window."),
         ("/share --engine native", "GPU capture+encode (FFmpeg ddagrab / gpu-screen-recorder)."),
         ("/share stop", "End the share (/share close works too)."),
     ]),
@@ -4198,6 +4202,8 @@ HELP_DETAILS = {
                                  gpu-screen-recorder on Linux); viewer decodes in mpv/ffplay
   /share stats                   capture/encode fps, encoder, bitrate, loss, RTT, latency
   /share pause | resume | stop
+Both people in a room can share at the same time (e.g. both playing games): each
+share gets its own window, and /share stop ends only your own share.
 
 Options can be combined: /share --window 2 --fps 60 --audio
 Automatic quality probes the link and encoder at the start (bandwidth,
