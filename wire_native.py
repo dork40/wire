@@ -215,15 +215,17 @@ def windows_command(ffmpeg: str, encoder: str, monitor: int, width: int, height:
     zero-copy) or "cpu" (download + swscale). Some driver/FFmpeg combinations
     cannot create the scale_d3d11 output texture (seen with FFmpeg 8.1 on an RTX
     4080: "Could not create the texture (80070057)"), so the encoder process
-    falls back through WINDOWS_SCALE_FALLBACK when FFmpeg exits without a frame.
+    tries the next windows_candidates() entry when FFmpeg exits without a frame.
     """
     if scale is True:
         scale = "gpu"
     elif scale is False:
         scale = "none"
     graph = f"ddagrab=output_idx={max(0, monitor - 1)}:framerate={fps}:draw_mouse=1"
-    if encoder in ("h264_nvenc", "h264_amf") and scale == "cpu":
-        graph += f",hwdownload,format=bgra,scale={width or -2}:{height or -2},format=nv12"
+    if scale == "cpu":
+        # Keep the display's shape: a 16:10 screen in a 16:9 box is not stretched.
+        size = f",scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear" if width and height else ""
+        graph += f",hwdownload,format=bgra{size},format=nv12"
     if encoder in ("h264_nvenc", "h264_amf") and scale == "gpu":
         # Scale and convert BGRA->NV12 on the GPU; the encoder reads the D3D11
         # texture directly (format is required or the filter cannot configure).
@@ -237,14 +239,90 @@ def windows_command(ffmpeg: str, encoder: str, monitor: int, width: int, height:
     elif encoder == "h264_amf":
         codec = ["-c:v", "h264_amf", "-usage", "ultralowlatency", "-quality", "speed", "-rc", "cbr"]
     elif encoder == "h264_qsv":
-        graph += ",hwmap=derive_device=qsv,format=qsv"
+        if scale != "cpu":
+            graph += ",hwmap=derive_device=qsv,format=qsv"
         codec = ["-c:v", "h264_qsv", "-preset", "veryfast", "-low_delay_brc", "1", "-async_depth", "1"]
     else:
-        graph += ",hwdownload,format=bgra"
+        if scale != "cpu":
+            graph += ",hwdownload,format=bgra"
         codec = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p"]
     return [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-fflags", "nobuffer",
             "-filter_complex", graph, *codec, *common,
             "-bsf:v", "h264_metadata=aud=insert", "-flush_packets", "1", "-f", "h264", "-"]
+
+
+def monitor_size(monitor: int) -> Optional[tuple[int, int]]:
+    """Pixel size of display N (1-based, clamped), or None when unknown."""
+    try:
+        import mss
+        with mss.mss() as capture:
+            displays = capture.monitors[1:]
+            chosen = displays[min(max(1, monitor), len(displays)) - 1]
+            return int(chosen["width"]), int(chosen["height"])
+    except Exception:
+        return None
+
+
+def windows_candidates(encoders: list[str], width: int, height: int,
+                       display: Optional[tuple[int, int]] = None) -> list[tuple[str, str]]:
+    """(encoder, scale mode) pairs to try in order; the first that yields a frame wins.
+
+    FFmpeg lists every encoder it was BUILT with, not the ones this GPU has, so
+    an AMD/Intel PC must be able to move past NVENC."""
+    scaling = bool(width and height) and (width, height) != display
+    plan = []
+    for encoder in encoders:
+        if encoder == "h264_qsv":
+            plan.append((encoder, "cpu" if scaling else "none"))
+        else:
+            plan += [(encoder, mode) for mode in (("gpu", "cpu") if scaling else ("none", "cpu"))]
+    return plan + [("libx264", "cpu")]
+
+
+def fit_height(display: Optional[tuple[int, int]], height: int) -> tuple[int, int]:
+    """Even size with the display's shape, at most `height` lines ((0, 0) = native)."""
+    wide, high = display or (1920, 1080)
+    if not height or height >= high:
+        return (0, 0)
+    return (round(wide * height / high / 2) * 2, height // 2 * 2)
+
+
+def auto_level(bitrate: int) -> tuple[int, int]:
+    """(max lines, fps) that still looks sharp at this bitrate; 0 lines = native size."""
+    for floor, level in ((5_000_000, (0, 60)), (2_500_000, (1080, 60)), (1_200_000, (720, 60))):
+        if bitrate >= floor:
+            return level
+    return (540, 30)
+
+
+class NativeRate:
+    """Next bitrate from one second of loss/RTT: down fast, up slowly."""
+    FLOOR = 700_000
+
+    def __init__(self, ceiling: int, lan: bool = True):
+        self.ceiling, self.lan = ceiling, lan
+        self.bad = self.good = 0
+        self.best_rtt: Optional[float] = None
+        self.hold = 0
+
+    def update(self, current: int, loss: float, rtt: Optional[float]) -> Optional[int]:
+        if rtt:
+            self.best_rtt = min(rtt, self.best_rtt or rtt)
+        # A growing queue (mobile data, a busy uplink) shows as delay before loss.
+        delayed = bool(rtt and self.best_rtt and rtt > max(2.5 * self.best_rtt, self.best_rtt + 150))
+        heavy = loss > 0.10
+        self.bad = self.bad + 1 if loss > 0.03 or delayed else 0
+        self.good = self.good + 1 if loss < 0.005 and not delayed else 0
+        self.hold = max(0, self.hold - 1)
+        if self.hold:
+            return None  # reports still describe the previous rate
+        if (self.bad >= 2 or heavy) and current > self.FLOOR:
+            self.bad, self.hold = 0, 3
+            return max(self.FLOOR, int(current * (0.5 if heavy else 0.7)))
+        if self.good >= (6 if self.lan else 12) and current < self.ceiling:
+            self.good, self.hold = 0, 2
+            return min(self.ceiling, int(current * 1.35))
+        return None
 
 
 def linux_monitors() -> list[str]:
@@ -271,9 +349,6 @@ def linux_command(monitor: int, width: int, height: int, fps: int, bitrate: int,
     return command + ["-o", "/dev/stdout"]
 
 
-WINDOWS_SCALE_FALLBACK = ("gpu", "none", "cpu")
-
-
 def native_available() -> Optional[str]:
     """Return why the native engine cannot run, or None when it can."""
     if os.name == "nt":
@@ -282,55 +357,93 @@ def native_available() -> Optional[str]:
 
 
 class NativeEncoderProcess:
-    """Run the native capture+encode helper and expose complete access units."""
+    """Run the native capture+encode helper and expose complete access units.
+
+    New settings and crashes both start a fresh helper; the running one keeps
+    feeding the share until the new one delivers its first keyframe, so a
+    bitrate step does not freeze the picture."""
 
     def __init__(self, width, height, fps, bitrate, monitor=1, command=None):
         self.width, self.height, self.fps, self.bitrate, self.monitor = width, height, fps, bitrate, monitor
-        self.units: "queue.Queue[tuple[bytes, bool, float]]" = queue.Queue(maxsize=fps * 2)
+        self.units: "queue.Queue[tuple[bytes, bool, float]]" = queue.Queue(maxsize=120)
         self.encoder = "pending"
-        self.frames = self.bytes = self.dropped = 0
+        self.frames = self.bytes = self.dropped = self.restarts = 0
         self.started_at = time.monotonic()
         self.error = ""
-        self.process: Optional[subprocess.Popen] = None
+        self.process: Optional[subprocess.Popen] = None  # feeding the share
+        self.pending: Optional[subprocess.Popen] = None  # started, no frame yet
         self.closed = threading.Event()
+        self.ready = threading.Event()   # first frame arrived
+        self.failed = threading.Event()  # nothing works here: use the built-in engine
         self.override = command
-        self.lock = threading.Lock()
-        self.scale_mode = 0  # index into WINDOWS_SCALE_FALLBACK
+        self.lock = threading.RLock()
+        self.waiting_for_key = False
+        self.choice: tuple[str, str] = ("", "")
+        self.broken: set[tuple[str, str]] = set()  # combinations that never gave a frame
+        self.worked: set[tuple[str, str]] = set()
+        self._ffmpeg = self._encoders = self._display = None
 
-    def command(self) -> list[str]:
+    def command(self) -> Optional[list[str]]:
         if self.override:
-            return list(self.override)
+            self.encoder = "custom"
+            return None if ("custom", "") in self.broken else list(self.override)
         if os.name == "nt":
-            ffmpeg = find_ffmpeg()
-            if not ffmpeg:
-                raise RuntimeError("FFmpeg not found")
-            encoders = windows_encoders(ffmpeg)
-            self.encoder = encoders[0] if encoders else "libx264"
-            return windows_command(ffmpeg, self.encoder, self.monitor, self.width, self.height, self.fps, self.bitrate,
-                                   scale=WINDOWS_SCALE_FALLBACK[self.scale_mode])
-        self.encoder = "gpu-screen-recorder (vaapi)"
-        return linux_command(self.monitor, self.width, self.height, self.fps, self.bitrate)
+            if not self._ffmpeg:
+                self._ffmpeg = find_ffmpeg()
+                if not self._ffmpeg:
+                    raise RuntimeError("FFmpeg not found")
+                self._encoders = windows_encoders(self._ffmpeg)
+                self._display = monitor_size(self.monitor)
+            plan = [item for item in windows_candidates(self._encoders, self.width, self.height, self._display)
+                    if item not in self.broken]
+            if not plan:
+                return None
+            self.choice = plan[0]
+            self.encoder = self.choice[0]
+            return windows_command(self._ffmpeg, self.encoder, self.monitor, self.width, self.height, self.fps,
+                                   self.bitrate, scale=self.choice[1])
+        self.choice = ("gpu-screen-recorder", "")
+        self.encoder = "gpu-screen-recorder"
+        return None if self.choice in self.broken else linux_command(self.monitor, self.width, self.height, self.fps, self.bitrate)
 
     def start(self):
-        command = self.command()
-        flags = 0
-        if os.name == "nt":
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "ABOVE_NORMAL_PRIORITY_CLASS", 0)
-        self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                        stdin=subprocess.DEVNULL, bufsize=0, creationflags=flags)
-        threading.Thread(target=self._read, args=(self.process,), daemon=True).start()
-        threading.Thread(target=self._errors, args=(self.process,), daemon=True).start()
+        with self.lock:
+            if self.closed.is_set():
+                return self
+            command = self.command()
+            if command is None:
+                self.failed.set()
+                return self
+            if self.override:
+                self.choice = ("custom", "")
+            flags = 0
+            if os.name == "nt":
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "ABOVE_NORMAL_PRIORITY_CLASS", 0)
+            superseded = self.pending
+            process = self.pending = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                                      stdin=subprocess.DEVNULL, bufsize=0, creationflags=flags)
+            choice = self.choice
+        if superseded:
+            stop_process(superseded)
+        threading.Thread(target=self._read, args=(process, choice), daemon=True).start()
+        threading.Thread(target=self._errors, args=(process,), daemon=True).start()
         return self
 
+    def wait_ready(self, timeout=8.0) -> bool:
+        """True once a frame was encoded; False when every candidate failed or time ran out."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not self.failed.is_set():
+            if self.ready.wait(0.05):
+                return True
+        return self.ready.is_set()
+
     def restart(self, width=None, height=None, fps=None, bitrate=None):
-        """Apply new settings by restarting the helper (it cannot be reconfigured live)."""
+        """Apply new settings with a fresh helper (it cannot be reconfigured live)."""
         with self.lock:
-            self.width = width or self.width; self.height = height or self.height
+            self.width = self.width if width is None else width
+            self.height = self.height if height is None else height
             self.fps = fps or self.fps; self.bitrate = bitrate or self.bitrate
-            old = self.process
-            self.start()
-        if old:
-            stop_process(old)
+        self.start()
 
     def _errors(self, process):
         for line in iter(process.stderr.readline, b""):
@@ -338,58 +451,119 @@ class NativeEncoderProcess:
             if text:
                 self.error = text[-300:]
 
-    def _read(self, process):
+    def _promote(self, process, choice) -> bool:
+        """The new helper delivers: switch the share to it and stop the old one."""
+        with self.lock:
+            if process is not self.pending or self.closed.is_set():
+                return False
+            old, self.process, self.pending = self.process, process, None
+            self.worked.add(choice)
+        self.error = ""
+        self.ready.set()
+        if old:
+            threading.Thread(target=stop_process, args=(old,), daemon=True).start()
+        return True
+
+    def _read(self, process, choice):
         parser = AccessUnitParser()
-        waiting_for_key = False
         got_frame = False
         read = getattr(process.stdout, "read1", process.stdout.read)
         while not self.closed.is_set():
-            chunk = read(1 << 16)
+            try:
+                chunk = read(1 << 16)
+            except (OSError, ValueError):
+                chunk = b""
             if not chunk:
-                if (not got_frame and not self.override and os.name == "nt" and process is self.process
-                        and self.scale_mode + 1 < len(WINDOWS_SCALE_FALLBACK)):
-                    # FFmpeg died before the first frame (filter graph failed):
-                    # retry with the next scaling path instead of a frozen share.
-                    try: process.wait(2)
-                    except subprocess.TimeoutExpired: pass
-                    self.scale_mode += 1
-                    with self.lock:
-                        if process is self.process and not self.closed.is_set():
-                            self.start()
                 break
             now = time.monotonic()
             for unit, key in parser.feed(chunk):
-                if process is not self.process:
+                if not got_frame:
+                    if not key:
+                        continue
+                    if not self._promote(process, choice):
+                        stop_process(process)
+                        return
+                    got_frame = True
+                elif process is not self.process:
                     return
-                got_frame = True
-                self.frames += 1
-                self.bytes += len(unit)
-                if waiting_for_key and not key:
-                    self.dropped += 1
-                    continue
-                waiting_for_key = False
-                try:
+                self._deliver(unit, key, now)
+        self._ended(process, choice, got_frame)
+
+    def _deliver(self, unit, key, now):
+        self.frames += 1
+        self.bytes += len(unit)
+        with self.lock:
+            if self.waiting_for_key and not key:
+                self.dropped += 1
+                return
+            self.waiting_for_key = False
+            try:
+                self.units.put_nowait((unit, key, now))
+            except queue.Full:
+                # The network side stalled: drop the backlog and resume at
+                # the next keyframe so the picture stays live, not late.
+                self._clear()
+                self.waiting_for_key = not key
+                if key:
                     self.units.put_nowait((unit, key, now))
-                except queue.Full:
-                    # The network side stalled: drop the backlog and resume at
-                    # the next keyframe so the picture stays live, not late.
-                    while True:
-                        try: self.units.get_nowait(); self.dropped += 1
-                        except queue.Empty: break
-                    waiting_for_key = not key
-                    if key:
-                        self.units.put_nowait((unit, key, now))
+
+    def _clear(self):
+        while True:
+            try: self.units.get_nowait(); self.dropped += 1
+            except queue.Empty: return
+
+    def _ended(self, process, choice, got_frame):
+        """The helper exited: try the next candidate, or bring a working one back."""
+        try: process.wait(2)
+        except subprocess.TimeoutExpired: stop_process(process)
+        with self.lock:
+            if self.closed.is_set() or process not in (self.process, self.pending):
+                return
+            if not got_frame and choice not in self.worked:
+                self.broken.add(choice)
+                retry = 0.0
+            else:
+                # Worked before: a fullscreen switch, the lock screen, a UAC
+                # prompt or a display change took the desktop away for a moment.
+                retry = 0.2 if got_frame else 1.0
+                self.restarts += 1
+        if retry and self.closed.wait(retry):
+            return
+        with self.lock:
+            if self.closed.is_set() or (process is not self.pending and (process is not self.process or self.pending)):
+                return
+        try:
+            self.start()
+        except (OSError, RuntimeError) as exc:
+            self.error = str(exc)
+            self.failed.set()
 
     def get(self, timeout=0.5):
         return self.units.get(timeout=timeout)
 
+    def resync(self):
+        """Resume at a fresh keyframe (after a pause) instead of undecodable leftovers."""
+        with self.lock:
+            self._clear()
+            self.waiting_for_key = True
+
+    def drop_backlog(self):
+        """Forget frames queued while the other side was still answering."""
+        with self.lock:
+            held = []
+            while True:
+                try: held.append(self.units.get_nowait())
+                except queue.Empty: break
+            keys = [index for index, item in enumerate(held) if item[1]]
+            for item in held[keys[-1]:] if keys else []:
+                self.units.put_nowait(item)
+            self.waiting_for_key = not keys
+
     def snapshot(self) -> dict:
         elapsed = max(time.monotonic() - self.started_at, 1e-6)
-        encoder = self.encoder
-        if os.name == "nt" and not self.override and self.scale_mode:
-            encoder += f" (scale {WINDOWS_SCALE_FALLBACK[self.scale_mode]})"
+        encoder = self.encoder + (f" (scale {self.choice[1]})" if self.choice[1] in ("gpu", "cpu") else "")
         return {"encode_fps": round(self.frames / elapsed, 1), "bitrate_out": round(self.bytes * 8 / elapsed),
-                "dropped": self.dropped, "encoder": encoder, "error": self.error}
+                "dropped": self.dropped, "encoder": encoder, "error": self.error, "restarts": self.restarts}
 
     def reset_stats(self):
         self.frames = self.bytes = self.dropped = 0
@@ -397,8 +571,10 @@ class NativeEncoderProcess:
 
     def close(self):
         self.closed.set()
-        if self.process:
-            stop_process(self.process)
+        with self.lock:
+            running = [item for item in (self.process, self.pending) if item]
+        for process in running:
+            stop_process(process)
 
 
 def stop_process(process: subprocess.Popen):
@@ -588,7 +764,14 @@ def install_receiver_hook():
         original = rtcrtpreceiver.get_decoder
 
         def get_decoder(codec):
-            sink = _SINKS.get(threading.current_thread().ident) or _SINKS.get("next")
+            # The first decoder created after register_sink() belongs to it;
+            # remember its thread so a second incoming share keeps its own.
+            me = threading.current_thread()
+            sink = _SINKS.get(me)
+            if sink is None and codec.name.lower() == "h264":
+                sink = _SINKS.pop("next", None)
+                if sink is not None:
+                    _SINKS[me] = sink
             if sink is not None and codec.name.lower() == "h264":
                 return PassthroughDecoder(sink)
             return original(codec)
@@ -596,8 +779,10 @@ def install_receiver_hook():
         rtcrtpreceiver.get_decoder = get_decoder
 
 
-def register_sink(sink: Optional[NativeViewer]):
-    if sink is None:
-        _SINKS.pop("next", None)
-    else:
-        _SINKS["next"] = sink
+def register_sink(sink: NativeViewer):
+    _SINKS["next"] = sink
+
+
+def unregister_sink(sink: NativeViewer):
+    for key in [key for key, value in list(_SINKS.items()) if value is sink]:
+        _SINKS.pop(key, None)

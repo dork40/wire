@@ -28,6 +28,16 @@ elif ! command -v pipx >/dev/null 2>&1; then
   exit 1
 fi
 
+# Screen sharing's GPU engine records with gpu-screen-recorder and shows shares
+# in mpv. Optional: without them wire uses its built-in engine and viewer.
+if command -v pacman >/dev/null 2>&1; then
+  $SUDO pacman -S --needed $YES gpu-screen-recorder mpv <$TTY || true
+elif command -v apt-get >/dev/null 2>&1; then
+  $SUDO apt-get install -y mpv <$TTY || true
+elif command -v dnf >/dev/null 2>&1; then
+  $SUDO dnf install -y mpv <$TTY || true
+fi
+
 pipx ensurepath >/dev/null 2>&1 || true
 pipx install --force "$SOURCE"
 

@@ -1274,7 +1274,7 @@ class SystemAudioPlayback:
 class WebRTCShare:
     def __init__(self, signal, on_frame, on_state, width, height, fps, monitor_index=1, codec="auto", bitrate=8_000_000, hardware=True, adaptive=False, system_audio=False, window_name=None, window_hwnd=None, engine="legacy"):
         self.engine = engine if engine in ("native", "legacy") else "legacy"
-        self.native = None; self.native_viewer = None; self.pli_count = 0
+        self.native = None; self.native_viewer = None; self.display = None; self.pli_count = 0
         self.signal, self.on_frame, self.on_state = signal, on_frame, on_state
         self.width, self.height, self.fps = width, height, fps
         self.monitor_index = monitor_index
@@ -1348,7 +1348,7 @@ class WebRTCShare:
                 # ICE setup can take several seconds; /share stats should
                 # describe the active share, not the connection wait.
                 self.stats.reset()
-                if self.native: self.native.reset_stats()
+                if self.native: self.native.reset_stats(); self.native.drop_backlog()
                 self.socket_buffer = wire_native.enlarge_socket_buffers(self.pc)
                 if self.native_viewer: self.native_viewer.frames = 0
             self.on_state(self.pc.connectionState)
@@ -1391,19 +1391,9 @@ class WebRTCShare:
         _PREFER_H264_HARDWARE = self.hardware_requested
         _SHARE_FPS = self.fps
         pc = await self._pc()
-        if self.engine == "native" and (self.window_name or wire_native.native_available()):
-            self.engine = "legacy"  # window shares and missing helpers use the Python pipeline
-        if self.engine == "native":
-            self.codec_requested = "H264"
-            if self.ladder:
-                # The helper scales on the GPU only when asked; auto shares the
-                # display at its native size and 60 fps and adapts bitrate.
-                self.width = self.height = 0; self.fps = 60; self.adaptation = "native auto"
-            # Hardware H.264 at 1080p60 looks clean at ~12 Mbps (Discord Nitro
-            # uses ~6-8); more only adds keyframe bursts that cost loss on Wi-Fi.
-            self.target_bitrate = min(self.target_bitrate, int(os.environ.get("WIRE_NATIVE_MAX_BITRATE", 12_000_000)))
-            self.native = wire_native.NativeEncoderProcess(self.width, self.height, self.fps, self.target_bitrate, self.monitor_index).start()
-            self.encoder_used = self.native.encoder
+        if self.engine == "native" and not await self._start_native():
+            self.engine = "legacy"
+        if self.native:
             transceiver = pc.addTransceiver(wire_native.NativeH264Track(self.native), direction="sendonly")
         else:
             self.capture = LatestFrameCapture(self.width, self.height, self.fps, self.stats, self.monitor_index, self.window_name, self.window_hwnd); self.capture.start()
@@ -1417,7 +1407,39 @@ class WebRTCShare:
             self.audio_capture = SystemAudioCapture()
             pc.addTransceiver(SystemAudioTrack(self.audio_capture), direction="sendonly")
         offer = await pc.createOffer(); await pc.setLocalDescription(offer)
-        return {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type, "resolution": [self.width or 1920, self.height or 1080], "fps": self.fps, "codec": self.codec_used, "bitrate": self.target_bitrate, "system_audio": self.system_audio, "source": "window" if self.window_name else "monitor", "engine": self.engine}
+        return {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type, "resolution": [self.width, self.height], "fps": self.fps, "codec": self.codec_used, "bitrate": self.target_bitrate, "system_audio": self.system_audio, "source": "window" if self.window_name else "monitor", "engine": self.engine}
+    async def _start_native(self):
+        """Start the GPU helper; False = share with the built-in engine instead."""
+        if self.window_name or self.window_hwnd:
+            return False  # single windows are captured by the built-in engine
+        reason = wire_native.native_available()
+        if reason:
+            self.on_state(f"{reason}; using the built-in engine")
+            return False
+        # Auto shares the display at its own size and 60 fps, then follows the link.
+        width, height, fps = (0, 0, 60) if self.ladder else (self.width, self.height, self.fps)
+        # Hardware H.264 at 1080p60 looks clean at ~12 Mbps (Discord Nitro
+        # uses ~6-8); more only adds keyframe bursts that cost loss on Wi-Fi.
+        bitrate = min(self.target_bitrate, int(os.environ.get("WIRE_NATIVE_MAX_BITRATE", 12_000_000)))
+        native = wire_native.NativeEncoderProcess(width, height, fps, bitrate, self.monitor_index)
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, native.start)
+            working = await asyncio.get_running_loop().run_in_executor(None, native.wait_ready, 12)
+        except Exception as exc:
+            working, native.error = False, str(exc)
+        if not working or self.closed.is_set():
+            native.close()
+            self.on_state(f"GPU capture unavailable ({native.error or 'no picture'}); using the built-in engine")
+            return False
+        self.native, self.target_bitrate, self.fps = native, bitrate, fps
+        self.display = await asyncio.get_running_loop().run_in_executor(None, wire_native.monitor_size, self.monitor_index)
+        if self.ladder:
+            self.width, self.height = self.display or (1920, 1080)
+            self.adaptation = f"auto: {self.height}p{fps}"
+        self.codec_requested = "H264"
+        self.encoder_used = native.encoder
+        return True
+
     def _hook_keyframes(self):
         """Count PLI/FIR; the native helper answers with its 1 s GOP / forced IDR."""
         sender, original = self.sender, getattr(self.sender, "_send_keyframe", None)
@@ -1449,10 +1471,48 @@ class WebRTCShare:
         asyncio.create_task(self._apply_encoder_bitrate())
         asyncio.create_task(self._adapt_network())
 
+    def _direct_lan(self):
+        """True when both ends of the chosen route are private addresses."""
+        import ipaddress
+        try:
+            for transceiver in self.pc.getTransceivers():
+                connection = transceiver.sender.transport.transport._connection
+                for pair in connection._nominated.values():
+                    return all(item.type != "relay" and ipaddress.ip_address(item.host).is_private
+                               for item in (pair.local_candidate, pair.remote_candidate))
+        except (AttributeError, TypeError, ValueError):
+            pass
+        return False
+
+    def _set_native(self, bitrate):
+        """Move the helper to a bitrate; auto quality also picks size and fps for it."""
+        size = {}
+        label = f"{bitrate / 1e6:.1f} Mbps"
+        if self.ladder:
+            lines, fps = wire_native.auto_level(bitrate)
+            display = self.display or (1920, 1080)
+            width, height = wire_native.fit_height(self.display, lines)
+            size = {"width": width, "height": height, "fps": fps}
+            self.width, self.height, self.fps = width or display[0], height or display[1], fps
+            self.adaptation = f"auto: {self.height}p{fps}"
+            label = f"{self.height}p{fps}, {label}"
+        else:
+            self.adaptation = f"native {label}"
+        self.on_state(f"network quality adjusted to {label}")
+        return asyncio.get_running_loop().run_in_executor(None, lambda: self.native.restart(bitrate=bitrate, **size))
+
     async def _adapt_native(self):
-        """Bitrate steps for the native helper: down fast on loss, up slowly."""
+        """Bitrate (and in auto, size) steps: down fast on loss or delay, up slowly."""
+        while not self.closed.is_set() and self.pc and self.pc.connectionState != "connected":
+            await asyncio.sleep(0.1)
+        if self.closed.is_set() or not self.pc:
+            return
+        lan = self._direct_lan()
+        if self.ladder and not lan and self.native.bitrate > 4_000_000:
+            # Internet uplinks are often 5-20 Mbps: start low and climb.
+            await self._set_native(4_000_000)
+        policy = wire_native.NativeRate(self.target_bitrate, lan)
         last_lost = last_sent = None
-        bad = good = 0
         while not self.closed.is_set() and self.pc and self.native:
             await asyncio.sleep(1)
             try:
@@ -1472,19 +1532,12 @@ class WebRTCShare:
                 fraction = interval_loss(lost - last_lost, sent - last_sent, fraction_reported)
             if lost is not None: last_lost = lost
             last_sent = sent
-            current = self.native.bitrate
-            self.network = {"loss": fraction, "rtt_ms": rtt, "bitrate": current, "scale": 1.0}
-            bad = bad + 1 if fraction > 0.03 else 0
-            good = good + 1 if fraction < 0.005 else 0
-            target = None
-            if bad >= 2 and current > 1_500_000:
-                target = max(1_500_000, int(current * 0.7)); bad = 0
-            elif good >= 15 and current < self.target_bitrate:
-                target = min(self.target_bitrate, int(current * 1.25)); good = 0
+            self.network = {"loss": fraction, "rtt_ms": rtt, "bitrate": self.native.bitrate, "scale": 1.0}
+            if self.sender and not self.sender._enabled:
+                continue  # paused: nothing is being measured
+            target = policy.update(self.native.bitrate, fraction, rtt)
             if target:
-                self.native.restart(bitrate=target)
-                self.adaptation = f"native {target / 1e6:.1f} Mbps"
-                self.on_state(f"network quality adjusted to {target / 1_000_000:.1f} Mbps")
+                await self._set_native(target)
 
     async def _adapt_network(self):
         """Follow receiver reports: lower bitrate, then resolution, on a bad link."""
@@ -1623,7 +1676,7 @@ class WebRTCShare:
         if self.native:
             native = self.native.snapshot()
             result.update({"encoder": native["encoder"], "encode_fps": native["encode_fps"], "send_fps": native["encode_fps"],
-                           "capture_fps": native["encode_fps"], "native_dropped": native["dropped"]})
+                           "capture_fps": native["encode_fps"], "native_dropped": native["dropped"], "native_restarts": native["restarts"]})
             if native["error"]: result["native_error"] = native["error"]
         if self.native_viewer:
             result["viewer"] = "native"; result["viewer_frames"] = self.native_viewer.frames; result["viewer_received"] = self.native_viewer.received; result["viewer_skipped"] = self.native_viewer.skipped
@@ -1667,6 +1720,8 @@ class WebRTCShare:
 
     def set_paused(self, paused):
         if self.native and self.sender:
+            if not paused:
+                self.native.resync()
             self.sender._enabled = not paused
             return True
         if not self.capture:
@@ -1678,7 +1733,7 @@ class WebRTCShare:
         if self.native:
             self.native.close()
         if self.native_viewer:
-            wire_native.register_sink(None); self.native_viewer.close()
+            wire_native.unregister_sink(self.native_viewer); self.native_viewer.close()
         if self.capture:
             self.capture.close()
         if self.audio_capture:
@@ -1697,7 +1752,7 @@ class WebRTCShare:
                 except Exception: completed = False
             if self.capture: self.capture.close()
             if self.native: self.native.close()
-            if self.native_viewer: wire_native.register_sink(None); self.native_viewer.close()
+            if self.native_viewer: wire_native.unregister_sink(self.native_viewer); self.native_viewer.close()
             # Do not tear down an event loop while aiortc is still draining its
             # ICE/DTLS tasks. That was the source of the pending-task warnings.
             if completed and not self.loop.is_closed(): self.loop.call_soon_threadsafe(self.loop.stop)

@@ -62,6 +62,7 @@ def _tk_modules():
 from wire_voice import np  # lazy: numpy loads on first use
 import wire_voice
 import mss
+from wire_native import native_available as native_share_available
 from wire_webrtc import WebRTCShare, configure_turn, ice_configuration, network_diagnostics, probe_h264_hardware, wayland_capture_available, wayland_windows
 import wire_p2p
 
@@ -1251,6 +1252,8 @@ class Wire:
         self.history_lock = threading.Lock()
         self.peers: dict[str, Peer] = {}
         self.room: Optional[str] = None
+        # `accept <user>` / `open <user>`: switch the room to that person once connected.
+        self.focus_on_connect: Optional[str] = None
         self.listener: Optional[socket.socket] = None
         self.server: Optional[socket.socket] = None
         self.server_lock = threading.Lock()
@@ -1441,9 +1444,10 @@ class Wire:
         for share_id, media in self.webrtc_shares.items():
             stats = media.snapshot()
             bitrate = (stats.get("bitrate_bytes", 0) * 8 / max(1, stats["seconds"]) / 1_000_000)
-            backend = media.capture.backend if media.capture else "waiting"
+            backend = ("native" if media.native or media.native_viewer
+                       else media.capture.backend if media.capture else "waiting")
             line = (f"share {share_id[:6]}: {stats['state']}; "
-                    f"{backend}; codec {media.codec_used}/{media.encoder_used}; target {media.target_bitrate / 1_000_000:.1f} Mbps; "
+                    f"{backend}; codec {media.codec_used}/{stats.get('encoder') or media.encoder_used}; target {media.target_bitrate / 1_000_000:.1f} Mbps; "
                     f"capture {stats['capture_fps']:.1f} fps ({stats['capture_ms']:.1f} ms); "
                     f"encode {stats['send_fps']:.1f} fps ({stats['encode_ms']:.1f} ms); "
                     f"receive {stats['receive_fps']:.1f} fps; {bitrate:.2f} Mbps")
@@ -1461,11 +1465,11 @@ class Wire:
             if "latency_ms" in stats:
                 line += f"; latency ~{stats['latency_ms']} ms"
             if media.system_audio or stats.get("audio_frames"):
-                line += f"; audio {'receiving' if stats.get('audio_frames') else 'sending' if media.capture else 'waiting'}"
+                line += f"; audio {'receiving' if stats.get('audio_frames') else 'sending' if media.capture or media.native else 'waiting'}"
             say(line)
 
     def pause_screen_share(self, paused: bool) -> None:
-        senders = [media for media in self.webrtc_shares.values() if media.capture]
+        senders = [media for media in self.webrtc_shares.values() if media.capture or media.native]
         if not senders:
             raise ValueError("you are not sharing a screen")
         for media in senders:
@@ -2560,11 +2564,16 @@ class Wire:
 
     def start_share(self, peer: Peer, options: Optional[dict] = None) -> None:
         options = options or {}
-        native = (options.get("engine") or self.settings.get("stream_engine", "legacy")) == "native"
-        if not native and os.name != "nt" and os.environ.get("WAYLAND_DISPLAY") and not wayland_capture_available():
-            raise ValueError("Wayland screen sharing needs wf-recorder (wlroots/Hyprland/Sway); install it and try again")
         if any(share_id in self.webrtc_shares for share_id in self.outgoing_shares):
             raise ValueError("you are already sharing a screen")
+        # The GPU (native) engine is the default. It only speaks H.264 on the GPU,
+        # so an explicit other codec or "hardware off" in /settings keeps the
+        # built-in engine, which is also the automatic fallback.
+        engine = options.get("engine") or os.environ.get("WIRE_SHARE_ENGINE") or (
+            "native" if self.settings["stream_codec"] in ("auto", "H264") and self.settings["stream_hardware"] else "legacy")
+        native = engine == "native" and native_share_available() is None
+        if not native and os.name != "nt" and os.environ.get("WAYLAND_DISPLAY") and not wayland_capture_available():
+            raise ValueError("Wayland screen sharing needs wf-recorder (wlroots/Hyprland/Sway); install it and try again")
         share_id = uuid.uuid4().hex
         resolution = options.get("res") or STREAM_RESOLUTIONS[self.settings["stream_resolution"]]
         fps = options.get("fps") or STREAM_FPS[self.settings["stream_fps"]]
@@ -2587,7 +2596,7 @@ class Wire:
             window_hwnd = None  # Linux capture looks the window up by title
         if self.settings.get("stream_source") == "window" and not window_name and "monitor" not in options:
             raise ValueError("choose an application window in /setting before sharing")
-        media = WebRTCShare(lambda _: None, lambda _: None, lambda state: say(f"screen share: {state}"), *resolution, fps, monitor, self.settings["stream_codec"], STREAM_BITRATES[self.settings["stream_bitrate"]] * 1_000_000, self.settings["stream_hardware"], quality == "auto", system_audio, window_name, window_hwnd, options.get("engine") or self.settings.get("stream_engine", "legacy"))
+        media = WebRTCShare(lambda _: None, lambda _: None, lambda state: say(f"screen share: {state}"), *resolution, fps, monitor, self.settings["stream_codec"], STREAM_BITRATES[self.settings["stream_bitrate"]] * 1_000_000, self.settings["stream_hardware"], quality == "auto", system_audio, window_name, window_hwnd, engine)
         self.webrtc_shares[share_id] = media
         self.share_peers[share_id] = peer.name
         self.outgoing_shares.add(share_id)
@@ -3162,10 +3171,14 @@ class Wire:
         if old and old.sock:
             old.sock.close()
         self.peers[peer.name.lower()] = peer
-        if self.room is None:
+        if self.room is None or self.focus_on_connect == peer.name.lower():
             self.room = peer.name.lower()
+            self.focus_on_connect = None
         say(f"connected: {peer.name}  fingerprint: {fingerprint(peer.public_key)}")
-        say(f"room open: {peer.name} (type normally; /help for commands)")
+        if self.room == peer.name.lower():
+            say(f"room open: {peer.name} (type normally; /help for commands)")
+        else:
+            say(f"room ready: {peer.name} (/open {peer.name} to switch to it)")
         self.show_history(peer.name)
         restart_blank_prompt_after_background_output()
         redraw_prompt()
@@ -4145,7 +4158,7 @@ HELP_SECTIONS = [
         ("/share pause|resume", "Freeze or continue your outgoing picture."),
         ("/share stats", "fps, encoder, bitrate, loss and latency."),
         ("/share (both ways)", "Both people can share at once; each sees the other in its own window."),
-        ("/share --engine native", "GPU capture+encode (FFmpeg ddagrab / gpu-screen-recorder)."),
+        ("/share --engine legacy", "Use the built-in engine instead of the GPU one (default: native)."),
         ("/share stop", "End the share (/share close works too)."),
     ]),
     ("GROUPS", [
@@ -4198,24 +4211,25 @@ HELP_DETAILS = {
   /share --monitor 2             share display 2
   /share --audio                 send system sound with the picture
   /share --no-audio              leave system sound out
-  /share --engine native         zero-copy GPU capture+encode (FFmpeg ddagrab on Windows,
-                                 gpu-screen-recorder on Linux); viewer decodes in mpv/ffplay
+  /share --engine native         the default: GPU capture+encode (FFmpeg on Windows,
+                                 gpu-screen-recorder on Linux), shown in mpv/ffplay
+  /share --engine legacy         the built-in engine; also used by itself when the
+                                 GPU engine can't run, and for single windows
   /share stats                   capture/encode fps, encoder, bitrate, loss, RTT, latency
   /share pause | resume | stop
 Both people in a room can share at the same time (e.g. both playing games): each
 share gets its own window, and /share stop ends only your own share.
 
 Options can be combined: /share --window 2 --fps 60 --audio
-Automatic quality probes the link and encoder at the start (bandwidth,
-hardware vs CPU encoder) and picks from 1440p60, 1080p60, 1080p30, 900p30,
-720p30, 540p30; it steps down on sustained loss, delay or encoder overrun and
-back up after a stable period. /share stats shows the level, e.g. auto: 1080p60.
-It follows the "auto" share profile in /settings.
-The GPU encoder (NVENC, AMF, Quick Sync or VAAPI) is used when it works,
-otherwise x264. On a weak connection the bitrate drops first, then the
-resolution, so the picture gets softer instead of freezing.
+Automatic quality starts at your display's own size and 60 fps. On loss or
+growing delay the bitrate drops, then the size (1080p60, 720p60, 540p30), and
+both climb back once the link is clean. /share stats shows the level, e.g.
+auto: 1080p60. It follows the "auto" share profile in /settings.
+The built-in engine picks its own steps the same way and uses NVENC, AMF,
+Quick Sync or VAAPI when they work, otherwise x264.
+In the viewer window: f = fullscreen, q = close.
 System audio: Windows WASAPI loopback; Linux records the default output's
-monitor through PipeWire or PulseAudio. Wayland needs wf-recorder.""",
+monitor through PipeWire or PulseAudio. On Wayland the built-in engine needs wf-recorder.""",
     "send": """/send <path> - send an image, video, file or folder
 
   /send ~/Pictures/cat.png       images go through the image flow
@@ -4630,6 +4644,7 @@ def main() -> None:
                         raise ValueError("use: open <username>")
                     if app.is_blocked(argument):
                         raise ValueError("unblock that user before opening a room")
+                    app.focus_on_connect = argument.lower()
                     app.server_send({"type": "open", "to": argument})
                 elif command == "accept":
                     if app.is_blocked(argument):
@@ -4637,6 +4652,7 @@ def main() -> None:
                     public = app.requests.get(argument.lower())
                     if not public:
                         raise ValueError("no pending request from that user")
+                    app.focus_on_connect = argument.lower()
                     app.server_send({"type": "accept", "from": argument})
                 elif command == "listen":
                     app.listen(int(argument or PORT))

@@ -210,5 +210,48 @@ class VoiceMeshTests(unittest.TestCase):
         self.assertIn("/open bob", said.call_args[0][0])
 
 
+class PhoneRunRegressionTests(unittest.TestCase):
+    """Found by the phone + mobile-data run (job 11)."""
+
+    def _app(self):
+        app = wire.Wire.__new__(wire.Wire)
+        app.peers, app.room, app.focus_on_connect = {}, None, None
+        app.show_history = lambda name: None
+        return app
+
+    def _peer(self, name):
+        return SimpleNamespace(name=name, sock=None, public_key=b"k" * 32, reader=True)
+
+    def test_accept_switches_room_even_when_another_is_open(self):
+        app = self._app()
+        with mock.patch.object(wire, "say"), mock.patch.object(wire, "redraw_prompt"), \
+             mock.patch.object(wire, "restart_blank_prompt_after_background_output"), \
+             mock.patch.object(wire, "fingerprint", lambda k: "fp"):
+            app.attach(self._peer("alice"))
+            self.assertEqual(app.room, "alice")
+            app.focus_on_connect = "bob"  # what `accept bob` / `open bob` sets
+            app.attach(self._peer("bob"))
+            self.assertEqual(app.room, "bob")
+            app.attach(self._peer("carol"))  # nobody asked: keep the current room
+            self.assertEqual(app.room, "bob")
+
+    def test_can_share_while_watching_their_share(self):
+        app = self._app()
+        app.webrtc_shares = {"a" * 32: object()}
+        app.outgoing_shares = set()  # the one in webrtc_shares is theirs, we only watch it
+        started = []
+        with mock.patch.object(wire, "wayland_capture_available", lambda: True):
+            try:
+                app.start_share(SimpleNamespace(name="bob"), {"res": (1280, 720), "fps": 30})
+            except ValueError as exc:
+                self.assertNotIn("already sharing", str(exc))
+            except Exception:
+                started.append(True)  # got past the guard into the real share setup
+        app.outgoing_shares = {"a" * 32}
+        with mock.patch.object(wire, "wayland_capture_available", lambda: True):
+            with self.assertRaisesRegex(ValueError, "already sharing"):
+                app.start_share(SimpleNamespace(name="bob"), {"res": (1280, 720), "fps": 30})
+
+
 if __name__ == "__main__":
     unittest.main()
