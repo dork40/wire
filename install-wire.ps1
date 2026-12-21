@@ -17,6 +17,24 @@ if (-not (Get-Command py -ErrorAction SilentlyContinue)) {
     }
 }
 
+# Screen sharing's default (native) engine captures and encodes on the GPU with
+# FFmpeg and shows shares in mpv (GPU decode, lowest delay). Both are optional:
+# without them wire falls back to its built-in engine and viewer.
+if (Get-Command winget -ErrorAction SilentlyContinue) {
+    $ffmpeg = (Get-Command ffmpeg -ErrorAction SilentlyContinue) -or
+        (Test-Path (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\ffmpeg.exe')) -or
+        (Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages') -Filter 'Gyan.FFmpeg*' -ErrorAction SilentlyContinue)
+    if (-not $ffmpeg) {
+        Write-Host 'Installing FFmpeg (GPU screen sharing) with winget...'
+        winget install -e --id Gyan.FFmpeg --accept-source-agreements --accept-package-agreements | Out-Null
+    }
+    $mpv = (Get-Command mpv -ErrorAction SilentlyContinue) -or (Test-Path (Join-Path $env:ProgramFiles 'MPV Player\mpv.exe'))
+    if (-not $mpv) {
+        Write-Host 'Installing mpv (low-latency share viewer) with winget...'
+        winget install -e --id shinchiro.mpv --accept-source-agreements --accept-package-agreements | Out-Null
+    }
+}
+
 # A running wire server would lock its files during the reinstall
 $servers = @(Get-CimInstance Win32_Process | Where-Object {
     $_.ExecutablePath -like '*pipx\venvs\wire-messenger*' -and

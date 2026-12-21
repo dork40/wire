@@ -155,9 +155,23 @@ def find_ffmpeg() -> Optional[str]:
     return None
 
 
+def find_mpv() -> Optional[str]:
+    found = shutil.which("mpv")
+    if found or os.name != "nt":
+        return found
+    # winget's shinchiro.mpv installs to Program Files without touching PATH
+    # for shells that are already open.
+    for base in (os.environ.get("ProgramFiles", r"C:\Program Files"), os.environ.get("LOCALAPPDATA", "")):
+        for sub in ("MPV Player", "mpv", os.path.join("Programs", "mpv")):
+            path = os.path.join(base, sub, "mpv.exe")
+            if base and os.path.exists(path):
+                return path
+    return None
+
+
 def find_player() -> Optional[list[str]]:
     """A native low-latency H.264 player reading raw Annex-B from stdin."""
-    mpv = shutil.which("mpv")
+    mpv = find_mpv()
     if mpv:
         return [mpv, "--no-config", "--profile=low-latency", "--untimed", "--no-cache",
                 "--demuxer-lavf-format=h264", "--demuxer-lavf-o-add=fflags=+nobuffer",
