@@ -2669,6 +2669,10 @@ class Wire:
         if offer.get("engine") == "native" and os.environ.get("WIRE_SHARE_VIEWER", "auto") != "python":
             try: media.start_native_viewer(f"Wire screen share - {peer.name}")
             except Exception as exc: say(f"native viewer unavailable ({exc}); using the built-in viewer")
+        if not media.native_viewer:
+            # The first frame used to import numpy on the WebRTC event loop,
+            # which stalled the stream while the DLLs loaded.
+            np.ndarray
         try:
             answer = media.call(media.answer(offer)).result(timeout=35)
             # Relay the answer end-to-end so the deployed directory never sees SDP
@@ -4323,6 +4327,11 @@ def main() -> None:
         print(render_help(" ".join(sys.argv[2:])))
         return
     enable_terminal_color()
+    if os.name == "nt" and not sys.stdin.isatty():
+        # With a piped stdin, Windows blocks numpy's DLL start-up for as long as
+        # the main thread waits in input(): a viewed share froze on its first
+        # frame until the next command arrived. Load it before reading input.
+        np.ndarray
     if local_directory_requested():
         ensure_local_directory()
     app = Wire()
