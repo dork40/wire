@@ -170,7 +170,7 @@ class EngineChoiceTests(unittest.TestCase):
         class Share(FakeShare):
             def __init__(self, *args, **kwargs):
                 super().__init__()
-                seen.append(args[-1])
+                seen.append(args[-2])  # engine is second-to-last; maximum is last
         app = wire.Wire()
         app.settings.update({"stream_codec": "auto", "stream_hardware": True, "stream_source": "monitor", **(settings or {})})
         with mock.patch.object(wire, "WebRTCShare", Share), mock.patch.object(wire, "say"), \
