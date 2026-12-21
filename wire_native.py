@@ -194,10 +194,23 @@ def windows_encoders(ffmpeg: str) -> list[str]:
 
 
 def windows_command(ffmpeg: str, encoder: str, monitor: int, width: int, height: int,
-                    fps: int, bitrate: int, scale: bool = True) -> list[str]:
-    """FFmpeg ddagrab -> GPU H.264 encoder; frames never leave the GPU."""
+                    fps: int, bitrate: int, scale="gpu") -> list[str]:
+    """FFmpeg ddagrab -> GPU H.264 encoder; frames never leave the GPU.
+
+    scale: "gpu" (scale_d3d11), "none" (encode at the monitor's resolution, still
+    zero-copy) or "cpu" (download + swscale). Some driver/FFmpeg combinations
+    cannot create the scale_d3d11 output texture (seen with FFmpeg 8.1 on an RTX
+    4080: "Could not create the texture (80070057)"), so the encoder process
+    falls back through WINDOWS_SCALE_FALLBACK when FFmpeg exits without a frame.
+    """
+    if scale is True:
+        scale = "gpu"
+    elif scale is False:
+        scale = "none"
     graph = f"ddagrab=output_idx={max(0, monitor - 1)}:framerate={fps}:draw_mouse=1"
-    if encoder in ("h264_nvenc", "h264_amf") and scale:
+    if encoder in ("h264_nvenc", "h264_amf") and scale == "cpu":
+        graph += f",hwdownload,format=bgra,scale={width or -2}:{height or -2},format=nv12"
+    if encoder in ("h264_nvenc", "h264_amf") and scale == "gpu":
         # Scale and convert BGRA->NV12 on the GPU; the encoder reads the D3D11
         # texture directly (format is required or the filter cannot configure).
         graph += f",scale_d3d11=width={width or 'iw'}:height={height or 'ih'}:format=nv12"
@@ -244,6 +257,9 @@ def linux_command(monitor: int, width: int, height: int, fps: int, bitrate: int,
     return command + ["-o", "/dev/stdout"]
 
 
+WINDOWS_SCALE_FALLBACK = ("gpu", "none", "cpu")
+
+
 def native_available() -> Optional[str]:
     """Return why the native engine cannot run, or None when it can."""
     if os.name == "nt":
@@ -265,6 +281,7 @@ class NativeEncoderProcess:
         self.closed = threading.Event()
         self.override = command
         self.lock = threading.Lock()
+        self.scale_mode = 0  # index into WINDOWS_SCALE_FALLBACK
 
     def command(self) -> list[str]:
         if self.override:
@@ -275,7 +292,8 @@ class NativeEncoderProcess:
                 raise RuntimeError("FFmpeg not found")
             encoders = windows_encoders(ffmpeg)
             self.encoder = encoders[0] if encoders else "libx264"
-            return windows_command(ffmpeg, self.encoder, self.monitor, self.width, self.height, self.fps, self.bitrate)
+            return windows_command(ffmpeg, self.encoder, self.monitor, self.width, self.height, self.fps, self.bitrate,
+                                   scale=WINDOWS_SCALE_FALLBACK[self.scale_mode])
         self.encoder = "gpu-screen-recorder (vaapi)"
         return linux_command(self.monitor, self.width, self.height, self.fps, self.bitrate)
 
@@ -309,15 +327,27 @@ class NativeEncoderProcess:
     def _read(self, process):
         parser = AccessUnitParser()
         waiting_for_key = False
+        got_frame = False
         read = getattr(process.stdout, "read1", process.stdout.read)
         while not self.closed.is_set():
             chunk = read(1 << 16)
             if not chunk:
+                if (not got_frame and not self.override and os.name == "nt" and process is self.process
+                        and self.scale_mode + 1 < len(WINDOWS_SCALE_FALLBACK)):
+                    # FFmpeg died before the first frame (filter graph failed):
+                    # retry with the next scaling path instead of a frozen share.
+                    try: process.wait(2)
+                    except subprocess.TimeoutExpired: pass
+                    self.scale_mode += 1
+                    with self.lock:
+                        if process is self.process and not self.closed.is_set():
+                            self.start()
                 break
             now = time.monotonic()
             for unit, key in parser.feed(chunk):
                 if process is not self.process:
                     return
+                got_frame = True
                 self.frames += 1
                 self.bytes += len(unit)
                 if waiting_for_key and not key:
@@ -341,8 +371,11 @@ class NativeEncoderProcess:
 
     def snapshot(self) -> dict:
         elapsed = max(time.monotonic() - self.started_at, 1e-6)
+        encoder = self.encoder
+        if os.name == "nt" and not self.override and self.scale_mode:
+            encoder += f" (scale {WINDOWS_SCALE_FALLBACK[self.scale_mode]})"
         return {"encode_fps": round(self.frames / elapsed, 1), "bitrate_out": round(self.bytes * 8 / elapsed),
-                "dropped": self.dropped, "encoder": self.encoder, "error": self.error}
+                "dropped": self.dropped, "encoder": encoder, "error": self.error}
 
     def reset_stats(self):
         self.frames = self.bytes = self.dropped = 0
