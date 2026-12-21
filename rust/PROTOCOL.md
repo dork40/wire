@@ -47,7 +47,11 @@ An account has an X25519 key pair (`public`), an Ed25519 key pair (`sign_public`
   some rare characters. The Rust client creates ASCII names only and accepts others when reading.
 - `secret = scrypt(password utf-8, salt, n, r, p, dkLen=32)`. The salt is 16 random bytes for new accounts.
   - `kdf` present: `n` in 2^14..2^17, `r` = 8, `p` 1..5. Anything else is refused. New accounts: 2^14, 8, 5.
+    **NOTE** Python bug: 2^15 and up pass this check but `hashlib.scrypt` then fails with "memory limit exceeded"
+    because `maxmem` is left at 32 MiB. Only 2^14 works in practice, so never create anything else.
   - `kdf` missing or not an object: 2^14, 8, 1 (old accounts).
+- **NOTE** Fernet tokens never expire here. Some Fernet libraries refuse tokens dated in the future even without
+  an expiry; the client must ignore the date, or a clock that was set back looks like a wrong password.
 - `fernet_key = urlsafe_b64(secret)`: HMAC-SHA256 key = first 16 bytes, AES-128-CBC key = last 16 bytes.
 
 `fingerprint(public)` = SHA-256 of the 32 bytes, upper-case hex, groups of 4 separated by spaces.

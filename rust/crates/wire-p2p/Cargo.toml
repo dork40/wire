@@ -1,0 +1,15 @@
+[package]
+name = "wire-p2p"
+description = "WebRTC data channel transport for Wire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+wire-core.workspace = true

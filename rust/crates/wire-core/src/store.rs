@@ -1,0 +1,349 @@
+//! The files in Wire's data folder, byte-compatible with the Python client.
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::crypto::{self, Key, Vault, b64};
+use crate::identity::Account;
+use crate::{Error, Result};
+
+const MAX_HISTORY: usize = 500;
+
+pub struct DataDir(PathBuf);
+
+impl DataDir {
+    pub fn new(path: impl Into<PathBuf>) -> DataDir {
+        DataDir(path.into())
+    }
+
+    /// Where the Python client keeps its data on this system.
+    pub fn default_path() -> Result<PathBuf> {
+        let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+        let path = if cfg!(windows) {
+            var("LOCALAPPDATA").map(|dir| dir.join("Wire"))
+        } else {
+            var("XDG_DATA_HOME").or_else(|| Some(var("HOME")?.join(".local/share"))).map(|dir| dir.join("wire"))
+        };
+        path.ok_or(Error::Invalid("no home folder is set"))
+    }
+
+    pub fn accounts(&self) -> Result<BTreeMap<String, Account>> {
+        self.read_json("users.json").map(Option::unwrap_or_default)
+    }
+
+    pub fn save_account(&self, account: &Account) -> Result<()> {
+        // Work on raw JSON: entries this version cannot parse must survive.
+        let mut users: Map<String, Value> = self.read_json("users.json")?.unwrap_or_default();
+        users.insert(account.name.to_lowercase(), serde_json::to_value(account)?);
+        write_private(&self.0.join("users.json"), &serde_json::to_vec_pretty(&users)?)
+    }
+
+    pub fn server(&self) -> Result<Option<(String, u16)>> {
+        #[derive(Deserialize)]
+        struct Server {
+            host: String,
+            port: u16,
+        }
+        Ok(self.read_json("server.json")?.map(|server: Server| (server.host, server.port)))
+    }
+
+    pub fn save_server(&self, mode: &str, host: &str, port: u16) -> Result<()> {
+        let value = json!({"mode": mode, "host": host, "port": port});
+        write_private(&self.0.join("server.json"), value.to_string().as_bytes())
+    }
+
+    /// Trust on first use for the directory's Ed25519 key.
+    pub fn pin_directory(&self, host: &str, port: u16, key: &Key) -> Result<()> {
+        let mut pins: BTreeMap<String, String> = self.read_json("directory-keys.json")?.unwrap_or_default();
+        let endpoint = format!("{}:{port}", host.to_lowercase());
+        match pins.get(&endpoint) {
+            Some(known) if *known == b64(key) => Ok(()),
+            Some(_) => Err(Error::DirectoryChanged),
+            None => {
+                pins.insert(endpoint, b64(key));
+                write_private(&self.0.join("directory-keys.json"), &serde_json::to_vec_pretty(&pins)?)
+            }
+        }
+    }
+
+    pub fn contacts(&self, me: &str, vault: &Vault) -> Result<Contacts> {
+        let path = self.contacts_path(me);
+        match read_optional(&path)? {
+            None => Ok(Contacts::default()),
+            Some(token) => decrypt(vault, &token).ok_or_else(|| Error::Damaged(path.display().to_string())),
+        }
+    }
+
+    pub fn save_contacts(&self, me: &str, vault: &Vault, contacts: &Contacts) -> Result<()> {
+        write_private(&self.contacts_path(me), vault.seal(&contacts.to_bytes()).as_bytes())
+    }
+
+    pub fn history(&self, me: &str, peer: &str, vault: &Vault) -> Result<History> {
+        let path = self.0.join("history").join(history_file_name(me, peer));
+        let records = match read_optional(&path)? {
+            None => Vec::new(),
+            Some(token) => decrypt(vault, &token).ok_or_else(|| Error::Damaged(path.display().to_string()))?,
+        };
+        Ok(History { path, vault: vault.clone(), records })
+    }
+
+    fn contacts_path(&self, me: &str) -> PathBuf {
+        self.0.join("contacts").join(format!("{}.wire", me.to_lowercase()))
+    }
+
+    fn read_json<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
+        let path = self.0.join(name);
+        let Some(text) = read_optional(&path)? else { return Ok(None) };
+        serde_json::from_str(&text).map(Some).map_err(|_| Error::Damaged(path.display().to_string()))
+    }
+}
+
+fn decrypt<T: serde::de::DeserializeOwned>(vault: &Vault, token: &str) -> Option<T> {
+    serde_json::from_slice(&vault.open(token.trim()).ok()?).ok()
+}
+
+pub fn history_file_name(me: &str, peer: &str) -> String {
+    format!("{}--{}.wire", me.to_lowercase(), peer.to_lowercase())
+}
+
+fn read_optional(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Owner-only, and never half written: a new file replaces the old one.
+fn write_private(target: &Path, data: &[u8]) -> Result<()> {
+    let folder = target.parent().ok_or(Error::Invalid("invalid data path"))?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        builder.mode(0o700);
+        options.mode(0o600);
+    }
+    builder.create(folder)?;
+    let temporary = folder.join(format!(".{}.tmp", hex::encode(crypto::random::<16>()?)));
+    let written = options.open(&temporary).and_then(|mut file| {
+        file.write_all(data)?;
+        file.sync_all()?;
+        fs::rename(&temporary, target)
+    });
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    Ok(written?)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Contacts {
+    #[serde(default)]
+    friends: Vec<String>,
+    #[serde(default)]
+    blocked: Vec<String>,
+    #[serde(default)]
+    identities: BTreeMap<String, StoredIdentity>,
+    #[serde(flatten)]
+    other: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredIdentity {
+    public: String,
+    sign_public: String,
+}
+
+impl Contacts {
+    /// Trust on first use. `true` means the identity is new and has to be saved.
+    pub fn trust(&mut self, name: &str, public: &Key, sign_public: &Key) -> Result<bool> {
+        let seen = StoredIdentity { public: b64(public), sign_public: b64(sign_public) };
+        match self.identities.get(&name.to_lowercase()) {
+            Some(known) if *known == seen => Ok(false),
+            Some(_) => Err(Error::IdentityChanged(name.to_owned())),
+            None => {
+                self.identities.insert(name.to_lowercase(), seen);
+                Ok(true)
+            }
+        }
+    }
+
+    pub fn is_blocked(&self, name: &str) -> bool {
+        self.blocked.iter().any(|blocked| blocked.to_lowercase() == name.to_lowercase())
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("contacts always serialize")
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+/// One line of history. `id` must stay the first field: the Python client finds records
+/// by the byte prefix `{"id":"..."`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Record {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub at: String,
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub reply_to: Option<String>,
+    #[serde(default)]
+    pub reactions: Vec<Value>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub edited: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deleted: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub delivered: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub read: bool,
+    #[serde(flatten)]
+    other: Map<String, Value>,
+}
+
+impl Record {
+    pub fn new(id: String, from: &str, text: &str, reply_to: Option<String>) -> Record {
+        Record {
+            id,
+            at: jiff::Zoned::now().strftime("%Y-%m-%d %H:%M").to_string(),
+            from: from.to_owned(),
+            text: text.to_owned(),
+            reply_to,
+            reactions: Vec::new(),
+            edited: false,
+            deleted: false,
+            delivered: false,
+            read: false,
+            other: Map::new(),
+        }
+    }
+}
+
+pub fn encode_records(records: &[Record]) -> Vec<u8> {
+    serde_json::to_vec(records).expect("records always serialize")
+}
+
+/// The saved conversation with one person or group.
+pub struct History {
+    path: PathBuf,
+    vault: Vault,
+    records: Vec<Record>,
+}
+
+impl History {
+    pub fn records(&self) -> &[Record] {
+        &self.records
+    }
+
+    pub fn add(&mut self, record: Record) -> Result<()> {
+        self.records.push(record);
+        let extra = self.records.len().saturating_sub(MAX_HISTORY);
+        self.records.drain(..extra);
+        self.save()
+    }
+
+    /// Runs `change` on the record with this id and saves if it returns true.
+    pub fn update(&mut self, id: &str, change: impl FnOnce(&mut Record) -> bool) -> Result<bool> {
+        let changed = self.records.iter_mut().find(|record| record.id == id).is_some_and(change);
+        if changed {
+            self.save()?;
+        }
+        Ok(changed)
+    }
+
+    fn save(&self) -> Result<()> {
+        write_private(&self.path, self.vault.seal(&encode_records(&self.records)).as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup() -> (tempfile::TempDir, DataDir, Vault) {
+        let folder = tempfile::tempdir().unwrap();
+        let data = DataDir::new(folder.path().join("wire"));
+        (folder, data, Vault::new(&[1; 32]))
+    }
+
+    #[test]
+    fn history_keeps_the_last_500_and_puts_the_id_first() {
+        let (_folder, data, vault) = setup();
+        let mut history = data.history("Me", "Bob", &vault).unwrap();
+        history.records = (0..499).map(|i| Record::new(format!("{i:032}"), "Me", "x", None)).collect();
+        for i in 499..502 {
+            history.add(Record::new(format!("{i:032}"), "Me", "x", None)).unwrap();
+        }
+        let again = data.history("me", "bob", &vault).unwrap();
+        assert_eq!(again.records().len(), 500);
+        assert_eq!(again.records()[0].id, format!("{:032}", 2));
+        assert!(encode_records(again.records()).starts_with(br#"[{"id":""#));
+    }
+
+    #[test]
+    fn unreadable_files_are_reported_and_never_replaced() {
+        let (folder, data, vault) = setup();
+        data.history("me", "bob", &vault).unwrap().add(Record::new("1".repeat(32), "me", "keep", None)).unwrap();
+        let mut contacts = Contacts::default();
+        contacts.trust("bob", &[1; 32], &[2; 32]).unwrap();
+        data.save_contacts("me", &vault, &contacts).unwrap();
+        let other = Vault::new(&[2; 32]);
+        assert!(matches!(data.history("me", "bob", &other), Err(Error::Damaged(_))));
+        assert!(matches!(data.contacts("me", &other), Err(Error::Damaged(_))));
+        assert_eq!(data.history("me", "bob", &vault).unwrap().records()[0].text, "keep");
+        fs::write(folder.path().join("wire/users.json"), "{ broken").unwrap();
+        let (account, _) = Account::create("carol", "pw").unwrap();
+        assert!(matches!(data.save_account(&account), Err(Error::Damaged(_))));
+    }
+
+    #[test]
+    fn changed_keys_are_refused() {
+        let (_folder, data, _) = setup();
+        data.pin_directory("Host", 1, &[1; 32]).unwrap();
+        data.pin_directory("host", 1, &[1; 32]).unwrap();
+        data.pin_directory("host", 2, &[2; 32]).unwrap();
+        assert!(matches!(data.pin_directory("host", 1, &[2; 32]), Err(Error::DirectoryChanged)));
+        let mut contacts = Contacts::default();
+        assert!(contacts.trust("Bob", &[1; 32], &[2; 32]).unwrap());
+        assert!(!contacts.trust("bob", &[1; 32], &[2; 32]).unwrap());
+        assert!(contacts.trust("bob", &[1; 32], &[3; 32]).is_err());
+    }
+
+    #[test]
+    fn saving_one_account_keeps_the_others_as_they_were() {
+        let (folder, data, _) = setup();
+        fs::create_dir_all(folder.path().join("wire")).unwrap();
+        fs::write(folder.path().join("wire/users.json"), r#"{"future": {"format": 9}}"#).unwrap();
+        data.save_account(&Account::create("Carol", "pw").unwrap().0).unwrap();
+        let users: Value = data.read_json("users.json").unwrap().unwrap();
+        assert_eq!(users["future"]["format"], 9);
+        assert_eq!(users["carol"]["name"], "Carol");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let (folder, data, _) = setup();
+        data.save_server("private", "h", 5).unwrap();
+        let mode = |path: &str| fs::metadata(folder.path().join(path)).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode("wire"), mode("wire/server.json")), (0o700, 0o600));
+        assert_eq!(data.server().unwrap(), Some(("h".into(), 5)));
+    }
+}

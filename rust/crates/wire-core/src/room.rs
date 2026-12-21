@@ -1,0 +1,271 @@
+//! What happens inside an open room, without any I/O except the history file.
+use serde_json::{Value, json};
+
+use crate::frame::Frame;
+use crate::session::{Kind, Opened, Session};
+use crate::store::{History, Record};
+use crate::{MAX_MESSAGE_CHARS, Result, new_id, valid_id};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RoomEvent {
+    Message {
+        id: String,
+        text: String,
+        reply_to: Option<String>,
+    },
+    Edited {
+        id: String,
+        text: String,
+    },
+    Deleted {
+        id: String,
+    },
+    Reacted {
+        id: String,
+        reaction: String,
+    },
+    /// The peer has shown our message.
+    Read {
+        id: String,
+    },
+    Typing,
+    /// The peer tried something this client cannot do yet; it was declined.
+    Declined(&'static str),
+}
+
+/// Result of one incoming frame.
+#[derive(Default)]
+pub struct Received {
+    pub event: Option<RoomEvent>,
+    /// Bytes to send back, already encrypted and framed.
+    pub reply: Option<Vec<u8>>,
+}
+
+pub struct Room {
+    me: String,
+    session: Session,
+    history: History,
+}
+
+impl Room {
+    pub fn new(me: &str, session: Session, history: History) -> Room {
+        Room { me: me.to_owned(), session, history }
+    }
+
+    pub fn peer_name(&self) -> &str {
+        self.session.peer_name()
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    pub fn history(&self) -> &[Record] {
+        self.history.records()
+    }
+
+    /// Encrypts and records a message. Returns its id and the bytes to send.
+    pub fn send(&mut self, text: &str, reply_to: Option<&str>) -> Result<(String, Vec<u8>)> {
+        let id = new_id()?;
+        let wire = self.session.seal_message(text, &id, reply_to)?;
+        self.history.add(Record::new(id.clone(), &self.me, text, reply_to.map(str::to_owned)))?;
+        Ok((id, wire))
+    }
+
+    /// An error means the frame was dropped (or the history could not be saved); the room stays usable.
+    pub fn receive(&mut self, frame: &Frame) -> Result<Received> {
+        let opened = self.session.open(frame)?;
+        match opened.kind {
+            Kind::Message => self.message(opened),
+            Kind::Control => self.control(&opened.json()?),
+            Kind::Image if opened.json()?["kind"] == "offer" => {
+                self.decline(Kind::Image, "decline", &opened.json()?["id"], "image")
+            }
+            Kind::Voice if opened.json()?["kind"] == "offer" => {
+                self.decline(Kind::Voice, "end", &Value::Null, "voice call")
+            }
+            _ => Ok(Received::default()),
+        }
+    }
+
+    fn message(&mut self, opened: Opened) -> Result<Received> {
+        let Ok(text) = String::from_utf8(opened.plain) else { return Ok(Received::default()) };
+        if text.chars().count() > MAX_MESSAGE_CHARS {
+            return Ok(Received::default());
+        }
+        let id = opened.id.map_or_else(new_id, Ok)?;
+        let peer = self.session.peer_name().to_owned();
+        self.history.add(Record::new(id.clone(), &peer, &text, opened.reply_to.clone()))?;
+        let reply = self.session.seal_json(Kind::Control, &json!({"kind": "message_read", "id": id}))?;
+        Ok(Received { event: Some(RoomEvent::Message { id, text, reply_to: opened.reply_to }), reply: Some(reply) })
+    }
+
+    fn control(&mut self, control: &Value) -> Result<Received> {
+        let peer = self.session.peer_name().to_owned();
+        let text = |name: &str| control[name].as_str().unwrap_or_default().to_owned();
+        let id = text("id");
+        let event = match control["kind"].as_str().unwrap_or_default() {
+            "typing" => Some(RoomEvent::Typing),
+            kind @ ("message_read" | "message_delivered") => {
+                let read = kind == "message_read";
+                let changed = self.history.update(&id, |record| {
+                    let news = record.from == self.me && (!record.delivered || (read && !record.read));
+                    if news {
+                        record.delivered = true;
+                        record.read |= read;
+                    }
+                    news
+                })?;
+                (changed && read).then_some(RoomEvent::Read { id })
+            }
+            "message_edit" if control["text"].is_string() => {
+                let text = text("text");
+                let allowed = text.chars().count() <= MAX_MESSAGE_CHARS;
+                let changed = self.history.update(&id, |record| {
+                    let own = allowed && record.from == peer;
+                    if own {
+                        record.text = text.clone();
+                        record.edited = true;
+                    }
+                    own
+                })?;
+                changed.then_some(RoomEvent::Edited { id, text })
+            }
+            "message_delete" => {
+                let changed = self.history.update(&id, |record| {
+                    let own = record.from == peer;
+                    if own {
+                        record.text.clear();
+                        record.deleted = true;
+                    }
+                    own
+                })?;
+                changed.then_some(RoomEvent::Deleted { id })
+            }
+            "message_react" => {
+                let reaction = text("reaction");
+                let changed = (1..=24).contains(&reaction.chars().count())
+                    && self.history.update(&id, |record| {
+                        let mine = format!("{peer}:");
+                        record.reactions.retain(|old| !old.as_str().is_some_and(|old| old.starts_with(&mine)));
+                        record.reactions.push(format!("{mine}{reaction}").into());
+                        true
+                    })?;
+                changed.then_some(RoomEvent::Reacted { id, reaction })
+            }
+            "file_offer" => return self.decline(Kind::Control, "file_relay_decline", &control["offer"]["id"], "file"),
+            "webrtc_offer" => return self.decline(Kind::Control, "webrtc_decline", &control["id"], "screen share"),
+            _ => None,
+        };
+        Ok(Received { event, reply: None })
+    }
+
+    fn decline(&mut self, channel: Kind, kind: &str, id: &Value, what: &'static str) -> Result<Received> {
+        let answer = match id.as_str() {
+            Some(id) if valid_id(id) => json!({"kind": kind, "id": id}),
+            _ if channel == Kind::Voice => json!({"kind": kind}),
+            _ => return Ok(Received::default()),
+        };
+        let reply = self.session.seal_json(channel, &answer)?;
+        Ok(Received { event: Some(RoomEvent::Declined(what)), reply: Some(reply) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::Vault;
+    use crate::frame::Decoder;
+    use crate::identity::Identity;
+    use crate::session::Handshake;
+    use crate::store::DataDir;
+
+    fn rooms(folder: &std::path::Path) -> (Room, Room) {
+        let (a, b) = (Identity::from_keys("alice", [1; 32], [2; 32]), Identity::from_keys("bob", [3; 32], [4; 32]));
+        let (ha, hb) = (Handshake::start(&a, 1000).unwrap(), Handshake::start(&b, 1000).unwrap());
+        let (hello_a, hello_b) = (ha.hello().clone(), hb.hello().clone());
+        let (data, vault) = (DataDir::new(folder), Vault::new(&[9; 32]));
+        (
+            Room::new(
+                "alice",
+                ha.finish(&a, &hello_b, "bob", 1000).unwrap(),
+                data.history("alice", "bob", &vault).unwrap(),
+            ),
+            Room::new(
+                "bob",
+                hb.finish(&b, &hello_a, "alice", 1000).unwrap(),
+                data.history("bob", "alice", &vault).unwrap(),
+            ),
+        )
+    }
+
+    fn deliver(to: &mut Room, wire: &[u8]) -> Received {
+        let mut decoder = Decoder::default();
+        decoder.push(wire);
+        to.receive(&decoder.next().unwrap().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_message_is_recorded_on_both_sides_and_marked_read() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut a, mut b) = rooms(folder.path());
+        let (id, wire) = a.send("hello ✓", None).unwrap();
+        let received = deliver(&mut b, &wire);
+        assert_eq!(received.event, Some(RoomEvent::Message { id: id.clone(), text: "hello ✓".into(), reply_to: None }));
+        assert_eq!(b.history()[0].from, "alice");
+        assert!(!a.history()[0].read);
+        let receipt = deliver(&mut a, &received.reply.unwrap());
+        assert_eq!(receipt.event, Some(RoomEvent::Read { id }));
+        assert!(a.history()[0].read && a.history()[0].delivered);
+    }
+
+    #[test]
+    fn only_the_author_can_edit_or_delete() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut a, mut b) = rooms(folder.path());
+        let (id, wire) = a.send("mine", None).unwrap();
+        deliver(&mut b, &wire);
+        let control = |room: &mut Room, value: Value| room.session.seal_json(Kind::Control, &value).unwrap();
+        let forged = control(&mut b, json!({"kind": "message_edit", "id": id, "text": "forged"}));
+        assert_eq!(deliver(&mut a, &forged).event, None);
+        assert_eq!(a.history()[0].text, "mine");
+        let edit = control(&mut a, json!({"kind": "message_edit", "id": id, "text": "better"}));
+        assert!(matches!(deliver(&mut b, &edit).event, Some(RoomEvent::Edited { .. })));
+        for reaction in ["+1", "ok"] {
+            let react = control(&mut a, json!({"kind": "message_react", "id": id, "reaction": reaction}));
+            deliver(&mut b, &react);
+        }
+        assert_eq!(b.history()[0].reactions, [json!("alice:ok")], "one reaction per person");
+        let delete = control(&mut a, json!({"kind": "message_delete", "id": id}));
+        deliver(&mut b, &delete);
+        assert!(b.history()[0].deleted && b.history()[0].text.is_empty());
+    }
+
+    #[test]
+    fn offers_we_cannot_handle_are_declined() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut a, mut b) = rooms(folder.path());
+        let id = "a".repeat(32);
+        for (channel, offer, answer) in [
+            (
+                Kind::Control,
+                json!({"kind": "file_offer", "offer": {"id": id}}),
+                json!({"kind": "file_relay_decline", "id": id}),
+            ),
+            (
+                Kind::Control,
+                json!({"kind": "webrtc_offer", "id": id, "offer": {}}),
+                json!({"kind": "webrtc_decline", "id": id}),
+            ),
+            (Kind::Image, json!({"kind": "offer", "id": id}), json!({"kind": "decline", "id": id})),
+            (Kind::Voice, json!({"kind": "offer", "codecs": ["opus"]}), json!({"kind": "end"})),
+        ] {
+            let wire = a.session.seal_json(channel, &offer).unwrap();
+            let received = deliver(&mut b, &wire);
+            assert!(matches!(received.event, Some(RoomEvent::Declined(_))));
+            let mut decoder = Decoder::default();
+            decoder.push(&received.reply.unwrap());
+            assert_eq!(a.session.open(&decoder.next().unwrap().unwrap()).unwrap().json().unwrap(), answer);
+        }
+    }
+}
