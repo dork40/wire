@@ -1251,6 +1251,8 @@ class Wire:
         self.history_lock = threading.Lock()
         self.peers: dict[str, Peer] = {}
         self.room: Optional[str] = None
+        # `accept <user>` / `open <user>`: switch the room to that person once connected.
+        self.focus_on_connect: Optional[str] = None
         self.listener: Optional[socket.socket] = None
         self.server: Optional[socket.socket] = None
         self.server_lock = threading.Lock()
@@ -1274,6 +1276,8 @@ class Wire:
         self.incoming_files: dict[str, dict] = {}
         self.pending_shares: dict[str, dict] = {}
         self.webrtc_shares: dict[str, WebRTCShare] = {}
+        # Shares we are WATCHING (also in webrtc_shares); our own share and a viewed one can run at once.
+        self.viewing_shares: set[str] = set()
         self.share_peers: dict[str, str] = {}
         self.share_viewers: dict[str, mp.Process] = {}
         self.share_viewer_stops: dict[str, object] = {}
@@ -2558,7 +2562,7 @@ class Wire:
         options = options or {}
         if os.name != "nt" and os.environ.get("WAYLAND_DISPLAY") and not wayland_capture_available():
             raise ValueError("Wayland screen sharing needs wf-recorder (wlroots/Hyprland/Sway); install it and try again")
-        if self.webrtc_shares:
+        if any(sid not in self.viewing_shares for sid in self.webrtc_shares):
             raise ValueError("you are already sharing a screen")
         share_id = uuid.uuid4().hex
         resolution = options.get("res") or STREAM_RESOLUTIONS[self.settings["stream_resolution"]]
@@ -2653,6 +2657,7 @@ class Wire:
             say(f"screen share: {status}")
             if status in ("closed", "failed", "stream ended"): stream_ended.set()
         media = WebRTCShare(lambda _: None, on_frame, on_state, *(offer.get("resolution") or [1280, 720]), int(offer.get("fps", 30)), codec=offer.get("codec", "auto"))
+        self.viewing_shares.add(share_id)
         self.webrtc_shares[share_id] = media
         self.share_peers[share_id] = peer.name
         try:
@@ -2673,6 +2678,7 @@ class Wire:
             say(f"screen share failed: {exc}")
             report_background_failure("screen share", exc)
         finally:
+            self.viewing_shares.discard(share_id)
             self.share_viewers.pop(share_id, None)
             self.share_viewer_stops.pop(share_id, None)
             self.share_peers.pop(share_id, None)
@@ -3152,10 +3158,14 @@ class Wire:
         if old and old.sock:
             old.sock.close()
         self.peers[peer.name.lower()] = peer
-        if self.room is None:
+        if self.room is None or self.focus_on_connect == peer.name.lower():
             self.room = peer.name.lower()
+            self.focus_on_connect = None
         say(f"connected: {peer.name}  fingerprint: {fingerprint(peer.public_key)}")
-        say(f"room open: {peer.name} (type normally; /help for commands)")
+        if self.room == peer.name.lower():
+            say(f"room open: {peer.name} (type normally; /help for commands)")
+        else:
+            say(f"room ready: {peer.name} (/open {peer.name} to switch to it)")
         self.show_history(peer.name)
         restart_blank_prompt_after_background_output()
         redraw_prompt()
@@ -4609,6 +4619,7 @@ def main() -> None:
                         raise ValueError("use: open <username>")
                     if app.is_blocked(argument):
                         raise ValueError("unblock that user before opening a room")
+                    app.focus_on_connect = argument.lower()
                     app.server_send({"type": "open", "to": argument})
                 elif command == "accept":
                     if app.is_blocked(argument):
@@ -4616,6 +4627,7 @@ def main() -> None:
                     public = app.requests.get(argument.lower())
                     if not public:
                         raise ValueError("no pending request from that user")
+                    app.focus_on_connect = argument.lower()
                     app.server_send({"type": "accept", "from": argument})
                 elif command == "listen":
                     app.listen(int(argument or PORT))
