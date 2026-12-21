@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import queue
+import shlex
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,7 @@ from fractions import Fraction
 from typing import Iterable, Iterator, Optional
 
 NAL_SLICE, NAL_IDR, NAL_SEI, NAL_SPS, NAL_PPS, NAL_AUD = 1, 5, 6, 7, 8, 9
+TUNE = os.environ.get("WIRE_TUNE", "hist,jit,pace,key,play").split(",")
 START = b"\x00\x00\x00\x01"
 VIDEO_CLOCK = 90_000
 
@@ -232,7 +234,7 @@ def windows_command(ffmpeg: str, encoder: str, monitor: int, width: int, height:
         graph += f",scale_d3d11=width={width or 'iw'}:height={height or 'ih'}:format=nv12"
     kbps = max(300, bitrate // 1000)
     common = ["-b:v", f"{kbps}k", "-maxrate", f"{kbps}k", "-bufsize", f"{max(kbps // 4, 200)}k",
-              "-g", str(fps), "-bf", "0"]
+              "-g", str(max(1, int(fps * float(os.environ.get("WIRE_GOP", "1"))))), "-bf", "0"]
     if encoder == "h264_nvenc":
         codec = ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-rc", "cbr", "-zerolatency", "1",
                  "-delay", "0", "-forced-idr", "1", "-profile:v", "high"]
@@ -261,6 +263,37 @@ def monitor_size(monitor: int) -> Optional[tuple[int, int]]:
             return int(chosen["width"]), int(chosen["height"])
     except Exception:
         return None
+
+
+def refresh_rate(monitor: int) -> int:
+    """Refresh rate of display N in Hz (60 when it cannot be read)."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            import mss
+
+            class DevMode(ctypes.Structure):
+                _fields_ = [("device", ctypes.c_wchar * 32), ("versions", ctypes.c_ushort * 2),
+                            ("size", ctypes.c_ushort), ("extra", ctypes.c_ushort), ("fields", ctypes.c_uint32),
+                            ("x", ctypes.c_int32), ("y", ctypes.c_int32), ("rest", ctypes.c_uint32 * 2),
+                            ("print", ctypes.c_short * 5), ("form", ctypes.c_wchar * 32), ("log", ctypes.c_ushort),
+                            ("bits", ctypes.c_uint32), ("width", ctypes.c_uint32), ("height", ctypes.c_uint32),
+                            ("flags", ctypes.c_uint32), ("hz", ctypes.c_uint32), ("tail", ctypes.c_uint32 * 8)]
+            with mss.mss() as capture:
+                displays = capture.monitors[1:]
+                chosen = displays[min(max(1, monitor), len(displays)) - 1]
+            for index in range(1, 17):
+                mode = DevMode(); mode.size = ctypes.sizeof(DevMode)
+                if (ctypes.windll.user32.EnumDisplaySettingsW(f"\\\\.\\DISPLAY{index}", -1, ctypes.byref(mode))
+                        and (mode.x, mode.y) == (chosen["left"], chosen["top"])):
+                    return int(mode.hz) or 60
+            return 60
+        import json
+        out = subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True, timeout=3).stdout
+        displays = json.loads(out)
+        return round(displays[min(max(1, monitor), len(displays)) - 1]["refreshRate"]) or 60
+    except Exception:
+        return 60
 
 
 def windows_candidates(encoders: list[str], width: int, height: int,
@@ -342,7 +375,7 @@ def linux_command(monitor: int, width: int, height: int, fps: int, bitrate: int,
         monitors = linux_monitors()
         source = monitors[min(max(monitor, 1), len(monitors)) - 1] if monitors else "portal"
     command = ["gpu-screen-recorder", "-w", source, "-c", "h264", "-k", "h264", "-f", str(fps),
-               "-fm", "cfr", "-keyint", "1", "-cursor", "yes", "-bm", "cbr", "-q", str(max(300, bitrate // 1000)),
+               "-fm", "cfr", "-keyint", os.environ.get("WIRE_GOP", "1"), "-cursor", "yes", "-bm", "cbr", "-q", str(max(300, bitrate // 1000)),
                "-tune", "performance", "-encoder", "gpu", "-fallback-cpu-encoding", "yes", "-v", "no"]
     if width and height:
         command += ["-s", f"{width}x{height}"]
@@ -604,6 +637,8 @@ try:  # aiortc glue is optional so the parser stays unit-testable without it
             self.first_at: Optional[float] = None
             self.sent = 0
             self.last_pts = -1
+            self.pacer: Optional[Pacer] = None
+            self.meter = GapMeter()
 
         async def recv(self):
             import asyncio
@@ -627,12 +662,53 @@ try:  # aiortc glue is optional so the parser stays unit-testable without it
             packet.pts = self.last_pts = max(pts, minimum)
             packet.time_base = Fraction(1, VIDEO_CLOCK)
             self.sent += 1
+            self.meter.tick()
+            if self.pacer:
+                self.pacer.frame(len(unit), self.source.fps, self.source.bitrate)
             return packet
 except ImportError:  # pragma: no cover
     NativeH264Track = None  # type: ignore
 
 
 # ---------------------------------------------------------------- receiver
+
+def precise_timers():
+    """Windows wakes sleepers every 15.6 ms by default; pacing needs 1 ms."""
+    if os.name == "nt":
+        import ctypes
+        try: ctypes.windll.winmm.timeBeginPeriod(1)
+        except (AttributeError, OSError): pass
+
+
+class Playout:
+    """When to show each frame: evens out network jitter with the least delay.
+
+    Frames cross Wi-Fi in clumps. Shown on arrival, two land in one screen
+    refresh and the next comes 40-50 ms later, which looks like stutter even
+    at a full 60 frames received. Each frame is held to its capture time plus
+    just enough delay to cover recent jitter (LIMIT at most)."""
+    LIMIT = 0.060
+    WINDOW = 240  # frames
+
+    def __init__(self):
+        self.transit: list[float] = []  # arrival - capture time, unknown constant offset
+        self.delay = 0.0
+
+    def due(self, timestamp: Optional[int], arrival: float) -> float:
+        if timestamp is None:
+            return arrival
+        captured = timestamp / VIDEO_CLOCK
+        transit = arrival - captured
+        if self.transit and abs(transit - self.transit[-1]) > 2:
+            self.transit.clear()  # the sender's clock restarted
+        self.transit.append(transit)
+        del self.transit[:-self.WINDOW]
+        ordered = sorted(self.transit)
+        late = ordered[int((len(ordered) - 1) * 0.97)] - ordered[0]
+        # Grow at once, shrink slowly: changing the delay is itself a hitch.
+        self.delay = min(self.LIMIT, max(late, self.delay - 0.0001))
+        return min(captured + ordered[0] + self.delay, arrival + self.LIMIT)
+
 
 class NativeViewer:
     """Pipe received H.264 access units into a native GPU-decoding player."""
@@ -645,14 +721,17 @@ class NativeViewer:
         self.waiting_key = True
         self.pending: list = []
         self.cond = threading.Condition()
-        self.skipped = 0
+        self.skipped = self.gaps = 0
+        self.meter = GapMeter()
+        self.playout = Playout()
 
     def start(self):
+        precise_timers()
         command = find_player()
         if not command:
             raise RuntimeError("no native player (install mpv or ffplay)")
         if os.path.basename(command[0]).startswith("mpv"):
-            command += [f"--title={self.title}", "-"]
+            command += [f"--title={self.title}", *shlex.split(os.environ.get("WIRE_MPV_ARGS", ""), posix=os.name != "nt"), "-"]
         else:
             command += ["-window_title", self.title, "-i", "-"]
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -662,21 +741,28 @@ class NativeViewer:
 
     MAX_BACKLOG = 12  # frames (~200 ms at 60 fps) before skipping to a keyframe
 
-    def write(self, data: bytes):
+    def write(self, data: bytes, timestamp: Optional[int] = None):
         """Called from aiortc's decoder thread; never blocks on the player."""
-        self.received += 1
         if self.closed.is_set() or not self.process:
             return
+        if not data:
+            # A frame was lost for good: what follows refers to it, so showing
+            # it would smear or freeze. Wait for the next keyframe.
+            if "key" in TUNE: self.waiting_key = True
+            self.gaps += 1
+            return
+        self.received += 1
         key = is_keyframe(data)
         if self.waiting_key and not key:
             return
         self.waiting_key = False
         with self.cond:
-            self.pending.append((data, key))
+            due = self.playout.due(timestamp, time.perf_counter()) if "play" in TUNE else 0
+            self.pending.append((data, key, due))
             if len(self.pending) > self.MAX_BACKLOG:
                 # The player fell behind: jump to the newest keyframe rather
                 # than letting latency grow without bound.
-                keys = [i for i, (_d, k) in enumerate(self.pending) if k]
+                keys = [i for i, (_d, k, _due) in enumerate(self.pending) if k]
                 if keys and keys[-1] > 0:
                     self.skipped += keys[-1]
                     del self.pending[:keys[-1]]
@@ -689,11 +775,15 @@ class NativeViewer:
                     self.cond.wait(0.5)
                 if self.closed.is_set():
                     return
-                data, _key = self.pending.pop(0)
+                data, _key, due = self.pending.pop(0)
+            wait = due - time.perf_counter()
+            if wait > 0.001:
+                time.sleep(wait)
             try:
                 self.process.stdin.write(data)
                 self.process.stdin.flush()
                 self.frames += 1
+                self.meter.tick()
             except (OSError, ValueError):
                 self.closed.set()
 
@@ -708,6 +798,158 @@ class NativeViewer:
             stop_process(self.process)
 
 
+RTP_HISTORY = 4096  # packets kept for retransmission (~1 s at 40 Mbps)
+MISSING_WAIT = 0.12  # seconds to wait for a retransmission before moving on
+
+
+def widen_retransmission():
+    """Keep enough sent packets to answer a retransmission request.
+
+    aiortc keeps 128, which is 25 ms of a 40 Mbps share: the request for a lost
+    packet arrived after it was forgotten, so every loss froze the picture."""
+    from aiortc import rtcrtpreceiver, rtcrtpsender
+    rtcrtpsender.RTP_HISTORY_SIZE = rtcrtpreceiver.RTP_HISTORY_SIZE = RTP_HISTORY
+
+
+class ShareJitterBuffer:
+    """Reorders packets into frames; a hole holds the picture only briefly.
+
+    aiortc's buffer waits up to a second (or 512 packets) for a lost packet and
+    rescans the whole frame for every packet. This one gives up after
+    MISSING_WAIT, and hands on an empty frame so the viewer knows that what
+    follows cannot be decoded before the next keyframe."""
+    capacity = 8192
+
+    def __init__(self, wait=MISSING_WAIT, now=time.monotonic):
+        self.wait, self.now = wait, now
+        self.packets: dict = {}
+        self.first: Optional[int] = None  # first packet of the frame being built
+        self.next = 0                     # first packet not received yet
+        self.newest = 0
+        self.hole_since: Optional[float] = None
+        self.abandoned = 0
+
+    def add(self, packet, retransmitted=False):
+        from aiortc.jitterbuffer import JitterFrame
+        frames, lost = [], False
+        number = packet.sequence_number
+        if self.first is None:
+            self.first = self.next = self.newest = number
+        ahead = (number - self.next) & 0xFFFF
+        if ahead >= 0x8000:
+            if 0x10000 - ahead < 2000 or retransmitted:
+                return False, []  # late duplicate
+            ahead = self.capacity  # the sender restarted
+        if ahead >= self.capacity:
+            self.packets.clear()
+            self.first = self.next = self.newest = number
+            self.hole_since = None
+            frames.append(JitterFrame(data=b"", timestamp=packet.timestamp))
+            lost = True
+        self.packets[number] = packet
+        if ((number - self.newest) & 0xFFFF) < 0x8000:
+            self.newest = number
+        self._advance(frames, JitterFrame)
+        if self.next == (self.newest + 1) & 0xFFFF:
+            self.hole_since = None
+        else:
+            now = self.now()
+            if self.hole_since is None or self.hole_since[0] != self.next:
+                self.hole_since = (self.next, now)
+            elif now - self.hole_since[1] > self.wait:
+                self._abandon(frames, JitterFrame)
+                lost = True
+        return lost, frames
+
+    def _advance(self, frames, JitterFrame):
+        while self.next in self.packets:
+            last = self.packets[self.next]
+            self.next = (self.next + 1) & 0xFFFF
+            if last.marker:
+                parts = []
+                while self.first != self.next:
+                    parts.append(self.packets.pop(self.first)._data)
+                    self.first = (self.first + 1) & 0xFFFF
+                frames.append(JitterFrame(data=b"".join(parts), timestamp=last.timestamp))
+
+    def _abandon(self, frames, JitterFrame):
+        """Drop the frame(s) around the hole and continue with the next whole frame."""
+        self.abandoned += 1
+        stamp = self.packets[self.newest].timestamp
+        frames.append(JitterFrame(data=b"", timestamp=stamp))
+        # Everything up to the first marker after the hole belongs to a broken frame.
+        seen_gap = False
+        while self.first != (self.newest + 1) & 0xFFFF:
+            packet = self.packets.pop(self.first, None)
+            self.first = (self.first + 1) & 0xFFFF
+            if packet is None:
+                seen_gap = True
+            elif seen_gap and packet.marker:
+                break
+        self.next = self.first
+        self.hole_since = None
+        self._advance(frames, JitterFrame)
+
+
+def shorten_jitter_wait(receiver) -> bool:
+    """Give a video receiver the buffer above (before its first packet)."""
+    name = "_RTCRtpReceiver__jitter_buffer"
+    if not hasattr(receiver, name):
+        return False
+    setattr(receiver, name, ShareJitterBuffer())
+    return True
+
+
+class Pacer:
+    """Spread a frame's packets over part of the frame interval.
+
+    aiortc writes a whole frame back to back; a keyframe burst then queues in
+    the Wi-Fi adapter or router and overflows it."""
+
+    def __init__(self, transport, now=time.perf_counter):
+        precise_timers()
+        self.now, self.send = now, transport._send_rtp
+        self.rate = 0.0  # bytes per second; 0 = unlimited
+        self.free_at = 0.0
+        transport._send_rtp = self.send_paced
+
+    def frame(self, size: int, fps: int, bitrate: int):
+        interval = 1 / max(1, fps)
+        self.rate = max(size * 1.1 / (interval * 0.7), bitrate / 8 * 2.5)
+        # Never let a very large keyframe take more than two frame intervals.
+
+    async def send_paced(self, data: bytes):
+        if self.rate:
+            import asyncio
+            now = self.now()
+            self.free_at = max(self.free_at, now - 0.002) + len(data) / self.rate
+            if self.free_at - now > 0.002:
+                await asyncio.sleep(self.free_at - now)
+        await self.send(data)
+
+
+class GapMeter:
+    """fps and longest pause over the last ten seconds."""
+    WINDOW = 10.0
+
+    def __init__(self):
+        self.times: list = []
+
+    def tick(self):
+        now = time.monotonic()
+        self.times.append(now)
+        if len(self.times) > 4000:
+            del self.times[:2000]
+
+    def read(self) -> tuple[float, int]:
+        now = time.monotonic()
+        recent = [at for at in self.times[-2500:] if now - at < self.WINDOW]
+        if len(recent) < 2:
+            return 0.0, 0
+        gaps = [b - a for a, b in zip(recent, recent[1:])] + [now - recent[-1]]
+        return round(len(recent) / (now - recent[0] or 1), 1), round(max(gaps) * 1000)
+
+
 class PassthroughDecoder:
     """aiortc decoder stand-in: forwards depacketized H.264 instead of decoding."""
 
@@ -715,7 +957,7 @@ class PassthroughDecoder:
         self.sink = sink
 
     def decode(self, encoded_frame) -> list:
-        self.sink.write(encoded_frame.data)
+        self.sink.write(encoded_frame.data, encoded_frame.timestamp)
         return []
 
 

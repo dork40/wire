@@ -214,9 +214,8 @@ WEBP_MIN_BYTES = 256 * 1024
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v"}
 TRANSFER_TEMP_DIR = DATA / "transfer-temp"
 STREAM_RESOLUTIONS = [(640, 360), (854, 480), (1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)]
-# The Python/aiortc path cannot honestly sustain 90/120 FPS across supported
-# hardware. Keep the menu to targets it can reasonably measure and report.
-STREAM_FPS = [15, 24, 30, 60]
+# Above 60 needs the native engine; the built-in one stays at 60.
+STREAM_FPS = [15, 24, 30, 60, 90, 120, 144, 165]
 # This is a target, not a promise: actual FPS also depends on the PC and LAN.
 STREAM_BITRATES = [1, 2, 4, 8, 12, 20, 35, 50]
 STREAM_PROFILES = ("auto", "low-resource", "balanced", "smooth", "gaming", "ultra")
@@ -1451,6 +1450,8 @@ class Wire:
                     f"capture {stats['capture_fps']:.1f} fps ({stats['capture_ms']:.1f} ms); "
                     f"encode {stats['send_fps']:.1f} fps ({stats['encode_ms']:.1f} ms); "
                     f"receive {stats['receive_fps']:.1f} fps; {bitrate:.2f} Mbps")
+            if stats.get("recent"):
+                line += f"; last 10 s {stats['recent'][0]:.1f} fps, longest gap {stats['recent'][1]} ms"
             if stats.get("route"):
                 line += f"; route {stats['route']} ({stats.get('candidate_types', 'unknown')})"
             if stats.get("adaptation") and stats["adaptation"] != "none":
@@ -1847,7 +1848,7 @@ class Wire:
                 ("Share window", self.settings["stream_window"] or "Choose with arrows"),
                 ("Share monitor", str(min(self.settings["stream_monitor"], self.monitor_count()))),
                 ("Share resolution", f"{STREAM_RESOLUTIONS[self.settings['stream_resolution']][0]}x{STREAM_RESOLUTIONS[self.settings['stream_resolution']][1]}"),
-                ("Share FPS target", str(STREAM_FPS[self.settings["stream_fps"]]) + " (max 60)"),
+                ("Share FPS target", str(STREAM_FPS[self.settings["stream_fps"]]) + " (built-in engine: 60 max)"),
                 ("Share bitrate", f"{STREAM_BITRATES[self.settings['stream_bitrate']]} Mbps" + (" (20 max)" if STREAM_BITRATES[self.settings['stream_bitrate']] > 20 else "")),
                 ("Share profile", self.settings["stream_profile"]),
                 ("Share codec", self.settings["stream_codec"]),
@@ -2576,7 +2577,8 @@ class Wire:
             raise ValueError("Wayland screen sharing needs wf-recorder (wlroots/Hyprland/Sway); install it and try again")
         share_id = uuid.uuid4().hex
         resolution = options.get("res") or STREAM_RESOLUTIONS[self.settings["stream_resolution"]]
-        fps = options.get("fps") or STREAM_FPS[self.settings["stream_fps"]]
+        maximum = options.get("quality") == "max"
+        fps = options.get("fps") or (0 if maximum else STREAM_FPS[self.settings["stream_fps"]])
         # Automatic quality is the default; an explicit --res/--fps overrides it.
         quality = options.get("quality") or ("manual" if "res" in options or "fps" in options
                                              else "auto" if self.settings["stream_profile"] == "auto" else "manual")
@@ -2596,7 +2598,7 @@ class Wire:
             window_hwnd = None  # Linux capture looks the window up by title
         if self.settings.get("stream_source") == "window" and not window_name and "monitor" not in options:
             raise ValueError("choose an application window in /setting before sharing")
-        media = WebRTCShare(lambda _: None, lambda _: None, lambda state: say(f"screen share: {state}"), *resolution, fps, monitor, self.settings["stream_codec"], STREAM_BITRATES[self.settings["stream_bitrate"]] * 1_000_000, self.settings["stream_hardware"], quality == "auto", system_audio, window_name, window_hwnd, engine)
+        media = WebRTCShare(lambda _: None, lambda _: None, lambda state: say(f"screen share: {state}"), *resolution, fps, monitor, self.settings["stream_codec"], STREAM_BITRATES[self.settings["stream_bitrate"]] * 1_000_000, self.settings["stream_hardware"], quality == "auto", system_audio, window_name, window_hwnd, engine, maximum)
         self.webrtc_shares[share_id] = media
         self.share_peers[share_id] = peer.name
         self.outgoing_shares.add(share_id)
@@ -2667,7 +2669,7 @@ class Wire:
         self.webrtc_shares[share_id] = media
         self.share_peers[share_id] = peer.name
         if offer.get("engine") == "native" and os.environ.get("WIRE_SHARE_VIEWER", "auto") != "python":
-            try: media.start_native_viewer(f"Wire screen share - {peer.name}")
+            try: media.start_native_viewer(os.environ.get("WIRE_SHARE_TITLE") or f"Wire screen share - {peer.name}")
             except Exception as exc: say(f"native viewer unavailable ({exc}); using the built-in viewer")
         if not media.native_viewer:
             # The first frame used to import numpy on the WebRTC event loop,
@@ -4094,15 +4096,15 @@ def parse_share_options(text: str, windows=lambda: []) -> dict:
             index += 1
             continue
         if word not in ("--fps", "--window", "--monitor", "--quality", "--res", "--engine") or index + 1 >= len(words):
-            raise ValueError("use: /share [--engine native|legacy] [--quality auto|manual] [--res 720p|1080p|1440p|WxH] [--fps 15|24|30|60] [--window <n|title>] [--monitor <n>] [--audio|--no-audio]")
+            raise ValueError("use: /share [--engine native|legacy] [--quality auto|manual|max] [--res 720p|1080p|1440p|WxH] [--fps 15|24|30|60|90|120|144|165] [--window <n|title>] [--monitor <n>] [--audio|--no-audio]")
         value = words[index + 1]
         if word == "--engine":
             if value.lower() not in ("native", "legacy"):
                 raise ValueError("--engine must be native or legacy")
             options["engine"] = value.lower()
         elif word == "--quality":
-            if value.lower() not in ("auto", "manual"):
-                raise ValueError("--quality must be auto or manual")
+            if value.lower() not in ("auto", "manual", "max"):
+                raise ValueError("--quality must be auto, manual or max")
             options["quality"] = value.lower()
         elif word == "--res":
             options["res"] = parse_share_resolution(value)
@@ -4208,7 +4210,9 @@ HELP_DETAILS = {
   /share --quality auto          pick and keep adjusting the best resolution/fps
   /share --quality manual        use the resolution/fps from /settings
   /share --res 1080p             fixed resolution (360p-2160p or WxH); turns auto off
-  /share --fps 60                15, 24, 30 or 60 frames per second; turns auto off
+  /share --quality max           your display's full size at up to its refresh rate
+                                 (165 at most) and up to 50 Mbps; for a fast LAN
+  /share --fps 60                15, 24, 30, 60, 90, 120, 144 or 165; turns auto off
   /share windows                 numbered list of windows you can share
   /share --window 3              share window number 3 from that list
   /share --window "notepad"      or any part of its title

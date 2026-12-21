@@ -1272,7 +1272,8 @@ class SystemAudioPlayback:
 
 
 class WebRTCShare:
-    def __init__(self, signal, on_frame, on_state, width, height, fps, monitor_index=1, codec="auto", bitrate=8_000_000, hardware=True, adaptive=False, system_audio=False, window_name=None, window_hwnd=None, engine="legacy"):
+    def __init__(self, signal, on_frame, on_state, width, height, fps, monitor_index=1, codec="auto", bitrate=8_000_000, hardware=True, adaptive=False, system_audio=False, window_name=None, window_hwnd=None, engine="legacy", maximum=False):
+        self.maximum = bool(maximum)
         self.engine = engine if engine in ("native", "legacy") else "legacy"
         self.native = None; self.native_viewer = None; self.display = None; self.pli_count = 0
         self.signal, self.on_frame, self.on_state = signal, on_frame, on_state
@@ -1396,9 +1397,13 @@ class WebRTCShare:
         if self.native:
             transceiver = pc.addTransceiver(wire_native.NativeH264Track(self.native), direction="sendonly")
         else:
+            self.fps = min(self.fps or 60, 60)  # the built-in engine cannot sustain more
             self.capture = LatestFrameCapture(self.width, self.height, self.fps, self.stats, self.monitor_index, self.window_name, self.window_hwnd); self.capture.start()
             transceiver = pc.addTransceiver(ScreenTrack(self.capture), direction="sendonly")
         self.sender = transceiver.sender
+        if self.native:
+            if "hist" in wire_native.TUNE: wire_native.widen_retransmission()
+            if "pace" in wire_native.TUNE: self.sender.track.pacer = wire_native.Pacer(self.sender.transport)
         self._hook_keyframes()
         preferences = self.codec_preferences()
         if preferences:
@@ -1421,6 +1426,10 @@ class WebRTCShare:
         # Hardware H.264 at 1080p60 looks clean at ~12 Mbps (Discord Nitro
         # uses ~6-8); more only adds keyframe bursts that cost loss on Wi-Fi.
         bitrate = min(self.target_bitrate, int(os.environ.get("WIRE_NATIVE_MAX_BITRATE", 12_000_000)))
+        if self.maximum:
+            width = height = 0
+            fps = self.fps or min(165, wire_native.refresh_rate(self.monitor_index))
+            bitrate = int(os.environ.get("WIRE_NATIVE_MAX_BITRATE", 40_000_000 if fps <= 60 else 50_000_000))
         native = wire_native.NativeEncoderProcess(width, height, fps, bitrate, self.monitor_index)
         try:
             await asyncio.get_running_loop().run_in_executor(None, native.start)
@@ -1433,6 +1442,8 @@ class WebRTCShare:
             return False
         self.native, self.target_bitrate, self.fps = native, bitrate, fps
         self.display = await asyncio.get_running_loop().run_in_executor(None, wire_native.monitor_size, self.monitor_index)
+        if self.maximum:
+            self.width, self.height = self.display or (1920, 1080)
         if self.ladder:
             self.width, self.height = self.display or (1920, 1080)
             self.adaptation = f"auto: {self.height}p{fps}"
@@ -1461,6 +1472,11 @@ class WebRTCShare:
 
     async def answer(self, offer):
         pc = await self._pc(); await pc.setRemoteDescription(RTCSessionDescription(offer["sdp"], offer["type"]))
+        if self.native_viewer:
+            if "hist" in wire_native.TUNE: wire_native.widen_retransmission()
+            for transceiver in pc.getTransceivers():
+                if transceiver.kind == "video" and "jit" in wire_native.TUNE:
+                    wire_native.shorten_jitter_wait(transceiver.receiver)
         answer = await pc.createAnswer(); await pc.setLocalDescription(answer)
         return {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type}
     async def remote(self, answer):
@@ -1676,9 +1692,10 @@ class WebRTCShare:
         if self.native:
             native = self.native.snapshot()
             result.update({"encoder": native["encoder"], "encode_fps": native["encode_fps"], "send_fps": native["encode_fps"],
-                           "capture_fps": native["encode_fps"], "native_dropped": native["dropped"], "native_restarts": native["restarts"]})
+                           "capture_fps": native["encode_fps"], "native_dropped": native["dropped"], "recent": self.sender.track.meter.read(), "native_restarts": native["restarts"]})
             if native["error"]: result["native_error"] = native["error"]
         if self.native_viewer:
+            result["recent"] = self.native_viewer.meter.read(); result["gaps"] = self.native_viewer.gaps
             result["viewer"] = "native"; result["viewer_frames"] = self.native_viewer.frames; result["viewer_received"] = self.native_viewer.received; result["viewer_skipped"] = self.native_viewer.skipped
             result["receive_fps"] = self.native_viewer.frames / max(result.get("seconds", 1), 0.001)
         if self.network:
