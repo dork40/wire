@@ -33,6 +33,18 @@ class LazyImportTest(unittest.TestCase):
         out = self.run_py("import sys, wire; print('pywebrtc_audio' in sys.modules)")
         self.assertEqual(out, "False")
 
+    def test_voicehub_missing_apm_gives_clear_message(self):
+        try:
+            import wire  # noqa: F401
+        except Exception as exc:
+            self.skipTest(f"wire not importable: {exc}")
+        out = self.run_py(
+            "import sys; sys.modules['pywebrtc_audio'] = None; import wire\n"
+            "wire._sd = lambda: object(); wire._keyboard = lambda: object()\n"
+            "try:\n    wire.VoiceHub({}, lambda: None)\n"
+            "except ValueError as e:\n    print('pip install pywebrtc-audio' in str(e))\n")
+        self.assertEqual(out, "True")
+
     def test_lazy_numpy_loads_on_first_use(self):
         try:
             import numpy  # noqa: F401
