@@ -342,10 +342,14 @@ class NativeRate:
         if rtt:
             self.best_rtt = min(rtt, self.best_rtt or rtt)
         # A growing queue (mobile data, a busy uplink) shows as delay before loss.
-        delayed = bool(rtt and self.best_rtt and rtt > max(2.5 * self.best_rtt, self.best_rtt + 150))
-        heavy = loss > 0.10
-        self.bad = self.bad + 1 if loss > 0.03 or delayed else 0
-        self.good = self.good + 1 if loss < 0.005 and not delayed else 0
+        # On a LAN 40 ms of extra delay is already a full queue.
+        queue = 40 if self.lan else 150
+        delayed = bool(rtt and self.best_rtt and rtt > max(2.5 * self.best_rtt, self.best_rtt + queue))
+        heavy = loss > 0.12
+        # Scattered Wi-Fi loss without delay is not congestion: retransmission
+        # hides it, and a lower bitrate would only blur the picture.
+        self.bad = self.bad + 1 if delayed or loss > (0.08 if self.lan else 0.03) else 0
+        self.good = self.good + 1 if loss < (0.06 if self.lan else 0.005) and not delayed else 0
         self.hold = max(0, self.hold - 1)
         if self.hold:
             return None  # reports still describe the previous rate
@@ -799,7 +803,7 @@ class NativeViewer:
 
 
 RTP_HISTORY = 4096  # packets kept for retransmission (~1 s at 40 Mbps)
-MISSING_WAIT = 0.12  # seconds to wait for a retransmission before moving on
+MISSING_WAIT, MISSING_WAIT_MAX = 0.12, 0.45  # seconds to wait for a retransmission
 
 
 def widen_retransmission():
@@ -814,52 +818,72 @@ def widen_retransmission():
 class ShareJitterBuffer:
     """Reorders packets into frames; a hole holds the picture only briefly.
 
-    aiortc's buffer waits up to a second (or 512 packets) for a lost packet and
-    rescans the whole frame for every packet. This one gives up after
-    MISSING_WAIT, and hands on an empty frame so the viewer knows that what
-    follows cannot be decoded before the next keyframe."""
+    aiortc's buffer waits up to a second (or 512 packets) for a lost packet,
+    asks for it only once, and rescans the whole frame for every packet. This
+    one asks again while the packet is missing, gives up after a wait based on
+    how long recoveries really take, and then hands on an empty frame so the
+    viewer knows that the picture has a hole."""
     capacity = 8192
 
-    def __init__(self, wait=MISSING_WAIT, now=time.monotonic):
-        self.wait, self.now = wait, now
+    def __init__(self, request=None, now=time.monotonic):
+        self.now = now
+        self.request = request or (lambda _missing: None)  # ask for these packets again
         self.packets: dict = {}
+        self.missing: dict = {}           # sequence number -> [noticed at, asked at]
         self.first: Optional[int] = None  # first packet of the frame being built
         self.next = 0                     # first packet not received yet
         self.newest = 0
-        self.hole_since: Optional[float] = None
-        self.abandoned = 0
+        self.recovery = 0.03              # typical time to get a lost packet back
+        self.abandoned = self.recovered = 0
+
+    @property
+    def wait(self) -> float:
+        return min(MISSING_WAIT_MAX, max(MISSING_WAIT, 3 * self.recovery))
 
     def add(self, packet, retransmitted=False):
         from aiortc.jitterbuffer import JitterFrame
-        frames, lost = [], False
+        frames, lost, now = [], False, self.now()
         number = packet.sequence_number
         if self.first is None:
-            self.first = self.next = self.newest = number
-        ahead = (number - self.next) & 0xFFFF
-        if ahead >= 0x8000:
-            if 0x10000 - ahead < 2000 or retransmitted:
+            self.first = self.next = number
+            self.newest = (number - 1) & 0xFFFF
+        if (number - self.next) & 0xFFFF >= 0x8000:
+            if (self.next - number) & 0xFFFF < 2000 or retransmitted:
                 return False, []  # late duplicate
-            ahead = self.capacity  # the sender restarted
-        if ahead >= self.capacity:
-            self.packets.clear()
-            self.first = self.next = self.newest = number
-            self.hole_since = None
+            self._restart(number)
+            frames.append(JitterFrame(data=b"", timestamp=packet.timestamp))
+            lost = True
+        elif (number - self.next) & 0xFFFF >= self.capacity:
+            self._restart(number)
             frames.append(JitterFrame(data=b"", timestamp=packet.timestamp))
             lost = True
         self.packets[number] = packet
-        if ((number - self.newest) & 0xFFFF) < 0x8000:
+        jump = (number - self.newest) & 0xFFFF
+        if jump < 0x8000:
+            for step in range(1, jump):
+                self.missing[(self.newest + step) & 0xFFFF] = [now, now]
             self.newest = number
+        noticed = self.missing.pop(number, None)
+        if noticed:
+            self.recovered += 1
+            self.recovery += ((now - noticed[0]) - self.recovery) / 8
         self._advance(frames, JitterFrame)
-        if self.next == (self.newest + 1) & 0xFFFF:
-            self.hole_since = None
-        else:
-            now = self.now()
-            if self.hole_since is None or self.hole_since[0] != self.next:
-                self.hole_since = (self.next, now)
-            elif now - self.hole_since[1] > self.wait:
-                self._abandon(frames, JitterFrame)
-                lost = True
+        while self.next in self.missing and now - self.missing[self.next][0] > self.wait:
+            self._abandon(frames, JitterFrame)
+            lost = True
+        if self.missing:
+            again = max(0.02, 1.5 * self.recovery)
+            overdue = [seq for seq, times in self.missing.items() if now - times[1] > again]
+            if overdue:
+                for seq in overdue:
+                    self.missing[seq][1] = now
+                self.request(overdue)
         return lost, frames
+
+    def _restart(self, number):
+        self.packets.clear(); self.missing.clear()
+        self.first = self.next = number
+        self.newest = (number - 1) & 0xFFFF
 
     def _advance(self, frames, JitterFrame):
         while self.next in self.packets:
@@ -873,21 +897,19 @@ class ShareJitterBuffer:
                 frames.append(JitterFrame(data=b"".join(parts), timestamp=last.timestamp))
 
     def _abandon(self, frames, JitterFrame):
-        """Drop the frame(s) around the hole and continue with the next whole frame."""
+        """Drop the broken frame and continue with the next whole one."""
         self.abandoned += 1
-        stamp = self.packets[self.newest].timestamp
-        frames.append(JitterFrame(data=b"", timestamp=stamp))
-        # Everything up to the first marker after the hole belongs to a broken frame.
-        seen_gap = False
+        frames.append(JitterFrame(data=b"", timestamp=self.packets[self.newest].timestamp))
+        hole_passed = False
         while self.first != (self.newest + 1) & 0xFFFF:
             packet = self.packets.pop(self.first, None)
+            self.missing.pop(self.first, None)
             self.first = (self.first + 1) & 0xFFFF
             if packet is None:
-                seen_gap = True
-            elif seen_gap and packet.marker:
+                hole_passed = True
+            elif hole_passed and packet.marker:
                 break
         self.next = self.first
-        self.hole_since = None
         self._advance(frames, JitterFrame)
 
 
@@ -896,7 +918,12 @@ def shorten_jitter_wait(receiver) -> bool:
     name = "_RTCRtpReceiver__jitter_buffer"
     if not hasattr(receiver, name):
         return False
-    setattr(receiver, name, ShareJitterBuffer())
+
+    def request(missing):
+        import asyncio
+        for ssrc in list(getattr(receiver, "_RTCRtpReceiver__remote_streams", {}))[:1]:
+            asyncio.ensure_future(receiver._send_rtcp_nack(ssrc, sorted(missing)))
+    setattr(receiver, name, ShareJitterBuffer(request))
     return True
 
 

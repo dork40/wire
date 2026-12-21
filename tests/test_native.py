@@ -50,8 +50,15 @@ def test_auto_levels_and_fit():
 
 def test_rate_steps():
     rate = wn.NativeRate(12_000_000)
-    assert rate.update(12_000_000, 0.05, 5) is None  # one bad second is noise
-    assert rate.update(12_000_000, 0.05, 5) == 8_400_000
+    assert rate.update(12_000_000, 0.09, 5) is None  # one bad second is noise
+    assert rate.update(12_000_000, 0.09, 5) == 8_400_000
+    rate = wn.NativeRate(12_000_000)
+    assert [rate.update(12_000_000, 0.04, 5) for _ in range(5)] == [None] * 5  # Wi-Fi noise, no queue
+    assert rate.update(12_000_000, 0.0, 60) is None
+    assert rate.update(12_000_000, 0.0, 60) == 8_400_000  # 55 ms of queue on a LAN
+    rate = wn.NativeRate(12_000_000, lan=False)
+    rate.update(12_000_000, 0.04, 50)
+    assert rate.update(12_000_000, 0.04, 50) == 8_400_000
     rate = wn.NativeRate(12_000_000)
     assert rate.update(12_000_000, 0.3, 5) == 6_000_000  # heavy loss: at once
     rate = wn.NativeRate(12_000_000)
@@ -170,7 +177,7 @@ class EngineChoiceTests(unittest.TestCase):
         class Share(FakeShare):
             def __init__(self, *args, **kwargs):
                 super().__init__()
-                seen.append(args[-1])
+                seen.append(args[14])
         app = wire.Wire()
         app.settings.update({"stream_codec": "auto", "stream_hardware": True, "stream_source": "monitor", **(settings or {})})
         with mock.patch.object(wire, "WebRTCShare", Share), mock.patch.object(wire, "say"), \
@@ -209,6 +216,111 @@ class EngineChoiceTests(unittest.TestCase):
             app.pause_screen_share(True)
             app.pause_screen_share(False)
         self.assertEqual(calls, [True, False])
+
+
+    def test_quality_max(self):
+        import wire
+        self.assertEqual(wire.parse_share_options("--quality max --fps 120"), {"quality": "max", "fps": 120})
+        self.assertIn("--quality max", wire.HELP_DETAILS["share"])
+        import wire_webrtc
+
+        class Started:
+            encoder, error = "fake", ""
+            made = []
+
+            def __init__(self, *args): self.made.append(args)
+            def start(self): return self
+            def wait_ready(self, _t): return True
+            def close(self): pass
+        for asked, expected in ((0, 144), (120, 120)):
+            media = wire_webrtc.WebRTCShare(lambda _: None, lambda _: None, lambda _: None, 1920, 1080, asked, engine="native", maximum=True)
+            self.addCleanup(media.close)
+            with mock.patch.object(wn, "native_available", lambda: None), mock.patch.object(wn, "NativeEncoderProcess", Started), \
+                 mock.patch.object(wn, "refresh_rate", lambda _m: 144), mock.patch.object(wn, "monitor_size", lambda _m: (2560, 1440)):
+                self.assertTrue(media.call(media._start_native()).result(timeout=10))
+            self.assertEqual(Started.made[-1][:4], (0, 0, expected, 50_000_000))
+            self.assertEqual((media.width, media.height, media.fps), (2560, 1440, expected))
+            media.native = None
+
+
+def packets(sizes, start=65500):
+    """Frames of the given packet counts as (sequence number, marker, data)."""
+    from types import SimpleNamespace
+    number, made = start, []
+    for frame, count in enumerate(sizes):
+        for index in range(count):
+            made.append(SimpleNamespace(sequence_number=number & 0xFFFF, marker=int(index == count - 1),
+                                        timestamp=frame * 1500, _data=b"%d" % frame))
+            number += 1
+    return made
+
+
+class JitterTests(unittest.TestCase):
+    def buffer(self):
+        self.clock, self.asked = 0.0, []
+        return wn.ShareJitterBuffer(self.asked.append, now=lambda: self.clock)
+
+    def test_reordered_and_recovered_packets(self):
+        buffer, made = self.buffer(), packets([3, 3, 3])
+        out = []
+        for index in (0, 2, 1, 3, 5, 6, 7, 8, 4):  # 4 arrives last, as a retransmission
+            out += buffer.add(made[index])[1]
+        self.assertEqual([frame.data for frame in out], [b"000", b"111", b"222"])
+        self.assertEqual(buffer.abandoned, 0)
+
+    def test_asks_again_then_moves_on_quickly(self):
+        buffer, made = self.buffer(), packets([1] * 40)
+        out, moved = [], None
+        for index, packet in enumerate(made):
+            self.clock = index / 60
+            if index == 5:
+                continue
+            lost, frames = buffer.add(packet)
+            if lost and moved is None:
+                moved = self.clock
+            out += [frame.data for frame in frames]
+        self.assertLess(moved - 5 / 60, 0.2)  # aiortc's own buffer waits a full second
+        self.assertGreaterEqual(len(self.asked), 2)
+        self.assertEqual(out[:7], [b"0", b"1", b"2", b"3", b"4", b"", b"6"])  # b"" marks the hole
+        self.assertEqual(out[-1], b"39")
+
+    def test_retransmission_history_covers_a_fast_share(self):
+        from aiortc import rtcrtpreceiver, rtcrtpsender
+        wn.widen_retransmission()
+        self.assertGreaterEqual(rtcrtpsender.RTP_HISTORY_SIZE, 4096)
+        self.assertEqual(rtcrtpsender.RTP_HISTORY_SIZE, rtcrtpreceiver.RTP_HISTORY_SIZE)
+        self.assertEqual(65536 % rtcrtpsender.RTP_HISTORY_SIZE, 0)
+
+
+class SmoothnessTests(unittest.TestCase):
+    def test_playout_evens_out_clumps(self):
+        import random
+        noise = random.Random(1)
+        playout, shown = wn.Playout(), []
+        for frame in range(600):
+            sent = frame / 60
+            arrival = 100 + sent + (0.030 if frame % 20 == 0 else noise.random() * 0.004)
+            shown.append(max(arrival, playout.due(int(sent * 90_000), arrival)))
+        gaps = [b - a for a, b in zip(shown[300:], shown[301:])]
+        self.assertLess(max(gaps), 0.022)
+        self.assertLess(playout.delay, 0.045)
+
+    def test_pacer_spreads_a_keyframe(self):
+        import asyncio
+        sent = []
+
+        class Transport:
+            async def _send_rtp(self, data):
+                sent.append(time.perf_counter())
+        pacer = wn.Pacer(Transport())
+        pacer.frame(200_000, 60, 12_000_000)
+
+        async def frame():
+            for _ in range(166):
+                await pacer.send_paced(b"x" * 1200)
+        asyncio.run(frame())
+        self.assertGreater(sent[-1] - sent[0], 0.006)
+        self.assertLess(sent[-1] - sent[0], 0.060)
 
 
 class SinkTests(unittest.TestCase):
