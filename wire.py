@@ -1448,6 +1448,27 @@ def parse_ptt_key(name: str):
     return key
 
 
+def usable_ptt_key(name: object) -> str:
+    """The saved push-to-talk key, or f12 if it does not exist here (it may be synced from another device)."""
+    name = str(name or "f12").strip().lower() or "f12"
+    try:
+        parse_ptt_key(name)
+        return name
+    except ValueError:
+        return "f12"
+
+
+def missing_ptt_key(name: object) -> str:
+    """'F21 does not work here' when usable_ptt_key had to fall back, else nothing."""
+    text = str(name or "f12").strip().lower() or "f12"
+    return "" if usable_ptt_key(name) == text else f"{safe_terminal_text(ptt_key_label(text))} does not work here"
+
+
+def ptt_hint(name: object) -> str:
+    missing = missing_ptt_key(name)
+    return f"hold {ptt_key_label(usable_ptt_key(name))} to talk" + (f" ({missing})" if missing else "")
+
+
 def voice_processor_factory(settings: dict) -> Callable[[], object]:
     def make() -> object:
         # Imported on first call: keeps the native module out of idle clients and
@@ -1478,7 +1499,7 @@ class VoiceHub:
         self.engine = wire_voice.VoiceEngine(settings, voice_processor_factory(settings), sd=_sd(), notify=say, on_speaking=on_speaking)
         self.apply_lock = threading.Lock()
         self.ptt_name = settings.get("voice_ptt_key", "f12")
-        self.ptt_key = parse_ptt_key(self.ptt_name)
+        self.ptt_key = parse_ptt_key(usable_ptt_key(self.ptt_name))
         self.listener = _keyboard().Listener(on_press=self.press, on_release=self.release)
         self.listener.daemon = True
         self.listener.start()
@@ -1495,11 +1516,12 @@ class VoiceHub:
             name = self.settings.get("voice_ptt_key", "f12")
             if name != self.ptt_name:
                 self.ptt_name = name
-                try:
-                    self.ptt_key = parse_ptt_key(name)
+                key = parse_ptt_key(usable_ptt_key(name))
+                if key != self.ptt_key:
+                    self.ptt_key = key
                     self.engine.talking.clear()  # letting go of the old key no longer counts
-                except ValueError:
-                    say(f"push-to-talk key {safe_terminal_text(name)} does not work here; this call keeps the old one")
+                if missing_ptt_key(name):
+                    say(f"push-to-talk: {ptt_hint(name)}")
             self.engine.apply_volumes()
             wanted = self.wanted_processing()
             if wanted != self.processing:
@@ -2080,7 +2102,7 @@ class Wire:
         say(f"notifications: {'on' if self.settings['notifications'] else 'off'}")
         say(f"do not disturb: {'on' if self.settings['do_not_disturb'] else 'off'}")
         say(f"allow group invites: {'on' if self.settings['allow_group_invites'] else 'off'}")
-        say(f"voice activation: {'always on' if self.settings['voice_mode'] == 'open' else 'hold F12 to talk'}")
+        say(f"voice activation: {'always on' if self.settings['voice_mode'] == 'open' else ptt_hint(self.settings.get('voice_ptt_key'))}")
         say(f"echo cancellation: {'on' if self.settings['voice_echo'] else 'off'}")
         say(f"noise removal: {('off', 'light', 'normal', 'strong')[self.settings['voice_noise']]}")
         say(f"auto volume: {'on' if self.settings['voice_gain'] else 'off'}")
@@ -2351,11 +2373,13 @@ class Wire:
             input_id, output_id = self.settings.get("voice_input"), self.settings.get("voice_output")
             input_name = next((name for index, name in inputs if index == input_id), "Windows default")
             output_name = next((name for index, name in outputs if index == output_id), "Windows default")
+            ptt = self.settings.get("voice_ptt_key")
+            ptt_label = ptt_key_label(usable_ptt_key(ptt))
             rows = [
                 ("Notifications", "On" if self.settings["notifications"] else "Off"),
                 ("Do Not Disturb", "On" if self.settings["do_not_disturb"] else "Off"),
                 ("Allow group invites", "On" if self.settings["allow_group_invites"] else "Off"),
-                ("Voice activation", "Always on" if self.settings["voice_mode"] == "open" else "Push-to-talk (F12)"),
+                ("Voice activation", "Always on" if self.settings["voice_mode"] == "open" else f"Push-to-talk ({', '.join(filter(None, (ptt_label, missing_ptt_key(ptt))))})"),
                 ("Echo cancellation", "On" if self.settings["voice_echo"] else "Off"),
                 ("Noise removal", ("Off", "Light", "Normal", "Strong")[self.settings["voice_noise"]]),
                 ("Auto volume", "On" if self.settings["voice_gain"] else "Off"),
@@ -2378,7 +2402,7 @@ class Wire:
                 "Windows notifications appear only while Wire is not the active window.",
                 "Suppresses Wire notifications and tells the directory you are unavailable.",
                 "When off, the directory rejects new group invitations for you.",
-                "Always on sends audio continuously; push-to-talk uses F12.",
+                f"Always on sends audio continuously; push-to-talk sends while you hold {ptt_label}. /voice ptt <key> changes the key.",
                 "Applies to your next and current voice calls.",
                 "Higher noise removal can use more CPU.",
                 "Keeps voice volume steady.",
@@ -2521,7 +2545,7 @@ class Wire:
         self.change_settings(voice_mode=value)
         self.sync_settings()
         self.apply_voice_settings()
-        say("voice is always on" if value == "open" else f"voice is push-to-talk (hold {ptt_key_label(self.settings.get('voice_ptt_key'))})")
+        say("voice is always on" if value == "open" else f"voice is push-to-talk: {ptt_hint(self.settings.get('voice_ptt_key'))}")
 
     def set_voice_effects(self, value: str) -> None:
         if value not in ("on", "off"):
@@ -3555,8 +3579,7 @@ class Wire:
         if self.voice_hub is None:
             self.voice_hub = VoiceHub(self.settings, self.refresh_typing_status)
         self.calls[peer.name.lower()] = VoiceCall(peer, self.voice_hub, opus)
-        key = self.settings.get("voice_ptt_key", "f12").upper()
-        activation = "always on" if self.settings.get("voice_mode") == "open" else f"hold {key} to talk"
+        activation = "always on" if self.settings.get("voice_mode") == "open" else ptt_hint(self.settings.get("voice_ptt_key"))
         codec = "opus" if opus and wire_voice.libopus() else "pcm (their Wire is older)"
         say(f"voice call connected with {peer.name} ({codec}); {activation}, /hangup to end, /voice stats")
         self.broadcast_voice_roster()

@@ -824,8 +824,8 @@ class FirstSyncTests(unittest.TestCase):
 
     # Voice settings from another device during a call.
 
-    def in_call(self, app):
-        """A real hub and engine with a stand-in for the keyboard, sound and echo canceller."""
+    def stand_ins(self):
+        """For a real hub and engine without a keyboard, sound and echo canceller."""
         built = []
 
         def factory(settings):
@@ -838,16 +838,19 @@ class FirstSyncTests(unittest.TestCase):
             f9, f12 = "F9", "F12"
 
         engine = wire.wire_voice.VoiceEngine
-        for target, name, value in (
-                (wire, "_sd", lambda: object()),
-                (wire, "_keyboard", lambda: mock.Mock(Key=Keys)),
-                (wire, "voice_processor_factory", factory),
-                (wire.wire_voice, "VoiceEngine", lambda *args, sd, **more: engine(*args, sd=None, **more))):
-            patcher = mock.patch.object(target, name, value)
+        for patcher in (
+                mock.patch.object(wire, "_sd", lambda: object()),
+                mock.patch.object(wire, "_keyboard", lambda: mock.Mock(Key=Keys)),
+                mock.patch.object(wire, "voice_processor_factory", factory),
+                mock.patch.object(wire.wire_voice, "VoiceEngine", lambda *args, sd, **more: engine(*args, sd=None, **more)),
+                mock.patch.dict(_sys.modules, pywebrtc_audio=mock.Mock())):
             patcher.start()
             self.addCleanup(patcher.stop)
-        with mock.patch.dict(_sys.modules, pywebrtc_audio=mock.Mock()):
-            hub = app.voice_hub = wire.VoiceHub(app.settings, None)
+        return built
+
+    def in_call(self, app):
+        built = self.stand_ins()
+        hub = app.voice_hub = wire.VoiceHub(app.settings, None)
         self.addCleanup(hub.close)
         for name in ("bob", "carol"):
             peer = mock.Mock()
@@ -902,6 +905,70 @@ class FirstSyncTests(unittest.TestCase):
         self.assertTrue(hub.engine.transmitting())
         self.assertEqual(hub.engine.remotes["bob"].volume, 0.4)
         self.assertEqual(app.sent[-1]["type"], "preferences")  # the rest went on as usual
+
+    def said(self, action):
+        with mock.patch.object(wire, "say") as say:
+            action()
+        return "\n".join(str(call.args[0]) for call in say.call_args_list)
+
+    def menu_text(self, app, *keys):
+        app.voice_devices, app.share_windows, app.monitor_count = lambda _direction: [], lambda: [], lambda: 1
+        with mock.patch.object(wire, "read_menu_key", side_effect=[*keys, "escape"]), mock.patch("builtins.print") as shown:
+            app.settings_menu()
+        return "\n".join(str(call.args[0]) for call in shown.call_args_list if call.args)
+
+    def test_call_starts_with_a_synced_key_this_keyboard_does_not_have(self):
+        app = self.signed_in()
+        self.store(600, voice_mode="ptt", voice_ptt_key="f21")
+        self.fetch(app)
+        self.stand_ins()
+        app.sent.clear()
+        bob = mock.Mock()
+        bob.name = "bob"
+        app.call_requests, app.opus_peers = {"bob"}, set()
+        text = self.said(lambda: app.accept_call(bob))
+        self.addCleanup(app.voice_hub.close)
+        self.assertIn("hold F12 to talk (F21 does not work here)", text)
+        bob.send_voice_frame.assert_any_call({"kind": "accept", "codecs": ["opus"]})
+        app.voice_hub.press("F12")
+        self.assertTrue(app.voice_hub.engine.transmitting())
+        app.voice_hub.release("F12")
+        self.assertFalse(app.voice_hub.engine.transmitting())
+        self.assertEqual((app.settings["voice_ptt_key"], self.on_disk()["voice_ptt_key"], app.sent), ("f21", "f21", []))
+
+    def test_missing_key_during_a_call_means_f12_like_in_the_next_call(self):
+        app = self.signed_in()
+        hub, _built = self.in_call(app)
+        app.voice_command("ptt f9", None)
+        hub.press("F9")
+        self.store(wire.time.time_ns(), voice_mode="ptt", voice_ptt_key="f21")
+        self.assertIn("hold F12 to talk (F21 does not work here)", self.said(lambda: self.fetch(app)))
+        self.assertFalse(hub.engine.transmitting())  # F9 was down and no longer counts
+        hub.press("F12")
+        self.assertTrue(hub.engine.transmitting())
+
+    def test_settings_name_the_push_to_talk_key(self):
+        app = self.signed_in()
+        self.stand_ins()
+        app.settings.update(voice_mode="ptt")
+        for key, wanted in (("f9", "F9"), ("f12", "F12"), ("", "F12"), ("f21", "F12, F21 does not work here")):
+            app.settings["voice_ptt_key"] = key
+            with self.subTest(key=key):
+                self.assertIn(f"Voice activation: Push-to-talk ({wanted})\n", self.menu_text(app))
+                self.assertIn(f"push-to-talk sends while you hold {wanted[:3].rstrip(',')}.", self.menu_text(app, "down", "down", "down"))
+        app.settings["voice_ptt_key"] = "f9"
+        self.assertIn("voice activation: hold F9 to talk", self.said(app.show_settings))
+        app.settings["voice_ptt_key"] = "f21"
+        self.assertIn("voice activation: hold F12 to talk (F21 does not work here)", self.said(app.show_settings))
+        self.assertIn("push-to-talk: hold F12 to talk (F21 does not work here)", self.said(lambda: app.set_voice_mode("ptt")))
+        self.assertEqual(self.on_disk()["voice_ptt_key"], "f21")
+
+    def test_typing_a_key_that_does_not_exist_is_still_refused(self):
+        app = self.signed_in()
+        self.stand_ins()
+        with self.assertRaisesRegex(ValueError, "unknown key"):
+            app.voice_command("ptt f21", None)
+        self.assertEqual(self.on_disk()["voice_ptt_key"], "f12")
 
     def test_other_settings_leave_the_echo_canceller_alone(self):
         app = self.signed_in()
