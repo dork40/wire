@@ -9,6 +9,7 @@ use crate::packet::{END, Packet};
 const LONGEST: usize = 10;
 const ROOM: usize = 24;
 const MEMORY_MS: f64 = 4000.0;
+const MOST_DELAYS: usize = 1000;
 /// Opus sends this little when it only describes the background noise, and then mostly nothing.
 const NOISE_ONLY: usize = 2;
 
@@ -101,7 +102,8 @@ impl Jitter {
         self.last_delay = Some(delay);
         // Only the last seconds: the clocks of two sound cards drift apart.
         self.delays.push_back((now, delay));
-        while self.delays.front().is_some_and(|(at, _)| now - at > MEMORY_MS) {
+        // More than that arrives only from somebody who wants to keep us busy.
+        while self.delays.len() > MOST_DELAYS || self.delays.front().is_some_and(|(at, _)| now - at > MEMORY_MS) {
             self.delays.pop_front();
         }
         if self.delays.len() < 5 {

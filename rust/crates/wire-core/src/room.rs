@@ -167,7 +167,7 @@ impl Room {
                     (record.text, record.edited) = (text.clone(), true);
                     true
                 })?;
-                let done = format!("edited message {}", &id[..6]);
+                let done = format!("edited message {}", start(&id));
                 (json!({"kind": "message_edit", "id": id, "text": text}), Some(done))
             }
             MessageOrder::Delete { code } => {
@@ -177,7 +177,7 @@ impl Room {
                     record.deleted = true;
                     true
                 })?;
-                let done = format!("deleted message {}", &id[..6]);
+                let done = format!("deleted message {}", start(&id));
                 (json!({"kind": "message_delete", "id": id}), Some(done))
             }
             MessageOrder::React { code, reaction } => {
@@ -356,6 +356,11 @@ fn check_text(text: &str) -> Result<()> {
         return Err(Error::Invalid("message is too long (32000 character maximum)"));
     }
     Ok(())
+}
+
+/// Enough of an id for people. One from a damaged file may be shorter.
+fn start(id: &str) -> &str {
+    id.get(..6).unwrap_or(id)
 }
 
 fn valid_reaction(reaction: &str) -> bool {
@@ -581,5 +586,158 @@ mod tests {
         }
         let (_, hello) = a.send("still here", None).unwrap();
         assert!(deliver(&mut b, &hello).event.is_some());
+    }
+
+    use proptest::prelude::*;
+
+    /// Values as somebody with bad intentions would choose them: often the right name, seldom the right thing.
+    fn odd_value(ids: &'static [&'static str]) -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::from),
+            any::<i64>().prop_map(Value::from),
+            any::<f64>().prop_map(Value::from),
+            (-2..70_000_i64).prop_map(Value::from),
+            Just(json!(u64::MAX)),
+            ".{0,40}".prop_map(Value::from),
+            prop::sample::select(ids).prop_map(Value::from),
+            Just(json!("AAAA")),
+            Just(json!("ZXZpbA==")),
+            Just(json!("../../x")),
+            Just(json!("x".repeat(40_000))),
+            Just(json!(hex::encode(Sha256::digest(b"evil")))),
+        ];
+        leaf.prop_recursive(2, 12, 4, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..4).prop_map(Value::from),
+                prop::collection::vec((prop::sample::select(FIELDS), inner), 0..6)
+                    .prop_map(|fields| fields.into_iter().map(|(name, value)| (name.to_owned(), value)).collect()),
+            ]
+        })
+    }
+
+    const FIELDS: &[&str] = &[
+        "id",
+        "kind",
+        "name",
+        "size",
+        "sha256",
+        "offset",
+        "data",
+        "offer",
+        "answer",
+        "contents",
+        "text",
+        "reaction",
+        "sdp",
+        "resolution",
+        "fps",
+        "bitrate",
+        "source",
+        "token",
+        "group",
+        "index",
+        "caps",
+        "loss",
+        "jitter",
+        "t",
+    ];
+    const KINDS: &[&str] = &[
+        "typing",
+        "group_message",
+        "message_read",
+        "message_delivered",
+        "message_edit",
+        "message_delete",
+        "message_react",
+        "file_offer",
+        "file_relay_accept",
+        "file_relay_decline",
+        "file_relay_complete",
+        "file_relay_abort",
+        "image_abort",
+        "webrtc_offer",
+        "webrtc_answer",
+        "webrtc_stop",
+        "webrtc_decline",
+        "offer",
+        "accept",
+        "decline",
+        "start",
+        "chunk",
+        "end",
+        "request",
+        "ping",
+        "pong",
+        "stats",
+        "peers",
+        "",
+    ];
+    const IDS: &[&str] = &["11111111111111111111111111111111", "22222222222222222222222222222222", "", "é"];
+    const CHANNELS: &[Kind] =
+        &[Kind::Message, Kind::Control, Kind::Image, Kind::Voice, Kind::Audio, Kind::File, Kind::FileBinary];
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        Frame(Kind, &'static str, Vec<(&'static str, Value)>),
+        Bytes(Kind, Vec<u8>),
+        Chunk(&'static str, u64, Vec<u8>),
+        Answer(&'static str, What, bool),
+        Piece,
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        let channel = || prop::sample::select(CHANNELS);
+        let fields = prop::collection::vec((prop::sample::select(FIELDS), odd_value(IDS)), 0..8);
+        prop_oneof![
+            6 => (channel(), prop::sample::select(KINDS), fields).prop_map(|(c, k, f)| Step::Frame(c, k, f)),
+            1 => (channel(), prop::collection::vec(any::<u8>(), 0..200)).prop_map(|(c, b)| Step::Bytes(c, b)),
+            2 => (prop::sample::select(IDS), prop_oneof![Just(0), 0..9_u64, any::<u64>()], prop::collection::vec(any::<u8>(), 0..9))
+                .prop_map(|(id, at, data)| Step::Chunk(id, at, data)),
+            2 => (prop::sample::select(IDS), prop_oneof![Just(What::File), Just(What::Image)], any::<bool>())
+                .prop_map(|(id, what, yes)| Step::Answer(id, what, yes)),
+            1 => Just(Step::Piece),
+        ]
+    }
+
+    proptest! {
+        // PROPTEST_CASES gives it more time.
+        /// Whatever an authenticated peer sends: no panic, no file outside the folder, and the room still works.
+        #[test]
+        fn a_hostile_peer_cannot_break_the_room(steps in prop::collection::vec(step(), 1..40)) {
+            let folder = tempfile::tempdir().unwrap();
+            let (mut a, mut b) = rooms(folder.path());
+            for step in steps {
+                let wire = match step {
+                    Step::Frame(channel, kind, fields) => {
+                        let mut frame = json!({"kind": kind, "id": IDS[0], "name": "x", "size": 4, "offset": 0,
+                                               "sha256": hex::encode(Sha256::digest(b"evil"))});
+                        fields.into_iter().for_each(|(name, value)| frame[name] = value);
+                        if kind == "file_offer" && frame["offer"].is_null() {
+                            frame = json!({"kind": kind, "offer": frame});
+                        }
+                        a.session.seal_json(channel, &frame).unwrap()
+                    }
+                    Step::Bytes(channel, bytes) => a.session.seal(channel, &bytes).unwrap(),
+                    Step::Chunk(id, at, data) => a.session.seal_file_chunk(id, at, &data).unwrap(),
+                    Step::Answer(id, what, accept) => {
+                        let _ = b.transfer(TransferOrder::Answer { code: id.into(), what, accept });
+                        continue;
+                    }
+                    Step::Piece => {
+                        let _ = b.next_piece();
+                        continue;
+                    }
+                };
+                let _ = b.receive(&frame_of(&wire));
+            }
+            for entry in fs::read_dir(folder.path()).unwrap() {
+                let name = entry.unwrap().file_name();
+                prop_assert!(["downloads", "history"].iter().any(|known| name == *known), "{name:?}");
+            }
+            let (_, hello) = a.send("still here", None).unwrap();
+            let shown = matches!(deliver(&mut b, &hello).event, Some(RoomEvent::Message { .. }));
+            prop_assert!(shown);
+        }
     }
 }

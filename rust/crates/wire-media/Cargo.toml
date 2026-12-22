@@ -63,5 +63,6 @@ windows = { version = "0.62", features = [
 rustix = { version = "1", features = ["event", "fs", "time"] }
 
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
