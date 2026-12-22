@@ -829,8 +829,10 @@ def handle(sock: socket.socket, address: tuple[str, int]) -> None:
                 if not source_info:
                     send(sock, {"type": "error", "message": "requester is no longer online"})
                 else:
-                    deliver(source, {"type": "accepted", **signed_identity(name, public, sign_public)})
+                    # Tell the accepting side first: once the other side knows, its
+                    # peer-to-peer offer may arrive, and must not overtake this.
                     send(sock, {"type": "accepted", **signed_identity(source_info[0], source_info[2], source_info[4])})
+                    deliver(source, {"type": "accepted", **signed_identity(name, public, sign_public)})
             else:
                 send(sock, {"type": "error", "message": "unknown request"})
     except (ConnectionError, OSError, ValueError, json.JSONDecodeError):

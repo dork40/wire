@@ -11,6 +11,12 @@
 - Two people connecting at the same moment could lose one saved safety key.
 - A room request from someone whose key changed no longer drops the directory
   connection.
+- A friend's connection offer that arrived right after they accepted could be
+  dropped, ending in "could not reach" after 45 seconds or more.
+- With a private server on this machine at another port, Wire no longer starts a
+  second server of its own on 47666. When it does start one (localhost:47666 or
+  `WIRE_LOCAL_DIRECTORY=1`), it listens on this machine only, unless `WIRE_HOST`
+  is set, and stops when Wire exits.
 
 ## 1.8.1
 
