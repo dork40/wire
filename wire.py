@@ -106,9 +106,12 @@ def _audio_modules() -> tuple:
     if _AUDIO_MODULES is None:
         try:
             import sounddevice as sd
-            from pynput import keyboard
         except Exception:
-            sd = keyboard = None
+            sd = None
+        try:
+            from pynput import keyboard
+        except Exception:  # needs an X server on Linux; only push-to-talk depends on it
+            keyboard = None
         _AUDIO_MODULES = (sd, keyboard)
     return _AUDIO_MODULES
 
@@ -207,6 +210,7 @@ FILE_CHUNK_BYTES = 64 * 1024
 # bound by the directory's relay budget: bigger chunks, each with its own hash.
 P2P_FILE_CHUNK_BYTES = 128 * 1024
 P2P_CONNECT_SECONDS = 45
+P2P_RING_SECONDS = 5  # how long to wait for a call before asking for it
 GROUP_RETRY_SECONDS = 20
 DEVICE_LOCAL_SETTINGS = ("voice_input", "voice_output", "voice_input_name", "voice_output_name",
                          "stream_monitor", "stream_window", "stream_source")
@@ -1469,6 +1473,8 @@ def missing_ptt_key(name: object) -> str:
 
 
 def ptt_hint(name: object) -> str:
+    if _keyboard() is None:
+        return "no push-to-talk here, so your microphone stays off"
     missing = missing_ptt_key(name)
     return f"hold {ptt_key_label(usable_ptt_key(name))} to talk" + (f" ({missing})" if missing else "")
 
@@ -1478,7 +1484,12 @@ def ptt_reads_x() -> bool:
     return getattr(getattr(_keyboard(), "Listener", None), "__module__", "") == "pynput.keyboard._xorg"
 
 
-def ptt_wayland_note() -> str:
+def ptt_note() -> str:
+    """What to know about push-to-talk on this desktop, if anything."""
+    if _keyboard() is None:
+        why = ("it needs X11, or XWayland on Wayland" if sys.platform.startswith("linux") and not os.environ.get("DISPLAY")
+               else "Wire cannot read the keyboard")
+        return f"push-to-talk does not work here: {why}. /voice ptt off sends whenever you speak instead"
     if not (os.environ.get("WAYLAND_DISPLAY") and ptt_reads_x()):
         return ""
     return ("on Wayland, Wire only sees this key while an X11 (XWayland) window has the focus. In other windows, "
@@ -1537,7 +1548,7 @@ def voice_processor_factory(settings: dict) -> Callable[[], object]:
 class VoiceHub:
     """Shared microphone/speaker for every live call (mesh group voice)."""
     def __init__(self, settings: dict, on_speaking: Callable[[], None]) -> None:
-        if _sd() is None or _keyboard() is None:
+        if _sd() is None:
             raise ValueError("voice support is not installed; restart Wire after updating")
         try:
             import pywebrtc_audio  # noqa: F401  (checked here so a missing APM gives a clear message)
@@ -1554,10 +1565,12 @@ class VoiceHub:
         self.ptt_presses = 0
         self.ptt_lost = False
         self.ptt_lock = threading.Lock()
+        self.listener = None
         try:
-            self.listener = ptt_listener(self.press, self.release)
-            self.listener.daemon = True
-            self.listener.start()
+            if _keyboard() is not None:
+                self.listener = ptt_listener(self.press, self.release)
+                self.listener.daemon = True
+                self.listener.start()
         except Exception:
             self.engine.close()  # do not leave the microphone open
             raise
@@ -1657,7 +1670,8 @@ class VoiceHub:
         self.ticker_stop.set()
         self.engine.close()
         try:
-            self.listener.stop()
+            if self.listener:
+                self.listener.stop()
         except Exception:
             pass
 
@@ -1688,6 +1702,7 @@ class VoiceCall:
 
 
 class Wire:
+    room_wanted = ""  # whom the user asked for last with /open or /accept, until they do something else
     sync_met = False  # this connection's synced settings have arrived
     sync_waiting = ""  # account with a settings change that waits for them
     sync_soon = ""  # account with a settings change that sync_timer will send
@@ -2484,11 +2499,12 @@ class Wire:
             output_name = next((name for index, name in outputs if index == output_id), "Windows default")
             ptt = self.settings.get("voice_ptt_key")
             ptt_label = ptt_key_label(usable_ptt_key(ptt))
+            ptt_trouble = missing_ptt_key(ptt) if _keyboard() else "does not work here"
             rows = [
                 ("Notifications", "On" if self.settings["notifications"] else "Off"),
                 ("Do Not Disturb", "On" if self.settings["do_not_disturb"] else "Off"),
                 ("Allow group invites", "On" if self.settings["allow_group_invites"] else "Off"),
-                ("Voice activation", "Always on" if self.settings["voice_mode"] == "open" else f"Push-to-talk ({', '.join(filter(None, (ptt_label, missing_ptt_key(ptt))))})"),
+                ("Voice activation", "Always on" if self.settings["voice_mode"] == "open" else f"Push-to-talk ({', '.join(filter(None, (ptt_label, ptt_trouble)))})"),
                 ("Echo cancellation", "On" if self.settings["voice_echo"] else "Off"),
                 ("Noise removal", ("Off", "Light", "Normal", "Strong")[self.settings["voice_noise"]]),
                 ("Auto volume", "On" if self.settings["voice_gain"] else "Off"),
@@ -2512,7 +2528,8 @@ class Wire:
                 "Suppresses Wire notifications and tells the directory you are unavailable.",
                 "When off, the directory rejects new group invitations for you.",
                 f"Always on sends audio continuously; push-to-talk sends while you hold {ptt_label}. /voice ptt <key> changes the key."
-                + (" On Wayland the key only works while an X11 window has the focus." if ptt_wayland_note() else ""),
+                + ("" if not ptt_note() else " On Wayland the key only works while an X11 window has the focus." if _keyboard()
+                   else " Push-to-talk does not work here."),
                 "Applies to your next and current voice calls.",
                 "Higher noise removal can use more CPU.",
                 "Keeps voice volume steady.",
@@ -2656,8 +2673,8 @@ class Wire:
         self.sync_settings()
         self.apply_voice_settings()
         say("voice is always on" if value == "open" else f"voice is push-to-talk: {ptt_hint(self.settings.get('voice_ptt_key'))}")
-        if value == "ptt" and ptt_wayland_note():
-            say(ptt_wayland_note())
+        if value == "ptt" and ptt_note():
+            say(ptt_note())
 
     def set_voice_effects(self, value: str) -> None:
         if value not in ("on", "off"):
@@ -3111,11 +3128,12 @@ class Wire:
         file_id = matches[0]
         if not valid_transfer_id(file_id):
             raise ValueError("invalid file transfer code")
-        state = self.pending_files.pop(file_id)
+        state = self.pending_files[file_id]
         sender, offer = state.get("from"), state.get("offer")
         peer = self.peers.get(str(sender).lower())
         if not peer or not isinstance(offer, dict):
             raise ValueError("open a room with that person before accepting their file")
+        self.pending_files.pop(file_id, None)
         if not accept:
             peer.send_control({"kind": "file_relay_decline", "id": file_id})
             say("file declined; nothing was downloaded")
@@ -3323,7 +3341,10 @@ class Wire:
         share_id = matches[0]
         if accept and screen_viewer_process is _DEFAULT_SCREEN_VIEWER and screen_viewer_backend() is None:
             raise ValueError("cannot show screen shares: install pygame-ce (pip install pygame-ce) or Tk (e.g. pacman -S tk)")
-        state = self.pending_shares.pop(share_id)
+        state = self.pending_shares[share_id]
+        if accept and str(state["from"]).lower() not in self.peers:
+            raise ValueError("open a room with that person before accepting their screen share")
+        self.pending_shares.pop(share_id)
         if not accept:
             peer = self.peers.get(str(state["from"]).lower())
             if peer:
@@ -3333,7 +3354,7 @@ class Wire:
             return
         peer = self.peers.get(str(state["from"]).lower())
         if not peer:
-            raise ValueError("open a room with that person before accepting their screen share")
+            raise ValueError("the room with that person has just closed")
         self.start_worker(self.webrtc_viewer, peer, state)
         say("opening encrypted screen-share viewer...")
 
@@ -3705,8 +3726,8 @@ class Wire:
         activation = "always on" if self.settings.get("voice_mode") == "open" else ptt_hint(self.settings.get("voice_ptt_key"))
         codec = "opus" if opus and wire_voice.libopus() else "pcm (their Wire is older)"
         say(f"voice call connected with {peer.name} ({codec}); {activation}, /hangup to end, /voice stats")
-        if self.settings.get("voice_mode") != "open" and ptt_wayland_note():
-            say(ptt_wayland_note())
+        if self.settings.get("voice_mode") != "open" and ptt_note():
+            say(ptt_note())
         self.broadcast_voice_roster()
 
     def broadcast_voice_roster(self) -> None:
@@ -3939,10 +3960,16 @@ class Wire:
         self.peers[peer.name.lower()] = peer
         if old and old is not peer:
             self.drop_connection(old)
-        if self.room is None:
-            self.room = peer.name.lower()
+        key = peer.name.lower()
+        if self.room_wanted == key:
+            self.room, self.group_room, self.room_wanted = key, None, ""
+        elif self.room is None:
+            self.room = key
         say(f"connected: {peer.name}  fingerprint: {fingerprint(peer.public_key)}")
-        say(f"room open: {peer.name} (type normally; /help for commands)")
+        if self.room == key and not self.group_room:
+            say(f"room open: {peer.name} (type normally; /help for commands)")
+        else:
+            say(f"room ready: {peer.name} (/room {peer.name} to switch to it)")
         self.show_history(peer.name)
         restart_blank_prompt_after_background_output()
         redraw_prompt()
@@ -4208,7 +4235,8 @@ class Wire:
                 self.p2p_expected.pop(name.lower(), None)
         if getattr(sock, "relayed", False):
             say(f"no direct path to {peer.name}; using the encrypted TURN relay (it cannot read your messages)")
-        if entry["purpose"] == "room":
+        # A new connection from someone in a room here means they have lost the old one.
+        if entry["purpose"] == "room" or peer.name.lower() in self.peers:
             self.links.pop(peer.name.lower(), None)
             self.attach(peer)
         else:
@@ -4267,6 +4295,13 @@ class Wire:
     def open_p2p_room(self, name: str, event: threading.Event) -> None:
         if self.p2p and self.p2p.offers_to(name):
             self.p2p_dial(name)
+        elif self.p2p and not event.wait(P2P_RING_SECONDS) and not self.closing.is_set():
+            # They should have called by now. They do not if they still see an
+            # old group connection to us, so ask; ignored if they are at it.
+            try:
+                self.p2p.ring(name)
+            except (OSError, ConnectionError):
+                pass
         if event.wait(P2P_CONNECT_SECONDS) or self.closing.is_set():
             return
         with self.p2p_lock:
@@ -5044,7 +5079,8 @@ monitor through PipeWire or PulseAudio. Wayland needs wf-recorder.""",
   /voice ptt off                 always on: sends only while you speak
   /voice devices                 list microphones and speakers
   /voice input 3 | output 5      choose devices (unplugged headset falls back)
-On Wayland the push-to-talk key only works while an X11 window has the focus.
+On Wayland the push-to-talk key only works while an X11 window has the focus,
+and without XWayland not at all. /voice ptt off works everywhere.
 Echo cancellation, noise removal and auto volume are in /settings.""",
     "history": """/history <name> [ids]
 
@@ -5179,6 +5215,8 @@ def run_client() -> None:
             # A room is normal chat: plain text goes straight to the active person.
             # Prefix commands with / while inside a room, for example /leave.
             room_peer = app.peers.get(app.room or "")
+            if not line.startswith("/") and (app.group_room or room_peer):
+                app.room_wanted = ""  # they went on writing here, so do not switch under their fingers
             if app.group_room and not line.startswith("/"):
                 try:
                     app.send_group_message(app.group_room, line)
@@ -5285,6 +5323,7 @@ def run_client() -> None:
                             raise ValueError(f"no group named {pieces[1]}; /group list shows yours")
                         app.group_room = group["name"].lower()
                         app.room = None
+                        app.room_wanted = ""
                         print(f"group open: {group['name']} (type normally; /group leave {group['name']} to leave)")
                         app.show_group_members(group)
                         app.show_history(f"group-{group['name']}")
@@ -5441,6 +5480,7 @@ def run_client() -> None:
                         app.contacts()  # says so when the block list cannot be read
                     if app.is_blocked(argument):
                         raise ValueError("unblock that user before opening a room")
+                    app.room_wanted = argument.lower()
                     app.server_send({"type": "open", "to": argument})
                 elif command == "accept":
                     if app.name:
@@ -5450,6 +5490,7 @@ def run_client() -> None:
                     public = app.requests.get(argument.lower())
                     if not public:
                         raise ValueError("no pending request from that user")
+                    app.room_wanted = argument.lower()
                     app.server_send({"type": "accept", "from": argument})
                 elif command == "listen":
                     app.listen(int(argument or PORT))
@@ -5457,6 +5498,7 @@ def run_client() -> None:
                     pieces = argument.split()
                     if len(pieces) not in (2, 3):
                         raise ValueError("use: connect <username> <ip-or-host> [port]")
+                    app.room_wanted = pieces[0].lower()
                     app.connect(pieces[0], pieces[1], int(pieces[2]) if len(pieces) == 3 else PORT)
                 elif command == "msg":
                     user, text = argument.split(maxsplit=1)
@@ -5476,6 +5518,7 @@ def run_client() -> None:
                         raise ValueError("not connected to that user")
                     app.room = peer.name.lower()
                     app.group_room = None
+                    app.room_wanted = ""
                     print(f"room open: {peer.name}")
                 elif command == "leave":
                     if app.group_room:

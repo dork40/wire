@@ -57,6 +57,18 @@
 - A call request runs out after 90 seconds and the caller is told. Before, an answer
   hours later still turned on the caller's microphone. `/acceptcall` after that calls
   them back.
+- Voice calls work without an X server (Wayland without XWayland). Before, Wire said
+  voice support was not installed. Only push-to-talk needs X: Wire says that it does
+  not work there and keeps the microphone off until you type `/voice ptt off`.
+- `/accept` and `/open` switch to that person when another chat or a group is open.
+  Before, Wire said "room open" but went on sending what you typed to the old chat.
+  If you go on writing there before they connect, you stay, and Wire says
+  `/room <name>` switches.
+- Opening a room with someone from a group who had just restarted Wire or lost the
+  network could end in a dead room, or in "could not reach", until `/open` was typed
+  again. A screen share from them was then refused.
+- `/share accept` and `/file accept` without an open room no longer use up the
+  request; it can be accepted once the room is open.
 - Two people connecting at the same moment could lose one saved safety key.
 - A room request from someone whose key changed no longer drops the directory
   connection.

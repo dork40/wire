@@ -217,6 +217,36 @@ class PushToTalkTests(Voice):
         self.assertFalse(hub.engine.transmitting())
 
 
+class NoKeyboardTests(Voice):
+    """pynput does not load without an X server. Only push-to-talk needs it."""
+
+    def setUp(self):
+        self.stand_ins(None)
+        self.said = []
+        self.patch(mock.patch.object(wire, "say", self.said.append))
+
+    def test_calls_work_and_only_push_to_talk_does_not(self):
+        settings = {**wire.parse_settings({}), "voice_mode": "open"}
+        hub = wire.VoiceHub(settings, None)
+        self.addCleanup(hub.close)
+        self.assertTrue(hub.engine.transmitting())
+        settings.update(voice_mode="ptt", voice_ptt_key="f8")
+        hub.apply_settings()
+        self.assertFalse(hub.engine.transmitting())  # never on without being asked for
+
+    def test_the_user_is_told(self):
+        app = wire.Wire.__new__(wire.Wire)
+        app.settings, app.voice_hub = wire.parse_settings({}), None
+        app.sync_settings = lambda: None
+        app.change_settings = app.settings.update
+        app.voice_command("ptt f8", None)
+        self.assertNotIn("hold F8", "\n".join(self.said))
+        self.assertIn("push-to-talk does not work here", "\n".join(self.said))
+        self.said.clear()
+        app.voice_command("ptt off", None)
+        self.assertEqual(self.said, ["voice is always on"])
+
+
 class NoSound(Exception):
     """PortAudioError is a plain Exception too."""
 
@@ -461,13 +491,16 @@ class Stream:
     start = abort = close = lambda self: None
 sys.modules["pywebrtc_audio"] = mock.Mock()
 wire.voice_processor_factory = lambda settings: lambda: mock.Mock(stream_delay_ms=40)
-wire._AUDIO_MODULES = (types.SimpleNamespace(RawInputStream=Stream, RawOutputStream=Stream, _terminate=int, _initialize=int),
-                       mock.Mock(Listener=mock.Mock))
+sound = types.SimpleNamespace(RawInputStream=Stream, RawOutputStream=Stream, _terminate=int, _initialize=int)
+if {keys!r}:
+    wire._AUDIO_MODULES = sound, mock.Mock(Listener=mock.Mock)
+else:
+    sys.modules["sounddevice"] = sound  # and the real pynput
 sys.argv = ["wire"]
 wire.main()
 """
 
-    def test_call_to_someone_without_a_sound_device(self):
+    def room(self, keys=True, env=None):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         server = harness.Server(state_dir=tmp.name).start()
@@ -476,8 +509,8 @@ wire.main()
         for name in ("callann", "callbob"):
             home = Path(tmp.name) / name
             home.mkdir()
-            client = harness.Client(name, server, home=home)
-            client.command = [harness.PY, "-c", self.CLIENT.format(root=str(harness.ROOT), silent=str(home / "silent"))]
+            client = harness.Client(name, server, home=home, env=env)
+            client.command = [harness.PY, "-c", self.CLIENT.format(root=str(harness.ROOT), silent=str(home / "silent"), keys=keys)]
             self.addCleanup(client.stop)
             client.start().signup()
             clients.append(client)
@@ -488,8 +521,24 @@ wire.main()
         bob.wait("wants to open a room", 60)
         bob.cmd("/accept callann", "room open", 60)
         ann.wait("room open", 60)
+        return ann, bob
 
-        silent = Path(tmp.name) / "callbob" / "silent"
+    @unittest.skipIf(sys.platform == "darwin", "an X server")
+    def test_call_without_an_x_server(self):
+        ann, bob = self.room(keys=False, env={"DISPLAY": "", "WAYLAND_DISPLAY": "wayland-9"})
+        ann.cmd("/voice open", "voice is always on")
+        ann.cmd("/call", "waiting for them")
+        bob.wait("/acceptcall callann")
+        bob.cmd("/acceptcall callann", "push-to-talk does not work here: it needs X11, or XWayland")
+        said = ann.wait("voice call connected with callbob")
+        self.assertIn("always on", said)
+        self.assertNotIn("push-to-talk does not work", said)
+        bob.cmd("/voice ptt off", "voice is always on")
+        ann.cmd("/hangup", "voice call with callbob ended")
+
+    def test_call_to_someone_without_a_sound_device(self):
+        ann, bob = self.room()
+        silent = bob.home / "silent"
         silent.touch()
         ann.cmd("/call", "waiting for them")
         bob.wait("/acceptcall callann")
