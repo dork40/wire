@@ -37,6 +37,15 @@
   Linux, for example) no longer stops calls from starting. Wire uses F12 on this
   device, says so, and leaves the saved key alone.
 - `/settings` shows the push-to-talk key you set instead of always F12.
+- Push-to-talk with a letter, digit, symbol or Tab: pressing Shift while talking no
+  longer leaves the microphone on after you let go, and the key also works while
+  Shift is down.
+- `/acceptcall` without a working microphone or speaker no longer closes Wire. It
+  says what is wrong, the caller sees that you did not take the call, and
+  `/acceptcall` calls them back once it works. A declined call is shown too.
+- A call only connects if you called that person or accepted their call. Before, a
+  modified Wire in an open room could turn on your microphone by itself.
+- A call that fails to start no longer keeps the microphone open.
 - Two people connecting at the same moment could lose one saved safety key.
 - A room request from someone whose key changed no longer drops the directory
   connection.
