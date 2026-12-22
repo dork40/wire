@@ -7,6 +7,7 @@ on:
     paths:
       - 'rust/**'
       - 'wire-server.py'
+      - 'install-wire-rs.ps1'
       - '.github/workflows/rust-windows.yml'
 
 permissions:
@@ -50,6 +51,12 @@ jobs:
           export WIRE_TEST_PYTHON="$(python -c 'import sys; print(sys.executable)')"
           cargo test --workspace --no-fail-fast -- --include-ignored --skip python
       - run: cargo build --release -p wire-cli
+      - name: Installer, in the PowerShell that comes with Windows
+        shell: powershell
+        run: ./scripts/test-installer.ps1 target/release/wire-rs.exe
+      - name: Installer, in the new PowerShell
+        shell: pwsh
+        run: ./scripts/test-installer.ps1 target/release/wire-rs.exe
       - uses: actions/upload-artifact@v4
         with:
           name: wire-rs-windows
