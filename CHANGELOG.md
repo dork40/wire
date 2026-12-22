@@ -15,6 +15,8 @@
 - Changing a setting before the first sign-in on a new install, or after a damaged
   `settings.json`, no longer replaces the settings on your other devices with
   defaults. Your synced settings are used, with the ones you changed on top.
+- A setting changed while signed out now reaches your other devices at the next
+  sign-in instead of waiting for another change.
 - Two people connecting at the same moment could lose one saved safety key.
 - A room request from someone whose key changed no longer drops the directory
   connection.
