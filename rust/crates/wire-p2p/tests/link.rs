@@ -97,3 +97,30 @@ async fn nonsense_is_refused() {
     let (pending, _) = link::offer(&IceServers::default()).await.unwrap();
     assert!(pending.accept("nonsense").is_err());
 }
+
+/// The answer can take its time, and the other side has begun to knock by then. Every pair has to find each other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_connection_comes_about() {
+    let rounds = std::env::var("ROUNDS").map_or(5, |rounds| rounds.parse().unwrap());
+    let together = std::env::var("TOGETHER").map_or(20, |together| together.parse().unwrap());
+    let pause: u64 = std::env::var("PAUSE").map_or(300, |pause| pause.parse().unwrap());
+    let mut failed = 0;
+    for round in 0..rounds {
+        let pairs = (0..together).map(|n| {
+            tokio::spawn(async move {
+                let servers = IceServers::default();
+                let (pending, offer) = link::offer(&servers).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(n * 7 % 60)).await;
+                let (answering, answer) = link::answer(&offer, &servers).await.unwrap();
+                tokio::time::sleep(Duration::from_millis((n + round) * 13 % pause)).await;
+                let offering = pending.accept(&answer).unwrap();
+                let (a, b) = tokio::join!(offering.open(LIMIT), answering.open(LIMIT));
+                a.is_ok() && b.is_ok()
+            })
+        });
+        for pair in pairs.collect::<Vec<_>>() {
+            failed += usize::from(!pair.await.unwrap());
+        }
+    }
+    assert_eq!(failed, 0, "of {}", rounds * together);
+}

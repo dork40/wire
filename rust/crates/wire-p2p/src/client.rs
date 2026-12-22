@@ -854,6 +854,7 @@ impl State {
 
     async fn connect(&mut self, peer: PeerIdentity, room: bool) {
         let key = peer.name.to_lowercase();
+        self.trace(&format!("connect to {key}"), &key);
         let until = Instant::now() + CONNECT_LIMIT;
         if let Some(expected) = self.expected.get_mut(&key).filter(|expected| expected.identity == peer) {
             // Already being connected, perhaps for a group.
@@ -868,6 +869,18 @@ impl State {
             self.offer(peer);
         } else if !room && let Ok(id) = new_id() {
             self.send(json!({"type": "p2p_signal", "to": peer.name, "id": id, "kind": "ring", "sdp": ""})).await;
+        }
+    }
+
+    /// For finding out why two people do not get connected: WIRE_DEBUG=1.
+    fn trace(&self, what: &str, key: &str) {
+        if std::env::var_os("WIRE_DEBUG").is_some() {
+            let expected = self.expected.get(key).map(|expected| expected.answering.is_some());
+            let (room, now) = (self.rooms.contains_key(key), unix_time() % 1000);
+            eprintln!(
+                "wire: {now} {what}; expected (answering): {expected:?}, room: {room}, offers: {}",
+                self.offers.len()
+            );
         }
     }
 
@@ -899,6 +912,7 @@ impl State {
 
     async fn signal(&mut self, from: String, id: String, kind: &str, sdp: &str) {
         let key = from.to_lowercase();
+        self.trace(&format!("{kind} {} from {key}", id.get(..6).unwrap_or("")), &key);
         match kind {
             "answer" if self.offers.get(&id).is_some_and(|offer| offer.peer.name.to_lowercase() == key) => {
                 let Some(Offer { peer, pending, .. }) = self.offers.remove(&id) else { return };
@@ -991,6 +1005,7 @@ impl State {
             }
             Internal::GroupMessage { peer, group, id, text } => self.group_message(peer, &group, id, text).await,
             Internal::Connected(peer, Ok(connection)) => {
+                self.trace(&format!("connected with {}", peer.name), &peer.name.to_lowercase());
                 let (session, link) = *connection;
                 self.open_room(peer, session, link).await;
             }
@@ -1004,6 +1019,7 @@ impl State {
             }
             Internal::RoomEnded(peer, number) => {
                 let key = peer.to_lowercase();
+                self.trace(&format!("link {number} with {key} ended"), &key);
                 // Only the room that ended: a newer one with the same person stays.
                 if self.rooms.get(&key).is_some_and(|room| room.number != number) {
                     return;

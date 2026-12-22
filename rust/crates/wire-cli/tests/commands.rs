@@ -341,3 +341,51 @@ fn a_program_that_is_told_to_stop_says_goodbye() {
     assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
     a.has_ended();
 }
+
+/// Two members who have never talked write to the group at the same moment, so both begin to connect. Again and again.
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON"]
+fn members_who_connect_at_the_same_moment_find_each_other() {
+    let rounds: usize = std::env::var("ROUNDS").map_or(3, |rounds| rounds.parse().unwrap());
+    let server = Server::start();
+    let homes = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let mut people: Vec<Client> = Vec::new();
+    for (home, name) in homes.iter().zip(["amember1", "bmember2", "cmember3"]) {
+        let mut person = Client::start(Program::Rust, name, home.path(), &server);
+        person.sign_up();
+        people.push(person);
+    }
+    let [a, b, c] = &mut people[..] else { panic!() };
+    for other in [&mut *b, &mut *c] {
+        a.send(&format!("/friend add {}", other.name));
+        other.wait("friend request from amember1");
+        other.send("/friend accept amember1");
+        a.wait(&format!("friends with {}", other.name));
+    }
+    a.send("/group create crew bmember2 cmember3");
+    for other in [&mut *b, &mut *c] {
+        other.wait("invited you to group crew");
+        other.send("/group accept crew");
+    }
+    for round in 0..rounds {
+        ask_until(b, "/group list", "[3/3 online]");
+        ask_until(c, "/group list", "[3/3 online]");
+        for person in [&mut *b, &mut *c] {
+            person.skip();
+            person.send("/group open crew");
+            person.wait("group open: crew");
+        }
+        let start = Instant::now();
+        b.send(&format!("b in round {round}"));
+        sleep(Duration::from_millis((round * 7 % 40) as u64));
+        c.send(&format!("c in round {round}"));
+        c.wait(&format!("bmember2 > b in round {round}"));
+        b.wait(&format!("cmember3 > c in round {round}"));
+        assert!(start.elapsed() < Duration::from_secs(10), "round {round}: {:?}", start.elapsed());
+        for person in [&mut *b, &mut *c] {
+            person.send("/logout");
+            person.wait("signed out");
+            person.log_in();
+        }
+    }
+}
