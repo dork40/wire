@@ -1,15 +1,21 @@
 """A fast peer-to-peer offer right after "accepted", and the bundled local server."""
 import json
 import os
+import socket
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 # Test the checkout, not a wire installed in site-packages.
+sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import harness
 import wire
 
 KEY = b"k" * 32
@@ -149,6 +155,129 @@ class LocalServerTests(unittest.TestCase):
                 mock.patch.object(sys, "argv", ["wire"]):
             wire.main()
         server.terminate.assert_called_once_with()
+
+
+class SharedLocalServerTests(unittest.TestCase):
+    """Several wires on one machine, with real servers on a free port."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.port = harness.free_port()
+        for patcher in (mock.patch.object(wire, "DATA", self.root / "wire"),
+                        mock.patch.object(wire, "DEFAULT_DIRECTORY_PORT", self.port),
+                        mock.patch.dict(os.environ, {"WIRE_STATE": str(self.root / "state")})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        os.environ.pop("WIRE_HOST", None)
+
+    def wire(self):
+        one = wire.LocalDirectory()
+        self.addCleanup(one.stop)
+        one.ensure(starting=True)
+        return one
+
+    def listening(self):
+        with socket.socket() as probe:
+            probe.settimeout(1)
+            return probe.connect_ex(("127.0.0.1", self.port)) == 0
+
+    def wait_until_listening(self):
+        deadline = time.time() + 15
+        while not self.listening():
+            self.assertLess(time.time(), deadline, "the local server did not start")
+            time.sleep(0.05)
+
+    def three(self):
+        first = self.wire()
+        self.wait_until_listening()
+        return first, self.wire(), self.wire()
+
+    def test_the_server_lives_until_the_last_wire_has_gone(self):
+        first, second, third = self.three()
+        self.assertEqual((first.server is None, second.server, third.server), (False, None, None))
+        first.stop()
+        self.assertFalse(self.listening())
+        second.ensure()
+        self.assertTrue(self.listening())
+        third.ensure()
+        self.assertIsNone(third.server)
+        second.stop()
+        third.ensure()
+        self.assertTrue(self.listening())
+        third.stop()
+        self.assertFalse(self.listening())
+
+    def test_a_wire_that_did_not_start_it_leaves_it_running(self):
+        _first, second, _third = self.three()
+        second.stop()
+        self.assertTrue(self.listening())
+
+    def test_only_one_of_the_others_starts_it_again(self):
+        first, *others = self.three()
+        first.stop()
+        workers = [threading.Thread(target=one.ensure) for one in others]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(20)
+        self.assertEqual(sum(one.server is not None for one in others), 1)
+
+    def test_nothing_is_started_once_wire_is_closing(self):
+        first, second, _third = self.three()
+        first.stop()
+        second.stop()
+        second.ensure()
+        self.assertFalse(self.listening())
+
+    def test_a_server_the_user_runs_is_not_replaced(self):
+        own = socket.create_server(("127.0.0.1", self.port))
+        one = self.wire()
+        one.ensure()
+        own.close()
+        one.ensure()  # it is being restarted, say
+        self.assertIsNone(one.server)
+        self.assertFalse(self.listening())
+
+    def test_only_a_sign_in_to_this_machine_starts_it(self):
+        app = wire.Wire()
+        app.require_login = lambda: None
+        local = mock.Mock()
+        with mock.patch.object(wire, "LOCAL_DIRECTORY", local), \
+                mock.patch.object(wire, "open_directory_socket", side_effect=ConnectionRefusedError):
+            for host, port, calls in (("example.org", self.port, 0), ("localhost", self.port + 1, 0), ("localhost", self.port, 1)):
+                with self.assertRaises(ConnectionRefusedError):
+                    app.connect_server(host, port)
+                self.assertEqual(local.ensure.call_count, calls)
+
+    @unittest.skipIf(os.name == "nt", "passwords cannot be typed through a pipe on Windows")
+    def test_two_real_wires(self):
+        data = self.root / "home" / "data" / "wire"
+        data.mkdir(parents=True)
+        (data / "server.json").write_text(json.dumps({"mode": "private", "host": "localhost", "port": self.port}))
+        clients = []
+        for name in ("sharedann", "sharedbob"):
+            one = harness.Client(name, self, home=self.root / "home")
+            one.command = [harness.PY, "-c", f"import sys; sys.path.insert(0, {str(harness.ROOT)!r}); import wire; "
+                                             f"wire.DEFAULT_DIRECTORY_PORT = {self.port}; sys.argv = ['wire']; wire.main()"]
+            one.private = lambda one=one: one.wait("type /help")
+            self.addCleanup(one.stop)
+            one.start()
+            one.private()
+            self.wait_until_listening()
+            one.signup()
+            clients.append(one)
+        ann, bob = clients
+        since = bob.mark()
+        ann.stop()
+        bob.wait("directory reconnected", 40, since)
+        bob.cmd("/friends", "FRIENDS")
+        if sys.platform == "linux":
+            shown = subprocess.run(["ss", "-Hltn", f"sport = :{self.port}"], capture_output=True, text=True).stdout
+            self.assertEqual([line.split()[3] for line in shown.splitlines()], [f"127.0.0.1:{self.port}"])
+        bob.stop()
+        self.assertFalse(self.listening())
 
 
 if __name__ == "__main__":

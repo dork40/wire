@@ -91,6 +91,10 @@ try:
     import msvcrt
 except ImportError:
     msvcrt = None
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 _AUDIO_MODULES: Optional[tuple] = None
 
@@ -119,6 +123,7 @@ APP = "wire"
 PORT = 46565
 DEFAULT_DIRECTORY_HOST = "wirecmd.ddns.net"
 DEFAULT_DIRECTORY_PORT = 47666
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 RELEASE_MANIFEST_URL = "https://api.github.com/repos/dork40/wire/contents/release-manifest.json?ref=main"
 RELEASE_SIGNING_PUBLIC_KEY = "BRO0YhoJwdmaB3ezYutx7VVbaSI205xR2x0pjS+H53M="
 # Account data must never live beside a versioned package/executable.  Updates,
@@ -1062,20 +1067,120 @@ def enable_terminal_color() -> None:
         pass
 
 
+def local_directory_listening() -> bool:
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.settimeout(0.2)
+    try:
+        probe.connect(("127.0.0.1", DEFAULT_DIRECTORY_PORT))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+class LocalDirectory:
+    """The bundled server that every wire on this machine shares.
+
+    The wire that started it holds a lock on a file for as long as it runs. The
+    others can tell from that lock that the server will stop with that wire, and
+    then one of them starts it again. A server the user runs has no such lock and
+    is never replaced."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.server: Optional[subprocess.Popen] = None
+        self.held = None  # the open lock file while this wire is the one running the server
+        self.shared = False  # the server we use was started by a wire
+        self.stopped = False
+
+    def take(self) -> bool:
+        """Become the wire that runs the server; False while another one is."""
+        if self.held:
+            return True
+        try:
+            DATA.mkdir(parents=True, exist_ok=True)
+            handle = open(DATA / "local-server.lock", "a+b")
+        except OSError:
+            return False
+        try:
+            if fcntl is not None:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            elif msvcrt is not None:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except (BlockingIOError, PermissionError):  # Linux and Windows for "someone has it"
+            handle.close()
+            return False
+        except OSError:
+            pass  # no locks on this file system; run the server without telling the others
+        self.held = handle
+        return True
+
+    def release(self) -> None:
+        if self.held:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(self.held, fcntl.LOCK_UN)
+                elif msvcrt is not None:
+                    self.held.seek(0)
+                    msvcrt.locking(self.held.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass  # closing the file lets go of it as well
+            self.held.close()
+            self.held = None
+
+    def ensure(self, starting: bool = False) -> None:
+        """Start the server when wire starts, or when the wire that ran it has gone."""
+        with self.lock:
+            if self.stopped:
+                return
+            if self.server and self.server.poll() is not None:
+                self.server = None  # it crashed, or could not get the port
+                self.release()
+            if local_directory_listening():
+                if self.server is None:
+                    self.shared = not self.take()
+                    self.release()
+                return
+            if not (starting or self.shared):
+                return
+            if not self.take():
+                self.shared = True  # another wire is starting it, or on its way out
+                return
+            self.server = ensure_local_directory()
+            self.shared = self.server is not None
+            if not self.shared:
+                self.release()
+                return
+            if not starting:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and self.server.poll() is None and not local_directory_listening():
+                    time.sleep(0.1)
+
+    def stop(self) -> None:
+        with self.lock:
+            self.stopped = True
+            if self.server:
+                self.server.terminate()
+                try:
+                    self.server.wait(5)  # the port is free before another wire may take over
+                except subprocess.TimeoutExpired:
+                    self.server.kill()
+                self.server = None
+            self.release()
+
+
+LOCAL_DIRECTORY = LocalDirectory()
+
+
 def ensure_local_directory() -> Optional[subprocess.Popen]:
     """Start the bundled directory only when one is not already listening.
 
     Returns the process we started, so main() can stop it again. It listens on
     this machine only, unless WIRE_HOST asks for more."""
-    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    probe.settimeout(0.2)
-    try:
-        probe.connect(("127.0.0.1", DEFAULT_DIRECTORY_PORT))
+    if local_directory_listening():
         return None
-    except OSError:
-        pass
-    finally:
-        probe.close()
     try:
         server_command = (
             [str(Path(sys.executable).with_name("wire-server.exe"))]
@@ -1102,7 +1207,7 @@ def local_directory_requested() -> bool:
     try:
         configured = load_directory_config()
         # Any other port is a server the user runs; ours would not even be used.
-        return (configured["host"].lower() in ("localhost", "127.0.0.1", "::1")
+        return (configured["host"].lower() in LOCAL_HOSTS
                 and configured["port"] == DEFAULT_DIRECTORY_PORT)
     except (OSError, ValueError, KeyError, json.JSONDecodeError):
         return False
@@ -3925,6 +4030,8 @@ class Wire:
         if self.server:
             self.server.close()
             self.server = None
+        if str(host).lower() in LOCAL_HOSTS and int(port) == DEFAULT_DIRECTORY_PORT:
+            LOCAL_DIRECTORY.ensure()
         sock, tls_public = open_directory_socket(str(host), int(port), timeout=8)
         self.directory_public = tls_public
         try:
@@ -4643,12 +4750,14 @@ def main() -> None:
         print(render_help(" ".join(sys.argv[2:])))
         return
     enable_terminal_color()
-    local_server = ensure_local_directory() if local_directory_requested() else None
+    global LOCAL_DIRECTORY
+    LOCAL_DIRECTORY = LocalDirectory()
+    if local_directory_requested():
+        LOCAL_DIRECTORY.ensure(starting=True)
     try:
         run_client()
     finally:
-        if local_server:
-            local_server.terminate()
+        LOCAL_DIRECTORY.stop()
 
 
 def run_client() -> None:
