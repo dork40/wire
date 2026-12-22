@@ -1,0 +1,544 @@
+//! `/share`: what the user typed, and the shares that are going on.
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use wire_core::share::{ShareKind, ShareOffer, ShareSignal};
+use wire_core::{Error, Result, new_id, printable};
+use wire_media::desktop::{self, Target, Targets};
+use wire_media::quality::Wish;
+use wire_media::session::{self, Event, Events, OpenSource, OpenViewer, Report, Running};
+use wire_media::synthetic::{Hidden, MadeUp, Seen};
+use wire_media::transport::{self, PendingShare};
+use wire_media::video::fit;
+use wire_p2p::client::Client;
+
+const USAGE: &str = "use: /share [--window <n|title>] [--monitor <n|name>] [--quality auto|manual] \
+[--res 720p|1080p|1440p|WxH] [--fps 15|24|30|60] | /share windows | /share accept|decline <code> | \
+/share pause|resume|stop|leave|stats";
+const SIZES: [(u32, u32); 7] =
+    [(640, 360), (854, 480), (1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)];
+const SPEEDS: [u32; 4] = [15, 24, 30, 60];
+/// The first characters of an id that people type.
+const CODE: usize = 6;
+const MOST_OFFERS: usize = 16;
+/// Titles of our own viewers, which are not offered for sharing.
+const VIEWER_TITLE: &str = "Wire screen share - ";
+
+fn invalid(text: impl Into<String>) -> Error {
+    Error::Media(text.into())
+}
+
+/// Splits like a shell, so titles with spaces can be quoted.
+fn words(text: &str) -> Vec<String> {
+    let (mut words, mut word, mut quote) = (Vec::new(), None::<String>, None);
+    for c in text.chars() {
+        match (quote, c) {
+            (Some(open), _) if c == open => quote = None,
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            (None, _) if c.is_whitespace() => words.extend(word.take()),
+            _ => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    words
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Options {
+    wish: Wish,
+    target: Option<Target>,
+}
+
+fn parse(words: &[String], targets: &Targets) -> Result<Options> {
+    let mut options = Options::default();
+    let mut manual = false;
+    let mut rest = words.iter();
+    while let Some(word) = rest.next() {
+        if word == "--audio" {
+            return Err(invalid("system sound is not part of this version yet"));
+        }
+        if word == "--no-audio" {
+            continue;
+        }
+        let value = rest.next().ok_or_else(|| invalid(USAGE))?;
+        match word.trim_start_matches("--") {
+            "quality" => match value.to_lowercase().as_str() {
+                "auto" => manual = false,
+                "manual" => manual = true,
+                _ => return Err(invalid("--quality must be auto or manual")),
+            },
+            "res" => options.wish.size = Some(size(value)?),
+            "fps" => {
+                let fps = value.parse().ok().filter(|fps| SPEEDS.contains(fps));
+                options.wish.fps = Some(fps.ok_or_else(|| invalid("--fps must be 15, 24, 30 or 60"))?);
+            }
+            "monitor" => {
+                let number = value.parse().ok().and_then(|n: usize| targets.monitors.get(n.wrapping_sub(1)));
+                let name = number.or_else(|| targets.monitors.iter().find(|name| name.eq_ignore_ascii_case(value)));
+                let name =
+                    name.ok_or_else(|| invalid(format!("no such display; there {}", listed(&targets.monitors))))?;
+                options.target = Some(Target::Monitor(name.clone()));
+            }
+            "window" => options.target = Some(Target::Window(window(value, targets)?.id.clone())),
+            _ => return Err(invalid(USAGE)),
+        }
+    }
+    if manual {
+        // As in the Python client's settings: 720p30 until something else is chosen.
+        options.wish.size.get_or_insert((1280, 720));
+        options.wish.fps.get_or_insert(30);
+    } else if options.wish.size.is_some() || options.wish.fps.is_some() {
+        options.wish.fps.get_or_insert(60);
+        options.wish.size.get_or_insert((1920, 1200));
+    }
+    Ok(options)
+}
+
+fn listed(names: &[String]) -> String {
+    match names {
+        [] => "are none".into(),
+        [one] => format!("is {one}"),
+        many => format!("are {}", many.join(", ")),
+    }
+}
+
+fn size(value: &str) -> Result<(u32, u32)> {
+    let value = value.to_lowercase();
+    let known = |(width, height): &&(u32, u32)| value == format!("{height}p") || value == format!("{width}x{height}");
+    let names = SIZES.map(|(_, height)| format!("{height}p")).join(", ");
+    SIZES.iter().find(known).copied().ok_or_else(|| invalid(format!("--res must be one of {names}")))
+}
+
+/// A number from the list, the whole title, a part of it, or the program's name.
+fn window<'a>(value: &str, targets: &'a Targets) -> Result<&'a desktop::Window> {
+    let windows = shareable(targets);
+    if let Some(window) = value.parse().ok().and_then(|n: usize| windows.get(n.wrapping_sub(1))) {
+        return Ok(window);
+    }
+    let value = value.to_lowercase();
+    let whole = windows.iter().find(|window| window.title.to_lowercase() == value);
+    let part = || windows.iter().find(|window| window.title.to_lowercase().contains(&value));
+    let app = || windows.iter().find(|window| window.app.to_lowercase().contains(&value));
+    let found = whole.or_else(part).or_else(app);
+    found.copied().ok_or_else(|| invalid("no open window matches that; see /share windows"))
+}
+
+fn shareable(targets: &Targets) -> Vec<&desktop::Window> {
+    targets.windows.iter().filter(|window| !window.title.starts_with(VIEWER_TITLE)).collect()
+}
+
+/// Made-up pictures and no windows, for automated tests.
+fn made_up() -> bool {
+    std::env::var_os("WIRE_TEST_MEDIA").is_some()
+}
+
+const MADE_UP: (u32, u32) = (1280, 720);
+
+fn targets() -> Result<Targets> {
+    if made_up() {
+        let window = |id: &str| desktop::Window { id: id.into(), title: format!("Test {id}"), app: "test".into() };
+        return Ok(Targets { monitors: vec!["TEST-1".into()], windows: vec![window("one"), window("two")] });
+    }
+    desktop::targets().map_err(Error::Media)
+}
+
+struct Ours {
+    id: String,
+    peer: String,
+    kind: ShareKind,
+    size: (u32, u32),
+    wish: Wish,
+    waiting: Option<(PendingShare, OpenSource)>,
+    running: Option<Running>,
+}
+
+struct Watching {
+    peer: String,
+    running: Option<Running>,
+}
+
+/// Something that happened to a share, by its id.
+pub enum News {
+    Media(String, Event),
+}
+
+pub struct Shares {
+    news: mpsc::UnboundedSender<News>,
+    ours: Vec<Ours>,
+    /// Offers nobody has answered yet, with who made them.
+    offers: Vec<(String, ShareOffer)>,
+    watching: HashMap<String, Watching>,
+}
+
+impl Shares {
+    pub fn new() -> (Shares, mpsc::UnboundedReceiver<News>) {
+        let (news, receiver) = mpsc::unbounded_channel();
+        (Shares { news, ours: Vec::new(), offers: Vec::new(), watching: HashMap::new() }, receiver)
+    }
+
+    fn events(&self, id: &str) -> Events {
+        let (news, id) = (self.news.clone(), id.to_owned());
+        Arc::new(move |event| drop(news.send(News::Media(id.clone(), event))))
+    }
+
+    /// Everything after `/share`. `room` is the person in the open room.
+    pub async fn command(&mut self, client: &Client, room: Option<&str>, line: &str) -> Result<()> {
+        let words = words(line);
+        match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["windows"] => list(&targets()?),
+            ["accept", code] => self.accept(client, code).await?,
+            ["decline", code] => {
+                let (peer, offer) = self.take_offer(code)?;
+                client.share_signal(&peer, &ShareSignal::Declined { id: offer.id }).await?;
+                println!("screen share declined");
+            }
+            ["stop" | "close"] => self.stop(client).await?,
+            ["leave"] => self.leave(client, None).await?,
+            ["leave", name] => self.leave(client, Some(name)).await?,
+            ["pause"] => self.pause(true)?,
+            ["resume"] => self.pause(false)?,
+            ["stats"] => self.stats(),
+            [first, ..] if !first.starts_with("--") => return Err(invalid(USAGE)),
+            _ => {
+                let room = room.ok_or(Error::Invalid("open a room with someone first"))?;
+                self.start(client, room, &words).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn start(&mut self, client: &Client, peer: &str, words: &[String]) -> Result<()> {
+        if !self.ours.is_empty() {
+            return Err(Error::Invalid("you are already sharing; /share stop ends that"));
+        }
+        let targets = targets()?;
+        let Options { wish, target } = parse(words, &targets)?;
+        let target = match target {
+            Some(target) => target,
+            None => Target::Monitor(targets.monitors.first().ok_or(Error::Invalid("no display found"))?.clone()),
+        };
+        let size = if made_up() { MADE_UP } else { desktop::size(&target).map_err(Error::Media)? };
+        let kind = if matches!(target, Target::Window(_)) { ShareKind::Window } else { ShareKind::Screen };
+        let open: OpenSource = if made_up() {
+            Box::new(|settings, _| Ok(Box::new(MadeUp::open(MADE_UP, settings)?)))
+        } else {
+            Box::new(move |settings, software| desktop::open_source(&target, settings, software))
+        };
+        self.offer(client, peer, kind, size, wish, open).await?;
+        println!("screen share offered to {peer}; waiting for them to accept");
+        Ok(())
+    }
+
+    async fn offer(
+        &mut self,
+        client: &Client,
+        peer: &str,
+        kind: ShareKind,
+        size: (u32, u32),
+        wish: Wish,
+        open: OpenSource,
+    ) -> Result<()> {
+        let route = client.share_route(peer).await?;
+        let bitrate = wish.highest_bitrate(size);
+        let (pending, sdp) = transport::offer(&route.servers, bitrate).await.map_err(Error::Media)?;
+        let id = new_id()?;
+        let announced = wish.size.map_or(size, |limit| fit(size, limit));
+        let fps = wish.fps.unwrap_or(60);
+        let offer = ShareOffer { id: id.clone(), sdp, kind, size: announced, fps, bitrate };
+        client.share_signal(peer, &ShareSignal::Offer(offer)).await?;
+        let waiting = Some((pending, open));
+        self.ours.push(Ours { id, peer: peer.to_owned(), kind, size, wish, waiting, running: None });
+        Ok(())
+    }
+
+    fn take_offer(&mut self, code: &str) -> Result<(String, ShareOffer)> {
+        let code = code.to_lowercase();
+        let mut found = self.offers.iter().enumerate().filter(|(_, (_, offer))| offer.id.starts_with(&code));
+        match (found.next(), found.next()) {
+            (Some((index, _)), None) => Ok(self.offers.remove(index)),
+            _ => Err(Error::Invalid("no pending screen share with that code")),
+        }
+    }
+
+    async fn accept(&mut self, client: &Client, code: &str) -> Result<()> {
+        let (peer, offer) = self.take_offer(code)?;
+        let route = client.share_route(&peer).await?;
+        println!("opening encrypted screen-share viewer...");
+        let (link, sdp) = transport::answer(&offer.sdp, &route.servers).await.map_err(Error::Media)?;
+        client.share_signal(&peer, &ShareSignal::Answer { id: offer.id.clone(), sdp }).await?;
+        let title = format!("{VIEWER_TITLE}{peer}");
+        let open: OpenViewer = if made_up() {
+            Box::new(|_| Ok(Box::new(Hidden::open(Arc::new(Mutex::new(Seen::default())))?)))
+        } else {
+            Box::new(move |software| desktop::open_viewer(&title, software))
+        };
+        let running = session::watch(link, open, self.events(&offer.id));
+        self.watching.insert(offer.id, Watching { peer, running: Some(running) });
+        Ok(())
+    }
+
+    /// Ends only what this side shares.
+    async fn stop(&mut self, client: &Client) -> Result<()> {
+        if self.ours.is_empty() {
+            println!("you are not sharing");
+            return Ok(());
+        }
+        for Ours { id, peer, running, .. } in std::mem::take(&mut self.ours) {
+            finish(running).await;
+            // The room may be closed already.
+            let _ = client.share_signal(&peer, &ShareSignal::Stopped { id }).await;
+        }
+        println!("screen share stopped");
+        Ok(())
+    }
+
+    /// Stops watching. The other person's share ends, ours goes on.
+    async fn leave(&mut self, client: &Client, name: Option<&str>) -> Result<()> {
+        let fits = |watching: &Watching| name.is_none_or(|name| watching.peer.eq_ignore_ascii_case(name));
+        let ids: Vec<String> = self.watching.iter().filter(|(_, w)| fits(w)).map(|(id, _)| id.clone()).collect();
+        if ids.is_empty() {
+            return Err(Error::Invalid("you are not watching a share"));
+        }
+        for id in ids {
+            let Some(Watching { peer, running }) = self.watching.remove(&id) else { continue };
+            finish(running).await;
+            let _ = client.share_signal(&peer, &ShareSignal::Stopped { id }).await;
+            println!("no longer watching {peer}");
+        }
+        Ok(())
+    }
+
+    fn pause(&self, paused: bool) -> Result<()> {
+        let mut running = self.ours.iter().filter_map(|ours| ours.running.as_ref()).peekable();
+        if running.peek().is_none() {
+            return Err(Error::Invalid("you are not sharing"));
+        }
+        running.for_each(|running| running.pause(paused));
+        println!("{}", if paused { "screen share paused" } else { "screen share resumed" });
+        Ok(())
+    }
+
+    fn stats(&self) {
+        if self.ours.is_empty() && self.watching.is_empty() {
+            println!("no active screen share");
+        }
+        for ours in &self.ours {
+            match &ours.running {
+                Some(running) => println!("sharing with {}: {}", ours.peer, describe(&running.report(), "sent")),
+                None => println!("sharing with {}: waiting for them to accept", ours.peer),
+            }
+        }
+        for watching in self.watching.values() {
+            if let Some(running) = &watching.running {
+                println!("watching {}: {}", watching.peer, describe(&running.report(), "shown"));
+            }
+        }
+    }
+
+    /// Something the other person's client said about a share.
+    pub async fn signal(&mut self, peer: &str, signal: ShareSignal) {
+        match signal {
+            ShareSignal::Offer(offer) => {
+                let (code, (width, height)) = (&offer.id[..CODE], offer.size);
+                println!("{peer} wants to share their screen ({width}x{height}).");
+                println!("Type /share accept {code} or /share decline {code}");
+                self.offers.push((peer.to_owned(), offer));
+                // Nobody can pile them up.
+                if self.offers.len() > MOST_OFFERS {
+                    self.offers.remove(0);
+                }
+            }
+            ShareSignal::Answer { id, sdp } => {
+                let events = self.events(&id);
+                let Some(ours) = self.ours.iter_mut().find(|ours| ours.id == id && same(&ours.peer, peer)) else {
+                    return;
+                };
+                let Some((pending, open)) = ours.waiting.take() else { return };
+                match pending.accept(&sdp) {
+                    Ok(link) => ours.running = Some(session::send(link, open, ours.wish, ours.size, events)),
+                    Err(problem) => {
+                        println!("screen share failed: {problem}");
+                        self.ours.retain(|ours| ours.id != id);
+                    }
+                }
+            }
+            ShareSignal::Declined { id } => {
+                if let Some(ours) = self.take_ours(&id, peer) {
+                    finish(ours.running).await;
+                    println!("screen share declined by the other person");
+                }
+            }
+            ShareSignal::Stopped { id } => {
+                let offers = self.offers.len();
+                self.offers.retain(|(from, offer)| offer.id != id || !same(from, peer));
+                let running = match self.take_ours(&id, peer) {
+                    Some(ours) => ours.running,
+                    None if self.watching.get(&id).is_some_and(|watching| same(&watching.peer, peer)) => {
+                        self.watching.remove(&id).and_then(|watching| watching.running)
+                    }
+                    None if self.offers.len() < offers => None,
+                    None => return,
+                };
+                finish(running).await;
+                println!("screen share ended by the other person");
+            }
+        }
+    }
+
+    fn take_ours(&mut self, id: &str, peer: &str) -> Option<Ours> {
+        let index = self.ours.iter().position(|ours| ours.id == id && same(&ours.peer, peer))?;
+        Some(self.ours.remove(index))
+    }
+
+    /// The room is closed: nothing can be agreed on any more, so nothing keeps running.
+    pub async fn peer_left(&mut self, peer: &str) {
+        self.offers.retain(|(from, _)| !same(from, peer));
+        let gone: Vec<Ours> = self.ours.extract_if(.., |ours| same(&ours.peer, peer)).collect();
+        for ours in gone {
+            finish(ours.running).await;
+            println!("screen share stopped");
+        }
+        let gone: Vec<Watching> =
+            self.watching.extract_if(|_, watching| same(&watching.peer, peer)).map(|(_, watching)| watching).collect();
+        for watching in gone {
+            finish(watching.running).await;
+        }
+    }
+
+    pub async fn news(&mut self, client: &Client, News::Media(id, event): News) {
+        match event {
+            Event::Started(engine) => {
+                if let Some(ours) = self.ours.iter().find(|ours| ours.id == id) {
+                    println!("screen share: {} sees your {} ({engine})", ours.peer, what(ours.kind));
+                } else if let Some(watching) = self.watching.get(&id) {
+                    println!("screen share: showing {}'s screen ({engine})", watching.peer);
+                }
+            }
+            Event::Changed(settings) => {
+                println!("screen share: now {}x{} at {} fps", settings.width, settings.height, settings.fps);
+            }
+            Event::Ended(reason) => {
+                let ours = self.ours.iter().position(|ours| ours.id == id).map(|index| self.ours.remove(index));
+                let peer = match (ours, self.watching.remove(&id)) {
+                    (Some(ours), _) => ours.peer,
+                    (None, Some(watching)) => watching.peer,
+                    (None, None) => return, // Already ended by a command or by the other side's message.
+                };
+                let _ = client.share_signal(&peer, &ShareSignal::Stopped { id }).await;
+                println!("screen share ended{}", reason.map(|reason| format!(": {reason}")).unwrap_or_default());
+            }
+        }
+    }
+}
+
+fn same(one: &str, other: &str) -> bool {
+    one.to_lowercase() == other.to_lowercase()
+}
+
+/// Waits until screen, camera or window is released, without holding up the network.
+async fn finish(running: Option<Running>) {
+    let done = tokio::task::spawn_blocking(move || drop(running));
+    let _ = tokio::time::timeout(Duration::from_secs(3), done).await;
+}
+
+fn what(kind: ShareKind) -> &'static str {
+    match kind {
+        ShareKind::Screen => "screen",
+        ShareKind::Window => "window",
+        ShareKind::Camera => "camera",
+    }
+}
+
+fn list(targets: &Targets) {
+    let windows = shareable(targets);
+    if windows.is_empty() {
+        println!("no shareable windows found");
+        return;
+    }
+    println!("windows you can share:");
+    for (number, window) in windows.iter().enumerate() {
+        println!("  {}. {}  ({})", number + 1, printable(&window.title), printable(&window.app));
+    }
+    println!("share one with /share --window <number or part of the title>");
+    if targets.monitors.len() > 1 {
+        println!("displays, for --monitor: {}", targets.monitors.join(", "));
+    }
+}
+
+fn describe(report: &Report, done: &str) -> String {
+    let size = report.settings.map(|s| format!("{}x{} at {} fps, ", s.width, s.height, s.fps)).unwrap_or_default();
+    format!(
+        "{size}{:.1} pictures {done} per second, longest gap {:.0} ms ({:.1} and {:.0} ms since it began), \
+         {:.1} Mbit/s, {}",
+        report.fps,
+        report.longest_gap_ms,
+        report.total_fps,
+        report.total_longest_gap_ms,
+        report.megabits,
+        report.engine
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn targets() -> Targets {
+        let window =
+            |id: &str, title: &str, app: &str| desktop::Window { id: id.into(), title: title.into(), app: app.into() };
+        Targets {
+            monitors: vec!["eDP-1".into(), "DP-2".into()],
+            windows: vec![
+                window("a", "Notes", "editor"),
+                window("b", "Wire screen share - bob", "wire-share"),
+                window("c", "My Notes, long", "browser"),
+            ],
+        }
+    }
+
+    fn parsed(line: &str) -> Result<Options> {
+        parse(&words(line), &targets())
+    }
+
+    #[test]
+    fn quoted_titles_stay_together() {
+        assert_eq!(words(r#"--window "my  notes" --fps 60 '' "#), ["--window", "my  notes", "--fps", "60", ""]);
+    }
+
+    #[test]
+    fn windows_are_found_by_number_title_part_and_program() {
+        let id = |line: &str| match parsed(line).unwrap().target {
+            Some(Target::Window(id)) => id,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(id("--window 1"), "a");
+        assert_eq!(id("--window 2"), "c", "our own viewer is not in the list");
+        assert_eq!(id("--window notes"), "a", "the whole title wins");
+        assert_eq!(id("--window 'notes, L'"), "c");
+        assert_eq!(id("--window browser"), "c");
+        assert!(parsed("--window 9").is_err());
+        assert!(parsed("--window 'screen share'").is_err());
+    }
+
+    #[test]
+    fn quality_choices_are_the_same_as_in_python() {
+        assert_eq!(parsed("").unwrap(), Options::default());
+        assert_eq!(parsed("--quality auto").unwrap().wish, Wish::default());
+        let wish = |size, fps| Wish { size: Some(size), fps: Some(fps), bitrate: None };
+        assert_eq!(parsed("--quality manual").unwrap().wish, wish((1280, 720), 30));
+        assert_eq!(parsed("--res 1080p --fps 24 --no-audio").unwrap().wish, wish((1920, 1080), 24));
+        assert_eq!(parsed("--res 2560x1440").unwrap().wish, wish((2560, 1440), 60));
+        assert_eq!(parsed("--monitor 2").unwrap().target, Some(Target::Monitor("DP-2".into())));
+        assert_eq!(parsed("--monitor edp-1").unwrap().target, Some(Target::Monitor("eDP-1".into())));
+        for bad in
+            ["--fps 61", "--fps", "--res 5p", "--quality best", "--monitor 3", "--monitor 0", "--what 1", "--audio"]
+        {
+            assert!(parsed(bad).is_err(), "{bad}");
+        }
+    }
+}

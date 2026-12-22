@@ -144,6 +144,7 @@ impl Client {
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("PYTHONUNBUFFERED", "1")
             .env("TERM", "dumb")
+            .env("WIRE_TEST_MEDIA", "1") // made-up pictures, no windows
             .env_remove("WIRE_DIRECTORY_KEY")
             .env_remove("WIRE_TURN_URL")
             .env("WIRE_STUN", if network.is_some() { "stun.l.google.com:19302" } else { "" }) // the lab has its own
@@ -199,6 +200,17 @@ impl Client {
             }
             sleep(Duration::from_millis(30));
         }
+    }
+
+    /// The word after the last match.
+    pub fn next_word(&mut self) -> String {
+        let line = self.rest_of_line();
+        line.split_whitespace().next().expect("a word").to_owned()
+    }
+
+    pub fn rest_of_line(&mut self) -> String {
+        let all = self.output();
+        all[self.seen..].lines().next().unwrap_or_default().to_owned()
     }
 
     pub fn output(&self) -> String {

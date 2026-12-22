@@ -6,6 +6,7 @@ pub mod frame;
 pub mod identity;
 pub mod room;
 pub mod session;
+pub mod share;
 pub mod store;
 
 pub use error::{Error, Result};

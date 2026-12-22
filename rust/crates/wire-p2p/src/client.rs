@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use wire_core::crypto::{fingerprint, safety_number};
 use wire_core::directory::{
@@ -15,6 +15,7 @@ use wire_core::frame::{Decoder, Frame, encode_json};
 use wire_core::identity::{Account, Unlocked};
 use wire_core::room::{Received, Room, RoomEvent};
 use wire_core::session::{Handshake, Hello, Session};
+use wire_core::share::ShareSignal;
 use wire_core::store::{DataDir, History, Record};
 use wire_core::{Error, MAX_MESSAGE_CHARS, Result, new_id};
 
@@ -88,14 +89,22 @@ pub enum ClientEvent {
     Notice(String),
 }
 
-#[derive(Debug)]
 enum Command {
     Directory(Value),
     Accept(String),
     Say { peer: String, text: String },
+    Share { peer: String, signal: Value },
+    ShareRoute { peer: String, answer: oneshot::Sender<Result<ShareRoute>> },
     Close(String),
     OpenGroup(String),
     SayGroup { group: String, text: String },
+}
+
+/// What a share with someone needs to know.
+pub struct ShareRoute {
+    pub servers: IceServers,
+    /// Their client can show a camera.
+    pub camera: bool,
 }
 
 /// Handle for a front end. Dropping it signs out.
@@ -169,6 +178,18 @@ impl Client {
 
     pub async fn say(&self, peer: &str, text: &str) -> Result<()> {
         self.command(Command::Say { peer: peer.to_owned(), text: text.to_owned() }).await
+    }
+
+    /// Tells the person in an open room something about a share.
+    pub async fn share_signal(&self, peer: &str, signal: &ShareSignal) -> Result<()> {
+        self.command(Command::Share { peer: peer.to_owned(), signal: signal.to_control() }).await
+    }
+
+    /// An error when there is no open room with this person.
+    pub async fn share_route(&self, peer: &str) -> Result<ShareRoute> {
+        let (answer, route) = oneshot::channel();
+        self.command(Command::ShareRoute { peer: peer.to_owned(), answer }).await?;
+        route.await.map_err(|_| Error::Closed)?
     }
 
     pub async fn groups(&self) -> Result<()> {
@@ -265,6 +286,8 @@ struct Offer {
 struct OpenRoom {
     number: u64,
     say: mpsc::Sender<ToPeer>,
+    /// The peer's client can show a camera.
+    camera: bool,
     /// False for a link that only carries group messages.
     shown: bool,
     peer: PeerIdentity,
@@ -353,6 +376,17 @@ impl State {
                 if !sent {
                     self.notice(format!("not sent: no open room with {peer}")).await;
                 }
+            }
+            Command::Share { peer, signal } => {
+                // Nothing to report when the room is gone: the share ends with it.
+                if let Some(room) = self.rooms.get(&peer.to_lowercase()) {
+                    let _ = room.say.send(ToPeer::Control(signal)).await;
+                }
+            }
+            Command::ShareRoute { peer, answer } => {
+                let room = self.rooms.get(&peer.to_lowercase()).filter(|room| room.shown);
+                let route = room.map(|room| ShareRoute { servers: self.ice_servers(), camera: room.camera });
+                let _ = answer.send(route.ok_or(Error::Invalid("open a room with that person first")));
             }
             Command::Close(peer) => {
                 self.rooms.remove(&peer.to_lowercase());
@@ -672,6 +706,7 @@ impl State {
             Ok(history) => history,
             Err(error) => return self.notice(error.to_string()).await,
         };
+        let camera = session.has_cap("camera");
         let room = Room::new(me.identity.name(), session, history);
         if link.relayed {
             let text = "no direct path to {}; using the encrypted TURN relay (it cannot read your messages)";
@@ -680,7 +715,7 @@ impl State {
         self.rooms_opened += 1;
         let (say, lines) = mpsc::channel(32);
         let number = self.rooms_opened;
-        self.rooms.insert(key.clone(), OpenRoom { number, say, shown, peer: peer.clone() });
+        self.rooms.insert(key.clone(), OpenRoom { number, say, camera, shown, peer: peer.clone() });
         if shown {
             self.show_room(&key).await;
         }

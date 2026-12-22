@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 
 use crate::frame::Frame;
 use crate::session::{Kind, Opened, Session};
+use crate::share::ShareSignal;
 use crate::store::{History, Record};
 use crate::{MAX_MESSAGE_CHARS, Result, new_id, valid_id};
 
@@ -35,6 +36,8 @@ pub enum RoomEvent {
         id: String,
         text: String,
     },
+    /// About a screen or camera share.
+    Share(ShareSignal),
     /// The peer tried something this client cannot do yet; it was declined.
     Declined(&'static str),
 }
@@ -177,6 +180,12 @@ impl Room {
                 changed.then_some(RoomEvent::Reacted { id, reaction })
             }
             "file_offer" => return self.decline(Kind::Control, "file_relay_decline", &control["offer"]["id"], "file"),
+            "webrtc_offer" | "webrtc_answer" | "webrtc_stop" | "webrtc_decline"
+                if let Some(signal) = ShareSignal::read(control) =>
+            {
+                Some(RoomEvent::Share(signal))
+            }
+            // One that makes no sense.
             "webrtc_offer" => return self.decline(Kind::Control, "webrtc_decline", &control["id"], "screen share"),
             _ => None,
         };

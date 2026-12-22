@@ -2507,6 +2507,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "wire-core",
+ "wire-media",
  "wire-p2p",
 ]
 

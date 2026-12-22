@@ -19,6 +19,7 @@ workspace = true
 rpassword = "7.5"
 tokio.workspace = true
 wire-core.workspace = true
+wire-media.workspace = true
 wire-p2p.workspace = true
 
 [dev-dependencies]

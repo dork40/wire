@@ -14,6 +14,9 @@ pub enum Error {
     WrongPassword,
     #[error("{0} is damaged or belongs to another account; it was left untouched")]
     Damaged(String),
+    /// Capture, encoder, decoder or window, already in words for people.
+    #[error("{0}")]
+    Media(String),
     #[error("connection closed")]
     Closed,
     #[error("timed out")]

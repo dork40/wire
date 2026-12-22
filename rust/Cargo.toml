@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 wire-core = { path = "crates/wire-core" }
 wire-p2p = { path = "crates/wire-p2p" }
+wire-media = { path = "crates/wire-media" }
 aes-gcm = "0.11"
 base64 = "0.23"
 ed25519-dalek = "3"

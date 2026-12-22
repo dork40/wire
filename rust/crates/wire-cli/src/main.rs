@@ -1,5 +1,7 @@
 //! Minimal Wire client: sign up, log in, friends, open a room, chat.
 //! It uses Wire's normal data folder, so point XDG_DATA_HOME somewhere else for experiments.
+mod share;
+
 use std::io::{BufRead, IsTerminal};
 
 use tokio::sync::mpsc;
@@ -9,6 +11,8 @@ use wire_core::room::RoomEvent;
 use wire_core::store::{DataDir, Record};
 use wire_core::{Error, Result, printable};
 use wire_p2p::client::{Client, ClientEvent};
+
+use share::{News, Shares};
 
 const HELP: &str = "\
 signup <name>                          create an account on this computer
@@ -21,6 +25,15 @@ login <name>                           sign in
 /group list | create <group> <people>  your groups, start one
 /group open|accept|leave <group>
 /group invite|kick|admin|member <group> <person>
+/share                                 share your screen with the person in the room
+/share windows                         list the windows you can share
+/share --window <number or title>      share one window
+/share --monitor <number or name>      share another display
+/share --res 1080p --fps 60            fixed size and speed instead of automatic
+/share accept|decline <code>           answer someone else's share
+/share stop                            end your share, not the one you watch
+/share leave                           stop watching
+/share pause | resume | stats
 /quit                                  leave Wire
 Inside a room, everything without / is sent as a message.";
 
@@ -67,6 +80,8 @@ struct App {
     client: Option<(Client, mpsc::Receiver<ClientEvent>)>,
     room: Option<Place>,
     show_groups: bool,
+    shares: Shares,
+    news: mpsc::UnboundedReceiver<News>,
 }
 
 /// Where a line without a command goes.
@@ -78,10 +93,16 @@ enum Place {
 #[tokio::main]
 async fn main() {
     println!("wire-rs {}\ntype /help", env!("CARGO_PKG_VERSION"));
-    let mut app = App { lines: Lines::new(), client: None, room: None, show_groups: false };
+    let (shares, news) = Shares::new();
+    let mut app = App { lines: Lines::new(), client: None, room: None, show_groups: false, shares, news };
     while let Some(input) = app.next().await {
         match input {
-            Input::Event(event) => app.show(event),
+            Input::Event(event) => app.show(event).await,
+            Input::News(news) => {
+                if let Some((client, _)) = &app.client {
+                    app.shares.news(client, news).await;
+                }
+            }
             Input::Line(line) if line == "/quit" || line == "quit" => break,
             Input::Line(line) => {
                 if let Err(error) = app.line(&line).await {
@@ -90,6 +111,8 @@ async fn main() {
             }
         }
     }
+    // Releases the screen and the camera first.
+    drop(app.shares);
     // Dropping the client closes the rooms; give the goodbye a moment to leave.
     if app.client.take().is_some() {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -99,6 +122,7 @@ async fn main() {
 enum Input {
     Line(String),
     Event(ClientEvent),
+    News(News),
 }
 
 impl App {
@@ -109,6 +133,7 @@ impl App {
         tokio::select! {
             line = self.lines.next() => line.map(|line| Input::Line(line.trim().to_owned())),
             event = events.recv() => event.map(Input::Event),
+            Some(news) = self.news.recv() => Some(Input::News(news)),
         }
     }
 
@@ -125,6 +150,15 @@ impl App {
         let mut words = line.trim_start_matches('/').split_whitespace();
         if line.starts_with("/group") {
             return self.group_command(&words.skip(1).collect::<Vec<_>>()).await;
+        }
+        if words.clone().next() == Some("share") {
+            let (client, _) = self.client.as_ref().ok_or(Error::Invalid("sign in first; /help shows the commands"))?;
+            let room = match &self.room {
+                Some(Place::Person(name)) => Some(name.as_str()),
+                _ => None,
+            };
+            let rest = line.trim_start_matches('/').trim_start_matches("share");
+            return self.shares.command(client, room, rest).await;
         }
         let words = (words.next().unwrap_or_default(), words.next(), words.next());
         match words {
@@ -224,7 +258,7 @@ impl App {
         Ok(())
     }
 
-    fn show(&mut self, event: ClientEvent) {
+    async fn show(&mut self, event: ClientEvent) {
         match event {
             ClientEvent::Online { version } => println!("username directory online (server {})", printable(&version)),
             ClientEvent::Offline { reason } => {
@@ -253,6 +287,7 @@ impl App {
             }
             ClientEvent::RoomClosed { peer } => {
                 println!("{peer} disconnected");
+                self.shares.peer_left(&peer).await;
                 self.room
                     .take_if(|room| matches!(room, Place::Person(name) if name.to_lowercase() == peer.to_lowercase()));
             }
@@ -265,6 +300,7 @@ impl App {
                 RoomEvent::Declined(what) => {
                     println!("{peer} offered a {what}; this version cannot do that yet, declined")
                 }
+                RoomEvent::Share(signal) => self.shares.signal(&peer, signal).await,
                 RoomEvent::Typing | RoomEvent::GroupMessage { .. } => {}
             },
             ClientEvent::Groups(groups) => {
