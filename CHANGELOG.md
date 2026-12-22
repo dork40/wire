@@ -12,6 +12,9 @@
   tells you and keeps the old file as `settings.json.unreadable-...`. If the file
   cannot be opened at all it is left alone, and defaults are not sent to your
   other devices.
+- Changing a setting before the first sign-in on a new install, or after a damaged
+  `settings.json`, no longer replaces the settings on your other devices with
+  defaults. Your synced settings are used, with the ones you changed on top.
 - Two people connecting at the same moment could lose one saved safety key.
 - A room request from someone whose key changed no longer drops the directory
   connection.
