@@ -339,6 +339,7 @@ fn servers_accounts_and_offline() {
     assert!(!users.contains("mover1"), "{users}");
 }
 
+#[cfg(unix)] // Windows says so in ways that a test cannot
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]
 fn a_program_that_is_told_to_stop_says_goodbye() {

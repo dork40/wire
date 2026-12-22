@@ -1,10 +1,13 @@
 use std::time::Duration;
 
 use wire_media::desktop::open_camera;
+use wire_media::linux::feed;
 use wire_media::linux::gpu::{Decoder, Encoded, Encoder, Gpu, Result, Settings, cpu_us, now_us, render_node};
+use wire_media::linux::portal::Chosen;
 use wire_media::linux::screen::{Screen, Wanted};
 use wire_media::software::SoftDecoder;
 use wire_media::stamp;
+use wire_media::video::Source;
 
 const BITRATE: u32 = 20_000_000;
 
@@ -17,6 +20,9 @@ pub fn main() {
         // Also decodes and reads the testcard's stamp. Costs CPU, so not for measuring CPU.
         [kind @ ("monitor" | "window"), name, fps, seconds, "stamps"] => {
             capture(kind, name, number(fps), number(seconds), true)
+        }
+        ["portal", kind @ ("monitor" | "window"), way @ ("gpu" | "cpu"), seconds] => {
+            portal(kind == "window", way == "cpu", number(seconds))
         }
         ["camera", device, seconds] => camera(device, number(seconds)),
         _ => Err("see the top of examples/capture.rs for the commands".into()),
@@ -39,6 +45,8 @@ fn list() -> Result<()> {
 
 #[derive(Default)]
 struct Report {
+    /// Now, if not set.
+    ended: Option<i64>,
     latencies: Vec<i64>,
     encodes: Vec<i64>,
     shown: Vec<i64>,
@@ -49,7 +57,7 @@ struct Report {
 
 impl Report {
     fn print(mut self, what: &str, started: i64, cpu: i64) {
-        let seconds = (now_us() - started) as f64 / 1e6;
+        let seconds = (self.ended.unwrap_or_else(now_us) - started) as f64 / 1e6;
         let cpu = (cpu_us() - cpu) as f64 / 1e4 / seconds;
         let gap = self.shown.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap_or(0);
         let mut percentile = |list: fn(&mut Report) -> &mut Vec<i64>, share: usize| {
@@ -138,6 +146,59 @@ fn capture(kind: &str, name: &str, fps: u32, seconds: u32, stamps: bool) -> Resu
         }
     }
     report.print(kind, started, cpu);
+    Ok(())
+}
+
+/// What the user picks in the dialog of the desktop, the way `/share` does it.
+fn portal(window: bool, software: bool, seconds: u32) -> Result<()> {
+    let chosen = Chosen::ask(window)?;
+    println!("{:?}", chosen.stream);
+    let size = feed::size_of(&chosen)?;
+    println!("pictures are {size:?}");
+    let settings = Settings { width: 1920, height: 1080, fps: 60, bitrate: BITRATE, high_profile: true };
+    watch(&mut feed::open(&chosen, settings, software)?, seconds)
+}
+
+fn watch(source: &mut dyn Source, seconds: u32) -> Result<()> {
+    // Decoding here takes longer than everything that is measured, so on a thread of its own.
+    let (pictures, received) = std::sync::mpsc::channel::<Encoded>();
+    let decoding = std::thread::spawn(move || {
+        let mut decoder = SoftDecoder::new()?;
+        let (mut stamps, mut size, mut late) = (Vec::new(), (0, 0), Vec::new());
+        while let Ok(picture) = received.recv() {
+            let Some(decoded) = decoder.decode(&picture.data, None)? else { continue };
+            size = (decoded.width, decoded.height);
+            // The testcard may have a border above it.
+            let top = &decoded.data[..size.0 * 4 * (size.1 / 4)];
+            let green: Vec<u8> = top.iter().skip(1).step_by(4).copied().collect();
+            let row = |top: usize| stamp::read(&green[top * size.0..], size.0, size.0);
+            if let Some(stamp) = (0..size.1 / 4).step_by(4).find_map(row) {
+                stamps.push(stamp);
+                late.push(picture.taken / 1000 - i64::from(stamp));
+            }
+        }
+        late.sort_unstable();
+        Ok::<_, String>((stamps, size, late.get(late.len() / 2).copied()))
+    });
+    let (started, cpu) = (now_us(), cpu_us());
+    let mut report = Report::default();
+    while now_us() - started < i64::from(seconds) * 1_000_000 {
+        if report.shown.len() == 100 {
+            source.want_keyframe();
+        }
+        let encode_started = now_us();
+        let Some(picture) = source.next(Duration::from_millis(100))? else { continue };
+        report.add(picture.taken, encode_started, &picture);
+        let _ = pictures.send(picture);
+    }
+    drop(pictures);
+    report.ended = Some(now_us());
+    let engine = source.engine();
+    let decoded = decoding.join().map_err(|_| "the decoder crashed")?;
+    let (stamps, size, late) = decoded?;
+    report.stamps = stamps;
+    println!("{engine} sends {size:?}; program drew to desktop said drawn: {late:?} ms (median)");
+    report.print("fed (CPU includes decoding)", started, cpu);
     Ok(())
 }
 

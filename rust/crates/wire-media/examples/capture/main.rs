@@ -1,6 +1,7 @@
 //! capture list
 //! capture monitor <name> <fps> <seconds>
 //! capture window <part of the title> <fps> <seconds>
+//! capture portal monitor|window gpu|cpu <seconds>   opens the dialog of the desktop
 //! capture camera <device> <seconds>          switches the webcam on for that time
 //!   COLOURS=1 also decodes and prints the average colour. Costs CPU.
 //!

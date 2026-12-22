@@ -73,6 +73,7 @@ macro_rules! functions {
 
 functions! {
     avutil LIBAVUTIL_VERSION_MAJOR {
+        fn av_buffer_create(data: *mut u8, size: usize, free: Option<unsafe extern "C" fn(*mut c_void, *mut u8)>, opaque: *mut c_void, flags: c_int) -> *mut AVBufferRef;
         fn av_buffer_ref(buf: *const AVBufferRef) -> *mut AVBufferRef;
         fn av_buffer_unref(buf: *mut *mut AVBufferRef);
         fn av_dict_free(m: *mut *mut AVDictionary);

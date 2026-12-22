@@ -6,12 +6,12 @@
 //! - nothing here is `Send`: all objects stay on the thread that made them.
 #![allow(unsafe_code)]
 use std::ffi::{CStr, CString};
-use std::os::fd::{BorrowedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::ptr;
 
 use super::ffmpeg as ff;
 pub use crate::clock::now_us;
-use crate::software::Yuv;
+use crate::software::{Pixels, Yuv};
 pub use crate::video::{Encoded, Result, Settings};
 
 /// Pictures carry no useful time; the transport has its own clock.
@@ -288,6 +288,112 @@ fn planes(export: &Frame) -> Vec<Plane<'_>> {
                 }
             })
             .collect()
+    }
+}
+
+/// Brings pictures from elsewhere to the GPU: those another program has there already, or pixels in memory.
+pub struct Imports {
+    pool: Buffer,
+    size: (u32, u32),
+}
+
+unsafe extern "C" fn free_descriptor(_: *mut std::ffi::c_void, descriptor: *mut u8) {
+    // SAFETY: made by Box::into_raw in `Imports::dmabuf`, and FFmpeg calls this once.
+    unsafe { drop(Box::from_raw(descriptor.cast::<ff::AVDRMFrameDescriptor>())) }
+}
+
+impl Imports {
+    pub fn new(gpu: &Gpu, size: (u32, u32)) -> Result<Imports> {
+        // SAFETY: the context is filled in before av_hwframe_ctx_init reads it.
+        unsafe {
+            let pool = ff::av_hwframe_ctx_alloc(gpu.0.0);
+            if pool.is_null() {
+                return Err("out of memory".into());
+            }
+            let pool = Buffer(pool);
+            let context = &mut *(*pool.0).data.cast::<ff::AVHWFramesContext>();
+            context.format = ff::AVPixelFormat::AV_PIX_FMT_VAAPI;
+            context.sw_format = ff::AVPixelFormat::AV_PIX_FMT_BGR0;
+            context.width = size.0 as i32;
+            context.height = size.1 as i32;
+            check("prepare images", ff::av_hwframe_ctx_init(pool.0))?;
+            Ok(Imports { pool, size })
+        }
+    }
+
+    fn finished(&self, frame: Frame) -> Frame {
+        // SAFETY: we own the frame.
+        unsafe {
+            (*frame.0).colorspace = ff::AVColorSpace::AVCOL_SPC_RGB;
+            (*frame.0).color_range = ff::AVColorRange::AVCOL_RANGE_JPEG;
+        }
+        frame
+    }
+
+    /// The same memory, no copy. It has to stay unchanged until the picture is encoded. The descriptors are only used
+    /// during the call.
+    pub fn dmabuf(&self, planes: &[Plane<'_>]) -> Result<Frame> {
+        if planes.is_empty() || planes.len() > 4 {
+            return Err("unexpected picture layout".into());
+        }
+        // SAFETY: an all-zero descriptor is valid. It is owned by the frame's buffer reference, or freed here when there is
+        // none. The mapping keeps a reference to the pool; the driver has its own to the memory.
+        unsafe {
+            let mut descriptor: Box<ff::AVDRMFrameDescriptor> = Box::new(std::mem::zeroed());
+            descriptor.nb_layers = 1;
+            descriptor.layers[0].format = super::screen::XRGB8888;
+            descriptor.layers[0].nb_planes = planes.len() as i32;
+            descriptor.nb_objects = planes.len() as i32;
+            for (index, plane) in planes.iter().enumerate() {
+                let size =
+                    rustix::fs::seek(plane.fd, rustix::fs::SeekFrom::End(0)).map_err(|error| error.to_string())?;
+                descriptor.objects[index].fd = plane.fd.as_raw_fd();
+                descriptor.objects[index].size = size as usize;
+                descriptor.objects[index].format_modifier = plane.modifier;
+                descriptor.layers[0].planes[index].object_index = index as i32;
+                descriptor.layers[0].planes[index].offset = plane.offset as isize;
+                descriptor.layers[0].planes[index].pitch = plane.stride as isize;
+            }
+            let from = Frame::new()?;
+            let descriptor = Box::into_raw(descriptor).cast::<u8>();
+            let size = size_of::<ff::AVDRMFrameDescriptor>();
+            (*from.0).buf[0] = ff::av_buffer_create(descriptor, size, Some(free_descriptor), ptr::null_mut(), 0);
+            if (*from.0).buf[0].is_null() {
+                free_descriptor(ptr::null_mut(), descriptor);
+                return Err("out of memory".into());
+            }
+            (*from.0).data[0] = descriptor;
+            (*from.0).format = ff::AVPixelFormat::AV_PIX_FMT_DRM_PRIME as i32;
+            (*from.0).width = self.size.0 as i32;
+            (*from.0).height = self.size.1 as i32;
+            let image = Frame::new()?;
+            (*image.0).format = ff::AVPixelFormat::AV_PIX_FMT_VAAPI as i32;
+            (*image.0).hw_frames_ctx = self.pool.share();
+            check("use picture", ff::av_hwframe_map(image.0, from.0, ff::AV_HWFRAME_MAP_READ as i32))?;
+            Ok(self.finished(image))
+        }
+    }
+
+    /// Copies pixels to the GPU.
+    pub fn upload(&self, pixels: &Pixels<'_>) -> Result<Frame> {
+        let fits = (pixels.width as u32, pixels.height as u32) == self.size
+            && pixels.stride >= pixels.width * 4
+            && pixels.data.len() >= pixels.stride * pixels.height;
+        if !fits {
+            return Err("the picture is incomplete".into());
+        }
+        let (from, image) = (Frame::new()?, Frame::new()?);
+        // SAFETY: checked above that every row is inside the slice, which FFmpeg only reads, and only during the call.
+        unsafe {
+            (*from.0).format = ff::AVPixelFormat::AV_PIX_FMT_BGR0 as i32;
+            (*from.0).width = self.size.0 as i32;
+            (*from.0).height = self.size.1 as i32;
+            (*from.0).data[0] = pixels.data.as_ptr().cast_mut();
+            (*from.0).linesize[0] = i32::try_from(pixels.stride).map_err(|_| "the picture is too large")?;
+            check("allocate image", ff::av_hwframe_get_buffer(self.pool.0, image.0, 0))?;
+            check("copy picture to the GPU", ff::av_hwframe_transfer_data(image.0, from.0, 0))?;
+        }
+        Ok(self.finished(image))
     }
 }
 

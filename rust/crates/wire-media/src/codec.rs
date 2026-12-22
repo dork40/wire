@@ -97,10 +97,13 @@ fn fetch(path: &Path, from: &str) -> std::result::Result<(), Box<dyn std::error:
     bzip2::read::BzDecoder::new(answer.into_body().into_reader().take(LARGEST)).take(LARGEST).read_to_end(&mut data)?;
     std::fs::create_dir_all(path.parent().ok_or("no folder")?)?;
     // Under another name first, so that half a file never has the right one.
-    let part = path.with_extension("part");
-    std::fs::write(&part, data)?;
-    std::fs::rename(&part, path)?;
-    Ok(())
+    let part = path.with_extension(format!("part{}", std::process::id()));
+    let done = std::fs::write(&part, data).and_then(|()| std::fs::rename(&part, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    // Another wire may have been faster. Windows does not let go of a file in use, and it is checked before it is used anyway.
+    if path.exists() { Ok(()) } else { Ok(done?) }
 }
 
 #[cfg(test)]
@@ -158,6 +161,22 @@ mod tests {
         let real = std::fs::read(place().folder.join(file)).unwrap();
         assert!(load(folder.path(), file, &serve(packed(&real))).is_ok());
         assert_eq!(std::fs::read(folder.path().join(file)).unwrap(), real);
+    }
+
+    /// Two programs that need the codec for the first time at the same moment: Windows lets nobody replace a file that is used.
+    #[cfg(windows)]
+    #[test]
+    fn whoever_comes_second_takes_the_file_of_the_first() {
+        if api().is_err() {
+            eprintln!("skipped: no connection");
+            return;
+        }
+        let path = place().folder.join(FILE.unwrap());
+        let real = std::fs::read(&path).unwrap();
+        fetch(&path, &serve(packed(&real))).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), real);
+        let left = std::fs::read_dir(place().folder).unwrap().flatten();
+        assert!(left.map(|entry| entry.file_name()).all(|name| !name.to_string_lossy().contains(".part")));
     }
 
     #[test]

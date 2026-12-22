@@ -131,7 +131,7 @@ impl DataDir {
     /// Where files from others go, the same folder as in the Python client.
     pub fn downloads() -> Result<PathBuf> {
         let home = std::env::home_dir().ok_or(Error::Invalid("there is no home folder"))?;
-        Ok(home.join("Downloads/Wire"))
+        Ok(home.join("Downloads").join("Wire"))
     }
 
     /// For folders that are packed before sending.

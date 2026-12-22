@@ -75,7 +75,10 @@ fn small_things(from: &mut Client, to: &mut Client, from_home: &Path, to_home: &
     assert_eq!(all_files(to_home).len(), 2);
 
     // Names that mean something to other systems or to a careless receiver.
-    for name in ["..\\..\\up.txt", "con.txt", "a:b?.txt", ".hidden"] {
+    let names = ["..\\..\\up.txt", "con.txt", "a:b?.txt", ".hidden"];
+    // Windows cannot even store the others.
+    let names = if cfg!(windows) { [".hidden", "größe.txt", "it's.txt", "100%.txt"] } else { names };
+    for name in names {
         let file = folder.join(name);
         fs::write(&file, name).unwrap();
         from.send(&format!("/send {}", file.display()));
