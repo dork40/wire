@@ -2499,11 +2499,12 @@ class Wire:
             output_name = next((name for index, name in outputs if index == output_id), "Windows default")
             ptt = self.settings.get("voice_ptt_key")
             ptt_label = ptt_key_label(usable_ptt_key(ptt))
+            ptt_trouble = missing_ptt_key(ptt) if _keyboard() else "does not work here"
             rows = [
                 ("Notifications", "On" if self.settings["notifications"] else "Off"),
                 ("Do Not Disturb", "On" if self.settings["do_not_disturb"] else "Off"),
                 ("Allow group invites", "On" if self.settings["allow_group_invites"] else "Off"),
-                ("Voice activation", "Always on" if self.settings["voice_mode"] == "open" else f"Push-to-talk ({', '.join(filter(None, (ptt_label, missing_ptt_key(ptt) if _keyboard() else "does not work here")))})"),
+                ("Voice activation", "Always on" if self.settings["voice_mode"] == "open" else f"Push-to-talk ({', '.join(filter(None, (ptt_label, ptt_trouble)))})"),
                 ("Echo cancellation", "On" if self.settings["voice_echo"] else "Off"),
                 ("Noise removal", ("Off", "Light", "Normal", "Strong")[self.settings["voice_noise"]]),
                 ("Auto volume", "On" if self.settings["voice_gain"] else "Off"),
