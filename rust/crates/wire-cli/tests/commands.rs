@@ -389,3 +389,45 @@ fn members_who_connect_at_the_same_moment_find_each_other() {
         }
     }
 }
+
+/// The server can send the lists of two changes in the wrong order, the older one last. Nobody may be left with that.
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON"]
+fn two_who_join_at_the_same_moment_are_both_known() {
+    let rounds: usize = std::env::var("ROUNDS").map_or(5, |rounds| rounds.parse().unwrap());
+    let server = Server::start();
+    let homes = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let mut people: Vec<Client> = Vec::new();
+    for (home, name) in homes.iter().zip(["ajoiner1", "bjoiner2", "cjoiner3"]) {
+        let mut person = Client::start(Program::Rust, name, home.path(), &server);
+        person.sign_up();
+        people.push(person);
+    }
+    for other in 1..3 {
+        let name = people[other].name;
+        people[0].send(&format!("/friend add {name}"));
+        people[other].wait("friend request from ajoiner1");
+        people[other].send("/friend accept ajoiner1");
+        people[0].wait(&format!("friends with {name}"));
+    }
+    let mut stale = 0;
+    for round in 0..rounds {
+        people[0].send(&format!("/group create team{round} bjoiner2 cjoiner3"));
+        for other in &mut people[1..] {
+            other.wait(&format!("invited you to group team{round}"));
+        }
+        for other in &mut people[1..] {
+            other.send(&format!("/group accept team{round}"));
+        }
+        sleep(Duration::from_millis(2500));
+        for person in &mut people {
+            person.skip();
+            person.send(&format!("/group members team{round}")); // from memory, the server is not asked
+            person.wait(&format!("GROUP team{round}  MEMBERS"));
+            sleep(Duration::from_millis(50));
+            let list = person.new_output();
+            stale += usize::from(["ajoiner1", "bjoiner2", "cjoiner3"].iter().any(|name| !list.contains(name)));
+        }
+    }
+    assert_eq!(stale, 0, "old lists in {rounds} rounds");
+}

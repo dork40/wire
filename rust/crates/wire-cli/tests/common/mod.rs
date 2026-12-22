@@ -310,6 +310,10 @@ impl Drop for Client {
     fn drop(&mut self) {
         let _ = self.process.kill();
         let _ = self.process.wait();
+        // What the others said explains most failures.
+        if std::thread::panicking() {
+            eprintln!("--- {}:\n{}", self.name, self.output());
+        }
     }
 }
 

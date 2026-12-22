@@ -288,7 +288,8 @@ fn a_group_call_connects_everyone_with_everyone() {
         other.wait("invited you to group crew");
         other.send("/group accept crew");
     }
-    std::thread::sleep(Duration::from_secs(1));
+    // Lists of members can be out of date for a moment, see two_who_join_at_the_same_moment_are_both_known.
+    std::thread::sleep(Duration::from_millis(2500));
     // Nobody has a room open: the links are made for the call. b and c are not even friends.
     a.send("/group open crew");
     a.wait("group open: crew");

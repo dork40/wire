@@ -30,6 +30,8 @@ const FIRST_REPEAT: Duration = Duration::from_millis(1500);
 const PING_EVERY: Duration = Duration::from_secs(30);
 const SILENCE_LIMIT: Duration = Duration::from_secs(75);
 /// Between attempts to reach a group member who has messages waiting.
+/// The server can send the lists of two changes in the wrong order, the older one last. So after a change we ask once more.
+const CHECK_GROUPS: Duration = Duration::from_secs(1);
 const GROUP_RETRY: Duration = Duration::from_secs(20);
 /// Group messages kept for one member who cannot be reached. Nobody else keeps a copy.
 const GROUP_WAITING: usize = 500;
@@ -214,6 +216,8 @@ impl Client {
             outboxes: HashMap::new(),
             transfers: HashMap::new(),
             pinged: None,
+            check_groups: None,
+            checking_groups: false,
         };
         tokio::spawn(state.run(directory, from_user, from_tasks));
         Ok((Client { commands, server }, to_user))
@@ -503,6 +507,9 @@ struct State {
     outboxes: HashMap<String, Outbox>,
     transfers: HashMap<String, SharedTransfers>,
     pinged: Option<Instant>,
+    check_groups: Option<Instant>,
+    /// The next list is the answer to that.
+    checking_groups: bool,
 }
 
 impl State {
@@ -688,6 +695,7 @@ impl State {
 
     async fn offline(&mut self, error: Error) {
         self.online = None;
+        self.checking_groups = false;
         self.emit(ClientEvent::Offline { reason: error.to_string() }).await;
         let (server, internal) = (self.server.clone(), self.internal.clone());
         tokio::spawn(async move {
@@ -797,6 +805,9 @@ impl State {
             }
             ServerPacket::P2pSignal { from, id, kind, sdp } => self.signal(from, id, &kind, &sdp).await,
             ServerPacket::GroupList { groups } => {
+                if !std::mem::take(&mut self.checking_groups) {
+                    self.check_groups = Some(Instant::now() + CHECK_GROUPS);
+                }
                 for group in groups {
                     self.groups.insert(group.name.to_lowercase(), group);
                 }
@@ -925,7 +936,11 @@ impl State {
             // members of our groups get one.
             "offer" | "ring" => {
                 if !self.expected.contains_key(&key) {
-                    let Some(member) = self.group_member(&key).cloned() else { return };
+                    let Some(member) = self.group_member(&key).cloned() else {
+                        // Perhaps they have just joined. Offers are repeated.
+                        self.check_groups.get_or_insert(Instant::now() + CHECK_GROUPS);
+                        return;
+                    };
                     let Some(peer) = self.trusted(&member).await else { return };
                     if kind == "ring" {
                         return self.connect(peer, false).await;
@@ -978,6 +993,13 @@ impl State {
                 self.offers.retain(|_, offer| offer.peer.name.to_lowercase() != key);
                 self.outbox_failed(&key);
                 self.notice(format!("could not reach {} peer-to-peer", expected.identity.name)).await;
+            }
+        }
+        if self.check_groups.is_some_and(|at| at <= now) {
+            self.check_groups = None;
+            if self.online.is_some() {
+                self.checking_groups = true;
+                self.send(json!({"type": "group_list"})).await;
             }
         }
         let due = |outbox: &Outbox| outbox.retry_at.is_some_and(|at| at <= now);
