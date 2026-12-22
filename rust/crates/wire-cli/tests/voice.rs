@@ -7,8 +7,8 @@ mod common;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use common::*;
@@ -21,6 +21,9 @@ fn in_lab(test: &str) -> bool {
         assert_eq!(std::fs::read_dir("/dev/snd").unwrap().count(), 0, "real sound cards are out of reach");
         return true;
     }
+    // Sound has to be on time, and six labs at once keep a laptop too busy for that.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let status = Command::new("sh")
         .arg(checkout("rust/crates/wire-voice/tests/audio_lab.sh"))
         .arg(std::env::current_exe().unwrap())
@@ -139,6 +142,8 @@ fn two_people_hear_each_other_and_every_way_out_releases_the_microphone() {
     devices(homes[0].path(), "a");
     devices(homes[1].path(), "b");
     let mut a = Client::start(Program::Rust, "avoice1", homes[0].path(), &server);
+    // The keys of the desktop go to the program that was started last. That has to be b.
+    a.wait("type /help");
     let mut b = Client::start(Program::Rust, "bvoice2", homes[1].path(), &server);
     a.sign_up();
     b.sign_up();
@@ -160,8 +165,15 @@ fn two_people_hear_each_other_and_every_way_out_releases_the_microphone() {
     let at_a = heard("aout", &[230.0, 330.0]);
     println!("at b: {at_b:?}, at a: {at_a:?}");
     assert!(at_b[0] > 0.4 && at_b[1] < 0.05 && at_a[1] > 0.4 && at_a[0] < 0.05);
-    a.skip();
-    a.send("/voice stats");
+    // The made-up speech has pauses, so ask until it is not in one.
+    for _ in 0..50 {
+        a.skip();
+        a.send("/voice stats");
+        std::thread::sleep(Duration::from_millis(130));
+        if a.new_output().contains("bvoice2: opus speaking") {
+            break;
+        }
+    }
     a.wait("bvoice2: opus speaking");
     println!("{}", a.rest_of_line());
 
@@ -181,7 +193,7 @@ fn two_people_hear_each_other_and_every_way_out_releases_the_microphone() {
     assert_eq!((heard("aout", &[330.0]), heard("bout", &[230.0])), (vec![0.0], vec![0.0]), "deafened");
     a.send("/voice undeafen");
 
-    // Push-to-talk with a key of the desktop: that starts the program once more. Client a listens if it started last; tell both.
+    // Push-to-talk with a key of the desktop: that starts the program once more.
     a.send("/voice mode ptt");
     a.wait("voice is push-to-talk");
     std::thread::sleep(Duration::from_millis(500));
@@ -401,7 +413,7 @@ fn python_plays_the_sound_of_our_share() {
             }
         });
         tokio::time::sleep(Duration::from_secs(4)).await;
-        let heard = tokio::task::spawn_blocking(|| heard("bout", &[440.0])).await.unwrap();
+        let heard = tokio::task::spawn_blocking(|| heard("bout", &[440.0, 230.0])).await.unwrap();
         drop(link);
         heard
     });
@@ -409,7 +421,8 @@ fn python_plays_the_sound_of_our_share() {
     let _ = python.kill();
     let _ = python.wait();
     println!("at Python: {at_python:?}");
-    assert!(at_python[0] > 0.4);
+    // Python's player sometimes leaves out blocks (0.37 in 2 of about 25 runs, else about 0.7). Ours in the same place does not.
+    assert!(at_python[0] > 0.2 && at_python[1] < 0.02);
 }
 
 #[test]
