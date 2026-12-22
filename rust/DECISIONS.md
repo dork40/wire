@@ -421,3 +421,10 @@ Laptop in its quiet power profile, two cores for each side, made-up pictures, no
   in 2 of 2 runs on an AMD 1002:7480, each time just after a new encoder at 960x540 with about 1.4 Mbit/s. The kernel reset it,
   and Mesa aborted wire, which no program can prevent. The first freeze before that was 1.2 and 1.4 s. The cause is unknown,
   and a real share on such a line may do the same. Next: find it on a computer that nobody is using.
+
+## 18. When the network goes away (2026-12-22)
+
+Two clients in a network of their own, the only address removed for a while. If it comes back within 10 s, everything written
+meanwhile arrives 3 to 6 s later (Python: at once after 4 s). **If another address comes back, as in another Wi-Fi, the room is
+dead:** both say "disconnected" after about 30 s, and what was written in that time does not arrive. Python does the same. The way
+out would be new ICE candidates through the directory; not written.
