@@ -110,6 +110,9 @@ class PushToTalkTests(Voice):
             self.patch(mock.patch.object(keyboard.Listener, name, lambda _listener: None))
         self.stand_ins(keyboard)
 
+    def test_the_list_of_key_names_is_that_of_pynput(self):
+        self.assertEqual(set(wire.ptt_key_names()), set(wire._keyboard().Key.__members__))
+
     def talking(self, ptt, *events):
         """Whether the microphone is on after each event, '+a' down and '-a' up."""
         hub = wire.VoiceHub({**wire.parse_settings({}), "voice_mode": "ptt", "voice_ptt_key": ptt}, None)
@@ -245,6 +248,31 @@ class NoKeyboardTests(Voice):
         self.said.clear()
         app.voice_command("ptt off", None)
         self.assertEqual(self.said, ["voice is always on"])
+
+    def test_a_key_that_does_not_exist_is_refused_here_too(self):
+        app = wire.Wire.__new__(wire.Wire)
+        app.settings, app.voice_hub = wire.parse_settings({}), None
+        app.sync_settings = lambda: None
+        app.change_settings = app.settings.update
+        for system, refused in (("linux", ("f21", "media_stop")), ("win32", ("media_eject",)), ("darwin", ("f21", "insert"))):
+            with self.subTest(system=system), mock.patch.object(wire.sys, "platform", system):
+                for key in ("f8", "F9", "a", "space", "ctrl_r", "caps_lock", "f12"):
+                    app.voice_command(f"ptt {key}", None)
+                    self.assertEqual(app.settings["voice_ptt_key"], key.lower())
+                for key in ("f88", "spcae", "ctrl-r", "__class__", "mro", *refused):
+                    with self.assertRaisesRegex(ValueError, "unknown key", msg=key):
+                        app.voice_command(f"ptt {key}", None)
+                    self.assertEqual(app.settings["voice_ptt_key"], "f12")
+        with mock.patch.object(wire.sys, "platform", "win32"):
+            app.voice_command("ptt f21", None)
+        self.assertEqual(app.settings["voice_ptt_key"], "f21")
+
+    def test_a_synced_key_of_another_system_is_left_alone(self):
+        settings = {**wire.parse_settings({}), "voice_mode": "ptt", "voice_ptt_key": "f21"}
+        hub = wire.VoiceHub(settings, None)
+        self.addCleanup(hub.close)
+        hub.apply_settings()
+        self.assertEqual((settings["voice_ptt_key"], hub.engine.transmitting()), ("f21", False))
 
 
 class NoSound(Exception):

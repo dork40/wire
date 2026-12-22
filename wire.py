@@ -211,6 +211,8 @@ FILE_CHUNK_BYTES = 64 * 1024
 P2P_FILE_CHUNK_BYTES = 128 * 1024
 P2P_CONNECT_SECONDS = 45
 P2P_RING_SECONDS = 5  # how long to wait for a call before asking for it
+# What the directory answers to an /open or /accept that cannot work.
+ROOM_ERRORS = ("user is offline or does not exist", "cannot open a room with yourself", "requester is no longer online")
 GROUP_RETRY_SECONDS = 20
 DEVICE_LOCAL_SETTINGS = ("voice_input", "voice_output", "voice_input_name", "voice_output_name",
                          "stream_monitor", "stream_window", "stream_source")
@@ -1443,6 +1445,30 @@ def ptt_key_label(name: object) -> str:
     return text.upper() if len(text) <= 3 else text
 
 
+UNKNOWN_KEY = "unknown key; use e.g. f12, f8, space, ctrl_r, alt_r, caps_lock or a letter"
+
+
+def ptt_key_names() -> list[str]:
+    """The key names pynput has on this system, for when it cannot be loaded."""
+    names = ("alt alt_l alt_r alt_gr backspace caps_lock cmd cmd_l cmd_r ctrl ctrl_l ctrl_r delete down end enter esc "
+             "home left page_down page_up right shift shift_l shift_r space tab up media_play_pause media_volume_mute "
+             "media_volume_down media_volume_up media_previous media_next").split()
+    names += [f"f{number}" for number in range(1, 25 if sys.platform == "win32" else 21)]
+    if sys.platform == "darwin":
+        return [*names, "media_eject"]
+    names += ["insert", "menu", "num_lock", "pause", "print_screen", "scroll_lock"]
+    return [*names, "media_stop"] if sys.platform == "win32" else names
+
+
+def check_ptt_key(name: str) -> str:
+    """The key name as it is saved. Refuses an unknown one, also where the keyboard cannot be read."""
+    name = name.lower()
+    if len(name) != 1 and name not in ptt_key_names():
+        raise ValueError(UNKNOWN_KEY)
+    parse_ptt_key(name)
+    return name
+
+
 def parse_ptt_key(name: str):
     """Map '/voice ptt <key>' names (f1-f24, a letter, space, ctrl_r ...) to pynput keys."""
     name = (name or "f12").strip().lower()
@@ -1452,7 +1478,7 @@ def parse_ptt_key(name: str):
         return _keyboard().KeyCode.from_char(name)
     key = getattr(_keyboard().Key, name, None)
     if key is None:
-        raise ValueError("unknown key; use e.g. f12, f8, space, ctrl_r, alt_r, caps_lock or a letter")
+        raise ValueError(UNKNOWN_KEY)
     return key
 
 
@@ -1702,7 +1728,9 @@ class VoiceCall:
 
 
 class Wire:
-    room_wanted = ""  # whom the user asked for last with /open or /accept, until they do something else
+    room_wanted = ""  # whom the user asked for last with /open, /accept or /connect, until it fails or they do something else
+    room_ask = 0  # counts those requests, so an old one that fails does not undo a newer one
+    room_unanswered = False  # the directory has not answered the last /open or /accept yet
     sync_met = False  # this connection's synced settings have arrived
     sync_waiting = ""  # account with a settings change that waits for them
     sync_soon = ""  # account with a settings change that sync_timer will send
@@ -3920,8 +3948,7 @@ class Wire:
             if pieces[1].lower() == "off":
                 self.set_voice_mode("open")
                 return
-            parse_ptt_key(pieces[1])  # refuses an unknown key
-            self.change_settings(voice_ptt_key=pieces[1].lower())
+            self.change_settings(voice_ptt_key=check_ptt_key(pieces[1]))
             self.set_voice_mode("ptt")
         elif sub == "open":
             self.set_voice_mode("open")
@@ -3954,6 +3981,31 @@ class Wire:
         call = self.calls.get(peer.name.lower())
         if call:
             call.play(peer.aead.decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-audio"))
+
+    def want_room(self, name: str) -> int:
+        """Switch to this person when they connect. Returns the number of this request for forget_room."""
+        self.room_wanted, self.room_unanswered = name.lower(), False
+        self.room_ask += 1
+        return self.room_ask
+
+    def forget_room(self, name: str, ask: int) -> None:
+        """That request failed: a later connection from them does not switch the chat."""
+        if self.room_ask == ask and self.room_wanted == name.lower():
+            self.room_wanted, self.room_unanswered = "", False
+
+    def ask_room(self, name: str, packet: dict) -> None:
+        """Send /open or /accept to the directory."""
+        ask = self.want_room(name)
+        self.room_unanswered = True
+        try:
+            self.server_send(packet)
+        except Exception:
+            self.forget_room(name, ask)
+            raise
+
+    def room_answered(self, name: object) -> None:
+        if self.room_wanted == str(name).lower():
+            self.room_unanswered = False
 
     def attach(self, peer: Peer) -> None:
         old = self.peers.get(peer.name.lower())
@@ -4280,9 +4332,11 @@ class Wire:
         Runs on the directory reader thread up to p2p_expect: the friend's
         offer can be the very next packet, and it is dropped unless we already
         expect them. Only the slow part goes to a worker."""
+        ask = self.room_ask
         try:
             public, _ = self.verify_directory_peer(name, public_value, sign_public_value, identity_signature)
         except Exception as exc:
+            self.forget_room(name, ask)
             reason = safe_terminal_text(exc) or "the directory sent a bad signature"
             say(f"\nroom with {safe_terminal_text(name)} refused: {reason}")
             return
@@ -4290,9 +4344,9 @@ class Wire:
         if link and link.sock and not getattr(link.sock, "closed", False):
             self.start_worker(self.attach, link)
             return
-        self.start_worker(self.open_p2p_room, name, self.p2p_expect(name, public, "room"))
+        self.start_worker(self.open_p2p_room, name, self.p2p_expect(name, public, "room"), ask)
 
-    def open_p2p_room(self, name: str, event: threading.Event) -> None:
+    def open_p2p_room(self, name: str, event: threading.Event, ask: int) -> None:
         if self.p2p and self.p2p.offers_to(name):
             self.p2p_dial(name)
         elif self.p2p and not event.wait(P2P_RING_SECONDS) and not self.closing.is_set():
@@ -4308,6 +4362,7 @@ class Wire:
             entry = self.p2p_expected.get(name.lower())
             if entry and entry["event"] is event:
                 self.p2p_expected.pop(name.lower(), None)
+        self.forget_room(name, ask)
         say(f"connection refused: could not reach {safe_terminal_text(name)} peer-to-peer")
 
     def ensure_link(self, member: dict) -> Peer:
@@ -4623,6 +4678,7 @@ class Wire:
                     say(f"\n{name} wants to open a room. Type: accept {name}")
                     redraw_prompt()
                 elif kind == "waiting":
+                    self.room_answered(packet["to"])
                     say(f"waiting for {packet['to']} to accept")
                 elif kind == "discover":
                     users = packet.get("users", [])
@@ -4728,12 +4784,15 @@ class Wire:
                     say(f"online {packet.get('online', 0)}; accounts {packet.get('accounts', 0)}; groups {packet.get('groups', 0)}")
                     say(f"queued packets {packet.get('queued_packets', 0)}; TURN {'enabled' if packet.get('turn') else 'disabled'}")
                 elif kind == "accepted":
+                    self.room_answered(packet["name"])
                     try:
                         blocked = any(item.lower() == packet["name"].lower() for item in self.contacts()["blocked"])
                     except UnreadableFile as exc:
+                        self.forget_room(packet["name"], self.room_ask)
                         say(f"ignored room from {safe_terminal_text(packet['name'])}: {exc}")
                         continue
                     if blocked:
+                        self.forget_room(packet["name"], self.room_ask)
                         say(f"ignored room from blocked user {packet['name']}")
                         continue
                     self.room_accepted(packet["name"], packet["public"], packet["sign_public"], packet["identity_signature"])
@@ -4743,10 +4802,14 @@ class Wire:
                         self.p2p.handle_signal(sender, packet)
                 elif kind == "error":
                     message = str(packet.get("message", "error"))
+                    if self.room_unanswered and message in ROOM_ERRORS:
+                        self.forget_room(self.room_wanted, self.room_ask)
                     say(f"directory: {safe_terminal_text(message)}")
         except Exception as exc:
             if self.server is sock:
                 self.server = None
+                if self.room_unanswered:  # lost with the connection
+                    self.forget_room(self.room_wanted, self.room_ask)
                 if not isinstance(exc, (ConnectionError, OSError)):
                     report_background_failure("username directory connection", exc)
                 if not self.closing.is_set():
@@ -4804,7 +4867,12 @@ class Wire:
 
     def connect(self, expected: str, host: str, port: int) -> None:
         self.require_login()
-        sock = socket.create_connection((host, port), timeout=12)
+        ask = self.want_room(expected)
+        try:
+            sock = socket.create_connection((host, port), timeout=12)
+        except Exception:
+            self.forget_room(expected, ask)
+            raise
         try:
             mine = self.hello()
             send_frame(sock, mine)
@@ -4813,6 +4881,7 @@ class Wire:
             sock.settimeout(None)
             self.attach(peer)
         except Exception:
+            self.forget_room(expected, ask)
             sock.close()
             raise
 
@@ -5480,8 +5549,7 @@ def run_client() -> None:
                         app.contacts()  # says so when the block list cannot be read
                     if app.is_blocked(argument):
                         raise ValueError("unblock that user before opening a room")
-                    app.room_wanted = argument.lower()
-                    app.server_send({"type": "open", "to": argument})
+                    app.ask_room(argument, {"type": "open", "to": argument})
                 elif command == "accept":
                     if app.name:
                         app.contacts()  # says so when the block list cannot be read
@@ -5490,15 +5558,13 @@ def run_client() -> None:
                     public = app.requests.get(argument.lower())
                     if not public:
                         raise ValueError("no pending request from that user")
-                    app.room_wanted = argument.lower()
-                    app.server_send({"type": "accept", "from": argument})
+                    app.ask_room(argument, {"type": "accept", "from": argument})
                 elif command == "listen":
                     app.listen(int(argument or PORT))
                 elif command == "connect":
                     pieces = argument.split()
                     if len(pieces) not in (2, 3):
                         raise ValueError("use: connect <username> <ip-or-host> [port]")
-                    app.room_wanted = pieces[0].lower()
                     app.connect(pieces[0], pieces[1], int(pieces[2]) if len(pieces) == 3 else PORT)
                 elif command == "msg":
                     user, text = argument.split(maxsplit=1)
