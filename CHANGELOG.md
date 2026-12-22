@@ -33,6 +33,10 @@
 - Changing the push-to-talk key while holding the old one no longer leaves the
   microphone on, and changing voice processing during a call keeps the measured
   sound delay that echo cancellation needs.
+- A push-to-talk key set on another device that does not exist here (F21 to F24 on
+  Linux, for example) no longer stops calls from starting. Wire uses F12 on this
+  device, says so, and leaves the saved key alone.
+- `/settings` shows the push-to-talk key you set instead of always F12.
 - Two people connecting at the same moment could lose one saved safety key.
 - A room request from someone whose key changed no longer drops the directory
   connection.
