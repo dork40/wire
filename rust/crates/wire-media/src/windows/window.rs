@@ -104,10 +104,8 @@ unsafe extern "system" fn handle(window: HWND, message: u32, w: WPARAM, l: LPARA
 }
 
 /// Makes the window. Its size is that of the inside, in pixels of the monitor.
-fn create(title: &str, size: (u32, u32), style: WINDOW_STYLE, state: &State) -> Win<HWND> {
+fn create(title: &str, size: (u32, u32), style: WINDOW_STYLE, place: (i32, i32), state: &State) -> Win<HWND> {
     let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
-    // Windows only finds a place for windows with a title bar.
-    let place = if style == WS_POPUP { (240, 120) } else { (CW_USEDEFAULT, CW_USEDEFAULT) };
     let mut outside = RECT { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 };
     // SAFETY: strings end with 0 and outlive the calls; `state` outlives the window, see `open`.
     unsafe {
@@ -147,15 +145,15 @@ fn create(title: &str, size: (u32, u32), style: WINDOW_STYLE, state: &State) -> 
 
 impl Window {
     pub fn open(title: &str, size: (u32, u32)) -> Result<Window> {
-        Window::with_style(title, size, WS_OVERLAPPEDWINDOW)
+        Window::with_style(title, size, WS_OVERLAPPEDWINDOW, (CW_USEDEFAULT, CW_USEDEFAULT))
     }
 
-    /// Without a title bar and borders. For test pictures.
-    pub fn open_bare(title: &str, size: (u32, u32)) -> Result<Window> {
-        Window::with_style(title, size, WS_POPUP)
+    /// Without a title bar and borders, at this place. For test pictures.
+    pub fn open_bare(title: &str, place: (i32, i32), size: (u32, u32)) -> Result<Window> {
+        Window::with_style(title, size, WS_POPUP, place)
     }
 
-    fn with_style(title: &str, size: (u32, u32), style: WINDOW_STYLE) -> Result<Window> {
+    fn with_style(title: &str, size: (u32, u32), style: WINDOW_STYLE, place: (i32, i32)) -> Result<Window> {
         let state = Arc::new(State::default());
         let (inside, title) = (state.clone(), title.to_owned());
         let (tell, answer) = mpsc::channel();
@@ -163,7 +161,7 @@ impl Window {
             // Nobody touches the keyboard while watching. Ends with this thread.
             // SAFETY: plain call.
             unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
-            let window = create(&title, size, style, &inside);
+            let window = create(&title, size, style, place, &inside);
             let opened = window.is_ok();
             // The handle travels as a number: it only names the window.
             let _ = tell.send(window.map(|window| window.0 as usize).map_err(text));
