@@ -1,7 +1,7 @@
 //! A signed-in user: the directory connection, rooms and the rules for opening them.
 //! Knows nothing about terminals or windows; a front end sends commands and shows events.
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -13,7 +13,8 @@ use wire_core::directory::{
 };
 use wire_core::frame::{Decoder, Frame, encode_json};
 use wire_core::identity::{Account, Unlocked};
-use wire_core::room::{Received, Room, RoomEvent};
+use wire_core::room::{Received, Room, RoomEvent, SharedTransfers, TransferOrder};
+use wire_core::transfer::Transfers;
 use wire_core::session::{CAMERA, Handshake, Hello, Session, VOICE_CHANNEL};
 use wire_core::share::ShareSignal;
 use wire_core::store::{DataDir, History, Record};
@@ -171,6 +172,7 @@ impl Client {
             turn: None,
             groups: HashMap::new(),
             outboxes: HashMap::new(),
+            transfers: HashMap::new(),
         };
         tokio::spawn(state.run(directory, from_user, from_tasks));
         Ok((Client { commands, name }, to_user))
@@ -218,6 +220,11 @@ impl Client {
     /// Tells the person in an open room something about a share.
     pub async fn share_signal(&self, peer: &str, signal: &ShareSignal) -> Result<()> {
         self.command(Command::Share { peer: peer.to_owned(), signal: signal.to_control() }).await
+    }
+
+    /// Offers a file, or answers an offer.
+    pub async fn transfer(&self, peer: &str, order: TransferOrder) -> Result<()> {
+        self.command(Command::Transfer { peer: peer.to_owned(), order }).await
     }
 
     /// Tells the person in an open room something about a call.
@@ -345,6 +352,7 @@ struct OpenRoom {
 enum ToPeer {
     Message(String),
     Control(Value),
+    Transfer(TransferOrder),
     Voice(VoiceSignal),
     Call { heard: Heard, sounds: mpsc::Receiver<Vec<u8>> },
 }
@@ -377,6 +385,7 @@ struct State {
     turn: Option<Turn>,
     groups: HashMap<String, Group>,
     outboxes: HashMap<String, Outbox>,
+    transfers: HashMap<String, SharedTransfers>,
 }
 
 impl State {
@@ -432,6 +441,15 @@ impl State {
                 // Nothing to report when the room is gone: the share ends with it.
                 if let Some(room) = self.rooms.get(&peer.to_lowercase()) {
                     let _ = room.say.send(ToPeer::Control(signal)).await;
+                }
+            }
+            Command::Transfer { peer, order } => {
+                let sent = match self.rooms.get(&peer.to_lowercase()) {
+                    Some(room) if room.shown => room.say.send(ToPeer::Transfer(order)).await.is_ok(),
+                    _ => false,
+                };
+                if !sent {
+                    self.notice(format!("open a room with {peer} first")).await;
                 }
             }
             Command::Voice { peer, signal } => {
@@ -783,7 +801,16 @@ impl State {
             Err(error) => return self.notice(error.to_string()).await,
         };
         let camera = session.has_cap(CAMERA);
-        let room = Room::new(me.identity.name(), session, history);
+        let transfers = match self.transfers.get(&key) {
+            Some(transfers) => transfers.clone(),
+            None => match DataDir::downloads() {
+                Ok(folder) => {
+                    self.transfers.entry(key.clone()).or_insert(Arc::new(Mutex::new(Transfers::new(folder)))).clone()
+                }
+                Err(error) => return self.notice(error.to_string()).await,
+            },
+        };
+        let room = Room::new(me.identity.name(), session, history, transfers);
         if link.relayed {
             let text = "no direct path to {}; using the encrypted TURN relay (it cannot read your messages)";
             self.notice(text.replace("{}", &peer.name)).await;
@@ -797,7 +824,11 @@ impl State {
         }
         let (events, internal) = (self.events.clone(), self.internal.clone());
         tokio::spawn(async move {
-            run_room(room, link, lines, &events, &internal).await;
+            let mut room = room;
+            run_room(&mut room, link, lines, &events, &internal).await;
+            for event in room.disconnected() {
+                let _ = events.send(ClientEvent::Room { peer: peer.name.clone(), event }).await;
+            }
             let _ = internal.send(Internal::RoomEnded(peer.name, number)).await;
         });
         self.deliver_group_messages(&key).await;
@@ -962,7 +993,7 @@ async fn next_frame(receiver: &mut mpsc::Receiver<Vec<u8>>, decoder: &mut Decode
 }
 
 async fn run_room(
-    mut room: Room,
+    room: &mut Room,
     mut link: Link,
     mut lines: mpsc::Receiver<ToPeer>,
     events: &mpsc::Sender<ClientEvent>,
@@ -1020,6 +1051,10 @@ async fn run_room(
             line = lines.recv() => match line {
                 None => return,
                 Some(ToPeer::Control(control)) => (None, room.control_frame(&control).ok()),
+                Some(ToPeer::Transfer(order)) => match room.transfer(order) {
+                    Ok(bytes) => (None, Some(bytes)),
+                    Err(error) => (Some(ClientEvent::Notice(error.to_string())), None),
+                },
                 Some(ToPeer::Voice(signal)) => (None, room.voice_frame(&signal).ok()),
                 Some(ToPeer::Call { heard, sounds }) => {
                     call = Some((heard, sounds));
@@ -1030,6 +1065,15 @@ async fn run_room(
                     Err(error) => (Some(ClientEvent::Notice(format!("not sent: {error}"))), None),
                 },
             },
+            // Files last, one piece at a time, so that everything else gets through in between.
+            permit = link.sender.reserve(), if room.sending() => {
+                let Ok(permit) = permit else { return };
+                let Ok(Received { event, reply }) = room.next_piece() else { return };
+                if let Some(bytes) = reply {
+                    permit.send(bytes);
+                }
+                (event.map(|event| ClientEvent::Room { peer: peer.clone(), event }), None)
+            }
         };
         if let Some(event) = event {
             let _ = events.send(event).await;

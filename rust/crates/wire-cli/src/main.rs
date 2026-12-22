@@ -1,5 +1,6 @@
 //! Minimal Wire client: sign up, log in, friends, open a room, chat.
 //! It uses Wire's normal data folder, so point XDG_DATA_HOME somewhere else for experiments.
+mod files;
 mod share;
 mod voice;
 
@@ -13,6 +14,7 @@ use wire_core::store::{DataDir, Record};
 use wire_core::{Error, Result, printable};
 use wire_p2p::client::{Client, ClientEvent};
 
+use files::Files;
 use share::{News, Shares};
 use voice::Calls;
 
@@ -42,6 +44,9 @@ login <name>                           sign in
 /camera off                            switch it off
 /camera accept|decline <code>          answer someone else's camera
 /camera leave                          stop watching it
+/send <path>                           send a file, an image or a folder
+/file accept | decline | resume <code>
+/image accept | decline <code>
 /call [name ...]                       call the person or group in the chat, or add people
 /acceptcall | /declinecall <name>      answer a call
 /hangup [name]                         end the call, or drop one person from it
@@ -101,6 +106,7 @@ struct App {
     shares: Shares,
     news: mpsc::UnboundedReceiver<News>,
     calls: Calls,
+    files: Files,
     call_news: mpsc::UnboundedReceiver<voice::News>,
 }
 
@@ -129,7 +135,7 @@ async fn main() {
     let (calls, call_news) = Calls::new();
     calls.listen_for_keys();
     let lines = Lines::new();
-    let mut app = App { lines, client: None, room: None, show_groups: false, shares, news, calls, call_news };
+    let mut app = App { lines, client: None, room: None, show_groups: false, shares, news, calls, files: Files::default(), call_news };
     while let Some(input) = app.next().await {
         match input {
             Input::Event(event) => app.show(event).await,
@@ -210,6 +216,17 @@ impl App {
         }
         if let Some(command @ ("call" | "acceptcall" | "declinecall" | "hangup" | "voice")) = words.clone().next() {
             return self.call_command(command, &words.skip(1).collect::<Vec<_>>()).await;
+        }
+        if let Some(command @ ("send" | "sendfile" | "file" | "image")) = words.clone().next() {
+            let (client, _) = self.client.as_ref().ok_or(Error::Invalid("sign in first; /help shows the commands"))?;
+            if matches!(command, "file" | "image") {
+                return self.files.command(client, command, &words.skip(1).collect::<Vec<_>>()).await;
+            }
+            let Some(Place::Person(peer)) = &self.room else {
+                return Err(Error::Invalid("open a room before sending a file"));
+            };
+            let rest = line.trim_start_matches('/').strip_prefix(command).unwrap_or_default();
+            return self.files.send(client, peer, rest).await;
         }
         let words = (words.next().unwrap_or_default(), words.next(), words.next());
         match words {
@@ -372,6 +389,7 @@ impl App {
                 println!("{peer} disconnected");
                 self.shares.peer_left(&peer).await;
                 self.calls.peer_left(&peer).await;
+                self.files.peer_left(&peer);
                 self.room
                     .take_if(|room| matches!(room, Place::Person(name) if name.to_lowercase() == peer.to_lowercase()));
             }
@@ -389,6 +407,7 @@ impl App {
                         self.shares.signal(client, &peer, signal).await;
                     }
                 }
+                RoomEvent::Transfer(event) => self.files.show(&peer, event),
                 RoomEvent::Voice(signal) => {
                     if let Some((client, _)) = &self.client {
                         self.calls.signal(client, &peer, signal).await;

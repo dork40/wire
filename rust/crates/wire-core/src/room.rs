@@ -1,10 +1,13 @@
 //! What happens inside an open room, without any I/O except the history file.
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
 use serde_json::{Value, json};
 
 use crate::frame::Frame;
 use crate::session::{Kind, Opened, Session};
 use crate::share::ShareSignal;
 use crate::store::{History, Record};
+use crate::transfer::{Outcome, Prepared, TransferEvent, Transfers, What};
 use crate::voice::VoiceSignal;
 use crate::{MAX_MESSAGE_CHARS, Result, new_id, valid_id};
 
@@ -43,7 +46,9 @@ pub enum RoomEvent {
     Voice(VoiceSignal),
     /// The voice of a call, for `wire-voice`.
     Audio(Vec<u8>),
-    /// The peer tried something this client cannot do yet; it was declined.
+    /// About a file or an image.
+    Transfer(TransferEvent),
+    /// The peer tried something this client does not understand; it was declined.
     Declined(&'static str),
 }
 
@@ -55,15 +60,59 @@ pub struct Received {
     pub reply: Option<Vec<u8>>,
 }
 
+/// What the user wants with files.
+pub enum TransferOrder {
+    Offer(Prepared),
+    Answer { code: String, what: What, accept: bool },
+    Resume { code: String },
+}
+
+/// Shared with the next room with the same person, so that interrupted files can go on.
+pub type SharedTransfers = Arc<Mutex<Transfers>>;
+
 pub struct Room {
+    transfers: SharedTransfers,
     me: String,
     session: Session,
     history: History,
 }
 
 impl Room {
-    pub fn new(me: &str, session: Session, history: History) -> Room {
-        Room { me: me.to_owned(), session, history }
+    pub fn new(me: &str, session: Session, history: History, transfers: SharedTransfers) -> Room {
+        Room { transfers, me: me.to_owned(), session, history }
+    }
+
+    fn transfers(&self) -> MutexGuard<'_, Transfers> {
+        self.transfers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns the bytes to send.
+    pub fn transfer(&mut self, order: TransferOrder) -> Result<Vec<u8>> {
+        let frame = match order {
+            TransferOrder::Offer(prepared) => self.transfers().offer(prepared),
+            TransferOrder::Answer { code, what, accept } => self.transfers().answer(&code, what, accept),
+            TransferOrder::Resume { code } => self.transfers().resume(&code),
+        }?;
+        frame.seal(&mut self.session)
+    }
+
+    pub fn sending(&self) -> bool {
+        self.transfers().sending()
+    }
+
+    /// The next piece of a file that is being sent.
+    pub fn next_piece(&mut self) -> Result<Received> {
+        let outcome = self.transfers().next();
+        self.outcome(outcome)
+    }
+
+    pub fn disconnected(&mut self) -> Vec<RoomEvent> {
+        self.transfers().disconnected().into_iter().map(RoomEvent::Transfer).collect()
+    }
+
+    fn outcome(&mut self, (event, frame): Outcome) -> Result<Received> {
+        let reply = frame.map(|frame| frame.seal(&mut self.session)).transpose()?;
+        Ok(Received { event: event.map(RoomEvent::Transfer), reply })
     }
 
     pub fn peer_name(&self) -> &str {
@@ -110,14 +159,24 @@ impl Room {
         match opened.kind {
             Kind::Message => self.message(opened),
             Kind::Control => self.control(&opened.json()?),
-            Kind::Image if opened.json()?["kind"] == "offer" => {
-                self.decline(Kind::Image, "decline", &opened.json()?["id"], "image")
+            Kind::Image | Kind::File => {
+                let frame = opened.json()?;
+                let outcome = self.transfers().received(opened.kind, &frame, None);
+                self.outcome(outcome)
+            }
+            Kind::FileBinary => {
+                let (frame, data) = opened.file_chunk()?;
+                let outcome = if frame["kind"] == "chunk" {
+                    self.transfers().received(Kind::File, &frame, Some(data))
+                } else {
+                    (None, None)
+                };
+                self.outcome(outcome)
             }
             Kind::Voice => {
                 Ok(Received { event: VoiceSignal::read(&opened.json()?).map(RoomEvent::Voice), reply: None })
             }
             Kind::Audio => Ok(Received { event: Some(RoomEvent::Audio(opened.plain)), reply: None }),
-            _ => Ok(Received::default()),
         }
     }
 
@@ -198,7 +257,11 @@ impl Room {
                     })?;
                 changed.then_some(RoomEvent::Reacted { id, reaction })
             }
-            "file_offer" => return self.decline(Kind::Control, "file_relay_decline", &control["offer"]["id"], "file"),
+            "file_offer" | "file_relay_accept" | "file_relay_decline" | "file_relay_complete" | "file_relay_abort"
+            | "image_abort" => {
+                let outcome = self.transfers().control(control);
+                return self.outcome(outcome);
+            }
             "webrtc_offer" | "webrtc_answer" | "webrtc_stop" | "webrtc_decline"
                 if let Some(signal) = ShareSignal::read(control) =>
             {
@@ -315,15 +378,9 @@ mod tests {
         for (channel, offer, answer) in [
             (
                 Kind::Control,
-                json!({"kind": "file_offer", "offer": {"id": id}}),
-                json!({"kind": "file_relay_decline", "id": id}),
-            ),
-            (
-                Kind::Control,
                 json!({"kind": "webrtc_offer", "id": id, "offer": {}}),
                 json!({"kind": "webrtc_decline", "id": id}),
             ),
-            (Kind::Image, json!({"kind": "offer", "id": id}), json!({"kind": "decline", "id": id})),
         ] {
             let wire = a.session.seal_json(channel, &offer).unwrap();
             let received = deliver(&mut b, &wire);

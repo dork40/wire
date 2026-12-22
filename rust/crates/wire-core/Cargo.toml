@@ -32,6 +32,7 @@ tokio-rustls.workspace = true
 x25519-dalek.workspace = true
 x509-parser.workspace = true
 zeroize.workspace = true
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 tempfile = "3"

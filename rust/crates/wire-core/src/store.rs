@@ -87,6 +87,17 @@ impl DataDir {
         write_private(&self.0.join("wire-rs.json"), &serde_json::to_vec_pretty(&all)?)
     }
 
+    /// Where files from others go, the same folder as in the Python client.
+    pub fn downloads() -> Result<PathBuf> {
+        let home = std::env::home_dir().ok_or(Error::Invalid("there is no home folder"))?;
+        Ok(home.join("Downloads/Wire"))
+    }
+
+    /// For folders that are packed before sending.
+    pub fn scratch(&self) -> PathBuf {
+        self.0.join("transfer-temp")
+    }
+
     pub fn codec_folder(&self) -> PathBuf {
         self.0.join("codec")
     }

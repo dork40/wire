@@ -188,7 +188,8 @@ struct Driver {
 
 impl Driver {
     fn new(endpoint: Endpoint, opened: oneshot::Sender<Link>) -> Driver {
-        let (sender, from_owner) = mpsc::channel(16);
+        // Few, because a message waits behind everything in here, and pieces of files are large.
+        let (sender, from_owner) = mpsc::channel(4);
         let (to_owner, receiver) = mpsc::channel(64);
         // Sound that nobody takes in time is dropped.
         let (voice_sender, voice_from_owner) = mpsc::channel(8);
