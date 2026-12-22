@@ -35,6 +35,10 @@ const FIRST_ROUND_TRIP: Duration = Duration::from_millis(60);
 const LATE: Duration = Duration::from_millis(180);
 /// With little bandwidth a single keyframe takes this long, and that is no congestion.
 const LATE_AT_LOW_RATE: Duration = Duration::from_millis(400);
+/// Throwing away a keyframe that is half sent only means sending another one.
+const LATE_AFTER_KEYFRAME: Duration = Duration::from_millis(900);
+/// What has just been sent needs this long to arrive, also through a queue in a router.
+const KEYFRAME_ON_ITS_WAY: Duration = Duration::from_millis(200);
 /// The same when the viewer waits for a keyframe anyway.
 const LATE_FOR_KEYFRAME: Duration = Duration::from_millis(50);
 /// How long to ask for a lost packet, on top of two round trips. Less when everything before the next keyframe
@@ -289,6 +293,9 @@ impl Driver {
         // After packets were thrown away only a keyframe is of use.
         let mut need_keyframe = false;
         let mut sounds: u64 = 0;
+        let mut keyframe_sent = None;
+        // When the last packet left.
+        let mut drained = Instant::now();
         loop {
             let deadline = loop {
                 match self.next().await? {
@@ -296,8 +303,13 @@ impl Driver {
                     Ok(Event::Connected) => drop(requests.send(Request::Connected)),
                     Ok(Event::KeyframeRequest(_)) => {
                         crate::note(&format!("{} keyframe wanted", now_us() / 1000));
-                        need_keyframe |= self.drop_late(mid, LATE_FOR_KEYFRAME);
-                        let _ = requests.send(Request::Keyframe);
+                        // One is on its way: another would only push it back, again and again on a slow line.
+                        if keyframe_sent.is_none_or(|at: Instant| at.elapsed() > LATE_AFTER_KEYFRAME)
+                            || (!self.waiting(mid) && drained.elapsed() > KEYFRAME_ON_ITS_WAY)
+                        {
+                            need_keyframe |= self.drop_late(mid, LATE_FOR_KEYFRAME);
+                            let _ = requests.send(Request::Keyframe);
+                        }
                     }
                     Ok(Event::EgressBitrateEstimate(
                         BweKind::Twcc { estimate, .. } | BweKind::Remb { estimate, .. },
@@ -324,7 +336,17 @@ impl Driver {
                 self.rtc.bwe().set_bitrate(Bitrate::ZERO, desired);
                 self.tick()?;
             }
-            if self.drop_late(mid, if rate.low() { LATE_AT_LOW_RATE } else { LATE }) {
+            if self.waiting(mid) {
+                drained = Instant::now();
+            }
+            let limit = if keyframe_sent.is_some_and(|at: Instant| at.elapsed() < LATE_AFTER_KEYFRAME) {
+                LATE_AFTER_KEYFRAME
+            } else if rate.low() {
+                LATE_AT_LOW_RATE
+            } else {
+                LATE
+            };
+            if self.drop_late(mid, limit) {
                 crate::note(&format!("{} packets wait too long", now_us() / 1000));
                 need_keyframe = true;
                 // Also a request for a keyframe: the encoder starts again with the new bitrate.
@@ -336,6 +358,9 @@ impl Driver {
                 picture = pictures.recv() => match picture {
                     Some(picture) if self.connected && (picture.keyframe || !need_keyframe) => {
                         need_keyframe = false;
+                        if picture.keyframe {
+                            keyframe_sent = Some(Instant::now());
+                        }
                         self.write(mid, pt, picture)?;
                     }
                     Some(_) => {}
@@ -357,6 +382,13 @@ impl Driver {
                 () = sleep_until(deadline.into()) => self.tick()?,
             }
         }
+    }
+
+    /// Whether packets still wait to be sent.
+    fn waiting(&mut self, mid: Mid) -> bool {
+        let mut api = self.rtc.direct_api();
+        let queue = api.stream_tx_by_mid(mid, None).and_then(|stream| stream.queue_info());
+        queue.is_some_and(|queue| queue.first_unsent().is_some())
     }
 
     /// Throws away what has waited for longer than `limit`. True when something was.

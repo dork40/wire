@@ -17,13 +17,22 @@ const SHARE_WHILE_FALLING: f64 = 0.4;
 const PAUSE_DOWN: Duration = Duration::from_millis(500);
 const PAUSE_UP: Duration = Duration::from_secs(2);
 /// After going up was a mistake the pause doubles, up to this.
-const LONGEST_PAUSE_UP: Duration = Duration::from_secs(16);
+const LONGEST_PAUSE_UP: Duration = Duration::from_secs(6);
 /// Going up was a mistake when it has to be taken back within this time.
 const MISTAKE: Duration = Duration::from_secs(5);
 /// Going up needs an estimate that held for this long.
 const STEADY: Duration = Duration::from_millis(1000);
 /// After congestion the estimate still falls for a while. What it says then is no reason to go up.
 const STILL_FALLING: Duration = Duration::from_millis(2500);
+/// What was too much is not tried again for this long, doubling with every further time up to the longest.
+const REMEMBER: Duration = Duration::from_secs(6);
+const LONGEST_REMEMBER: Duration = Duration::from_secs(12);
+/// Of what was too much, safe to use meanwhile.
+const BELOW_TOO_MUCH: f64 = 0.65;
+/// A probe is so short that queues on the way hide how little gets through. So the bitrate at most doubles per step, and
+/// grows only a little when it passes what was too much before.
+const STEP_UP: f64 = 2.0;
+const STEP_PAST: f64 = 1.6;
 const ASK_EVERY: Duration = Duration::from_millis(1500);
 
 pub struct Rate {
@@ -35,6 +44,8 @@ pub struct Rate {
     recent: VecDeque<(Instant, u64)>,
     congested: Option<Instant>,
     asked: Option<Instant>,
+    /// The bitrate that was too much, since when, and for how long that counts.
+    too_much: Option<(f64, Instant, Duration)>,
 }
 
 impl Rate {
@@ -48,6 +59,7 @@ impl Rate {
             recent: VecDeque::new(),
             congested: None,
             asked: None,
+            too_much: None,
         }
     }
 
@@ -86,7 +98,7 @@ impl Rate {
             self.down(bitrate, now);
             return Some(bitrate);
         }
-        let better = wanted(steady);
+        let better = wanted(steady).min(self.next_step(now));
         let worth_it = better > current * UP || better >= f64::from(self.highest) && self.current < self.highest;
         if !(worth_it && held && believe && since >= self.pause_up) {
             return None;
@@ -94,6 +106,21 @@ impl Rate {
         self.current = better as u32;
         (self.changed, self.went_up) = (Some(now), Some(now));
         Some(self.current)
+    }
+
+    /// The most that may come next on the way up.
+    fn next_step(&self, now: Instant) -> f64 {
+        let current = f64::from(self.current);
+        match self.too_much {
+            Some((limit, at, remember)) if now.saturating_duration_since(at) < remember => {
+                (current * STEP_UP).min((limit * BELOW_TOO_MUCH).max(current))
+            }
+            // Passing it carefully; far above it, it no longer means anything.
+            Some((limit, ..)) if current < limit * 2.0 && current * STEP_UP > limit * BELOW_TOO_MUCH => {
+                current * STEP_PAST
+            }
+            _ => current * STEP_UP,
+        }
     }
 
     fn down(&mut self, bitrate: u32, now: Instant) {
@@ -109,6 +136,20 @@ impl Rate {
     /// Packets wait too long, whatever the estimate says. Returns the bitrate to go on with.
     pub fn congested(&mut self, now: Instant) -> u32 {
         let less = f64::from(self.current) * CONGESTED;
+        // Several times in a row are one congestion, and only the first says how much was too much.
+        if self.congested.is_none_or(|at| now.saturating_duration_since(at) >= STILL_FALLING) {
+            let remember = match self.too_much {
+                Some((limit, at, remember)) if f64::from(self.current) < limit * 2.0 => {
+                    if now.saturating_duration_since(at) < remember * 3 {
+                        (remember * 2).min(LONGEST_REMEMBER)
+                    } else {
+                        REMEMBER
+                    }
+                }
+                _ => REMEMBER,
+            };
+            self.too_much = Some((f64::from(self.current), now, remember));
+        }
         let carried = self.recent.back().map_or(f64::MAX, |(_, estimate)| *estimate as f64 * SHARE_WHILE_FALLING);
         self.down((less.min(carried) as u32).max(LOWEST.min(self.highest)), now);
         self.congested = Some(now);
@@ -146,7 +187,8 @@ mod tests {
         assert_eq!(rate.estimate(5 * M, after(600)), Some(4_000_000));
         assert_eq!(rate.estimate(50 * M, after(2500)), None, "not held yet");
         assert_eq!(rate.decide(after(3400)), None);
-        assert_eq!(rate.decide(after(3500)), Some(20_000_000), "held, without another estimate");
+        assert_eq!(rate.decide(after(3500)), Some(8_000_000), "held, without another estimate");
+        assert_eq!(rate.decide(after(5500)), Some(16_000_000), "at most twice as much at a time");
         assert_eq!(rate.estimate(0, after(9000)), Some(400_000));
     }
 
@@ -161,7 +203,7 @@ mod tests {
         rate.estimate(3 * M, after(2200));
         assert_eq!(rate.congested(after(2300)), 600_000);
         assert_eq!(rate.decide(after(4700)), None);
-        assert_eq!(rate.decide(after(4800)), Some(2_400_000), "far above what is sent, but it has held");
+        assert_eq!(rate.decide(after(4800)), Some(1_200_000), "far above what is sent, but it has held");
     }
 
     #[test]
@@ -190,7 +232,26 @@ mod tests {
         assert!(!rate.ask_for_more(after(2900)));
         assert!(rate.ask_for_more(after(3000)));
         assert_eq!(rate.estimate(13 * M, after(3100)), None);
-        assert_eq!(rate.decide(after(4100)), Some(10_000_000), "all the way to the maximum");
+        assert_eq!(rate.decide(after(4100)), Some(8_000_000));
+        assert_eq!(rate.decide(after(6200)), Some(10_000_000), "all the way to the maximum");
         assert!(!rate.ask_for_more(after(9000)));
+    }
+
+    #[test]
+    fn what_was_too_much_is_avoided_for_a_while_and_then_passed_in_small_steps() {
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let mut rate = Rate::new(3_000_000);
+        rate.estimate(50 * M, start);
+        assert_eq!(rate.congested(start), 750_000);
+        rate.estimate(50 * M, after(100));
+        assert_eq!(rate.decide(after(2500)), Some(1_500_000));
+        assert_eq!(rate.decide(after(4500)), Some(1_950_000), "65 % of what was too much");
+        assert_eq!(rate.decide(after(5900)), None);
+        assert_eq!(rate.decide(after(6500)), Some(3_000_000));
+        // The second time it counts for longer.
+        rate.congested(after(9000));
+        let up: Vec<u32> = (100..190).filter_map(|n| rate.decide(after(n * 100))).collect();
+        assert_eq!(up, [1_500_000, 1_950_000]);
     }
 }
