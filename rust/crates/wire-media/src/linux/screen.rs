@@ -2,9 +2,13 @@
 //! into our GPU images. No portal and no picker; Hyprland allows it unless
 //! `ecosystem:enforce_permissions` is on, in which case it asks the user itself.
 use std::collections::HashMap;
+use std::time::Duration;
 
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::{wl_buffer::WlBuffer, wl_output, wl_registry};
+use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
+use wayland_client::protocol::{
+    wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_output, wl_region::WlRegion, wl_registry,
+    wl_surface::WlSurface,
+};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
     ext_foreign_toplevel_handle_v1::{self, ExtForeignToplevelHandleV1},
@@ -25,10 +29,25 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
 };
 
-use crate::gpu::{Images, Result};
+use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
+    zwlr_layer_surface_v1::{self, Anchor, ZwlrLayerSurfaceV1},
+};
+
+use super::gpu::{Images, Result};
+use super::wait_for_events;
+
+/// One invisible pixel per monitor. Hyprland copies a shared window only while it draws the monitor, and a
+/// window on another workspace does not make it draw. Changing this pixel does.
+struct Nudge {
+    layer: ZwlrLayerSurfaceV1,
+    surface: WlSurface,
+    pixel: WlBuffer,
+}
 
 /// XRGB8888 as a DRM format code ("XR24"); FFmpeg calls it BGR0.
-const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+pub(super) const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 
 #[derive(Default)]
 struct State {
@@ -39,12 +58,14 @@ struct State {
     modifiers: Vec<u64>,
     described: bool,
     ended: bool,
+    nudges_ready: usize,
     presented_us: i64,
     ready: bool,
     failed: bool,
 }
 
 pub struct Screen {
+    globals: GlobalList,
     queue: EventQueue<State>,
     state: State,
     manager: ExtImageCopyCaptureManagerV1,
@@ -54,6 +75,7 @@ pub struct Screen {
     session: Option<ExtImageCopyCaptureSessionV1>,
     frame: Option<ExtImageCopyCaptureFrameV1>,
     buffers: Vec<WlBuffer>,
+    nudges: Vec<Nudge>,
 }
 
 /// What the compositor wants to be given.
@@ -87,6 +109,7 @@ impl Screen {
             dmabuf: globals.bind(&handle, 3..=5, ()).map_err(text)?,
             output_sources: globals.bind(&handle, 1..=1, ()).map_err(text)?,
             window_sources: globals.bind(&handle, 1..=1, ()).map_err(text)?,
+            globals,
             queue: {
                 queue.roundtrip(&mut state).map_err(text)?;
                 queue
@@ -95,6 +118,7 @@ impl Screen {
             session: None,
             frame: None,
             buffers: Vec::new(),
+            nudges: Vec::new(),
         };
         screen.queue.roundtrip(&mut screen.state).map_err(text)?;
         Ok(screen)
@@ -117,16 +141,56 @@ impl Screen {
     pub fn select_window(&mut self, title: &str) -> Result<Wanted> {
         let window = self.state.windows.iter().find(|(_, known)| known.contains(title)).ok_or("no such window")?;
         let source = self.window_sources.create_source(window.0, &self.queue.handle(), ());
+        // Without the nudge a window on another workspace updates slowly, which is better than not at all.
+        if let Err(error) = self.prepare_nudges() {
+            eprintln!("a window on another workspace will update slowly: {error}");
+        }
         self.begin(&source)
+    }
+
+    fn prepare_nudges(&mut self) -> Result<()> {
+        let handle = self.queue.handle();
+        let compositor: WlCompositor = self.globals.bind(&handle, 4..=6, ()).map_err(text)?;
+        let layers: ZwlrLayerShellV1 = self.globals.bind(&handle, 1..=4, ()).map_err(text)?;
+        let pixels: WpSinglePixelBufferManagerV1 = self.globals.bind(&handle, 1..=1, ()).map_err(text)?;
+        for (output, _) in &self.state.outputs {
+            let surface = compositor.create_surface(&handle, ());
+            // No input: clicks go through.
+            let nothing = compositor.create_region(&handle, ());
+            surface.set_input_region(Some(&nothing));
+            nothing.destroy();
+            let name = "wire-share".to_owned();
+            let layer = layers.get_layer_surface(&surface, Some(output), Layer::Bottom, name, &handle, ());
+            layer.set_size(1, 1);
+            layer.set_anchor(Anchor::Top | Anchor::Left);
+            layer.set_exclusive_zone(-1);
+            surface.commit();
+            self.nudges.push(Nudge { layer, surface, pixel: pixels.create_u32_rgba_buffer(0, 0, 0, 0, &handle, ()) });
+        }
+        let count = self.nudges.len();
+        let ready = |state: &State| state.nudges_ready >= count;
+        if !wait_for_events(&mut self.queue, &mut self.state, Duration::from_secs(2), ready)? {
+            self.nudges.clear();
+            return Err("the desktop gave no answer".into());
+        }
+        self.nudge()
+    }
+
+    /// Makes the compositor draw, and with it copy the shared window. Does nothing for a monitor.
+    fn nudge(&self) -> Result<()> {
+        for nudge in &self.nudges {
+            nudge.surface.attach(Some(&nudge.pixel), 0, 0);
+            nudge.surface.damage_buffer(0, 0, 1, 1);
+            nudge.surface.commit();
+        }
+        self.queue.flush().map_err(text)
     }
 
     fn begin(&mut self, source: &ExtImageCaptureSourceV1) -> Result<Wanted> {
         self.session = Some(self.manager.create_session(source, Options::PaintCursors, &self.queue.handle(), ()));
-        while !self.state.described {
-            self.queue.blocking_dispatch(&mut self.state).map_err(text)?;
-            if self.state.ended {
-                return Err("the compositor refused to share this".into());
-            }
+        let answered = |state: &State| state.described || state.ended;
+        if !wait_for_events(&mut self.queue, &mut self.state, Duration::from_secs(5), answered)? || self.state.ended {
+            return Err("the compositor refused to share this".into());
         }
         let (width, height) = self.state.size;
         let device = self.state.device.ok_or("the compositor offers no GPU buffers")?;
@@ -135,7 +199,7 @@ impl Screen {
 
     pub fn use_images(&mut self, images: &Images) {
         let handle = self.queue.handle();
-        for index in 0..images.len() {
+        for index in 0..images.count() {
             let params = self.dmabuf.create_params(&handle, ());
             for (number, plane) in images.planes(index).iter().enumerate() {
                 let (high, low) = ((plane.modifier >> 32) as u32, plane.modifier as u32);
@@ -147,7 +211,7 @@ impl Screen {
         }
     }
 
-    /// Asks for the next picture. It arrives when the content has changed.
+    /// Asks for the next picture. A monitor answers when something on it changed, a window at once.
     pub fn request(&mut self, index: usize) -> Result<()> {
         let session = self.session.as_ref().ok_or("nothing selected")?;
         let frame = session.create_frame(&self.queue.handle(), ());
@@ -155,31 +219,48 @@ impl Screen {
         frame.damage_buffer(0, 0, self.state.size.0 as i32, self.state.size.1 as i32);
         frame.capture();
         self.frame = Some(frame);
-        self.queue.flush().map_err(text)
+        self.nudge()
     }
 
-    /// Waits for the requested picture. Returns when it was shown, CLOCK_MONOTONIC microseconds.
-    pub fn wait(&mut self) -> Result<i64> {
-        while !self.state.ready {
-            self.queue.blocking_dispatch(&mut self.state).map_err(text)?;
-            if self.state.failed || self.state.ended {
-                return Err("the shared window or monitor changed or is gone".into());
-            }
+    /// Waits for the requested picture. Returns when it was drawn, CLOCK_MONOTONIC microseconds, or `None`
+    /// when nothing on the monitor changed for that long. The request stays open then.
+    pub fn wait(&mut self, limit: Duration) -> Result<Option<i64>> {
+        let answered = |state: &State| state.ready || state.failed || state.ended;
+        if !wait_for_events(&mut self.queue, &mut self.state, limit, answered)? {
+            return Ok(None);
+        }
+        if !self.state.ready {
+            return Err("the shared window or monitor changed or is gone".into());
         }
         self.state.ready = false;
         if let Some(frame) = self.frame.take() {
             frame.destroy();
         }
-        Ok(self.state.presented_us)
+        Ok(Some(self.state.presented_us))
     }
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
-    fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
 }
 
 impl Dispatch<wl_output::WlOutput, ()> for State {
-    fn event(state: &mut Self, output: &wl_output::WlOutput, event: wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        state: &mut Self,
+        output: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         if let wl_output::Event::Name { name } = event
             && let Some(entry) = state.outputs.iter_mut().find(|(known, _)| known == output)
         {
@@ -189,7 +270,14 @@ impl Dispatch<wl_output::WlOutput, ()> for State {
 }
 
 impl Dispatch<ExtForeignToplevelListV1, ()> for State {
-    fn event(state: &mut Self, _: &ExtForeignToplevelListV1, event: ext_foreign_toplevel_list_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        state: &mut Self,
+        _: &ExtForeignToplevelListV1,
+        event: ext_foreign_toplevel_list_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         if let ext_foreign_toplevel_list_v1::Event::Toplevel { toplevel } = event {
             state.windows.insert(toplevel, String::new());
         }
@@ -201,7 +289,14 @@ impl Dispatch<ExtForeignToplevelListV1, ()> for State {
 }
 
 impl Dispatch<ExtForeignToplevelHandleV1, ()> for State {
-    fn event(state: &mut Self, window: &ExtForeignToplevelHandleV1, event: ext_foreign_toplevel_handle_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        state: &mut Self,
+        window: &ExtForeignToplevelHandleV1,
+        event: ext_foreign_toplevel_handle_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         match event {
             ext_foreign_toplevel_handle_v1::Event::Title { title } => {
                 state.windows.insert(window.clone(), title);
@@ -215,7 +310,14 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for State {
 }
 
 impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for State {
-    fn event(state: &mut Self, _: &ExtImageCopyCaptureSessionV1, event: ext_image_copy_capture_session_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        state: &mut Self,
+        _: &ExtImageCopyCaptureSessionV1,
+        event: ext_image_copy_capture_session_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         use ext_image_copy_capture_session_v1::Event;
         match event {
             Event::BufferSize { width, height } => state.size = (width, height),
@@ -233,7 +335,14 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for State {
 }
 
 impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for State {
-    fn event(state: &mut Self, _: &ExtImageCopyCaptureFrameV1, event: ext_image_copy_capture_frame_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        state: &mut Self,
+        _: &ExtImageCopyCaptureFrameV1,
+        event: ext_image_copy_capture_frame_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         use ext_image_copy_capture_frame_v1::Event;
         match event {
             Event::PresentationTime { tv_sec_hi, tv_sec_lo, tv_nsec } => {
@@ -242,7 +351,13 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for State {
             }
             Event::Ready => state.ready = true,
             Event::Failed { reason } => {
-                eprintln!("capture failed: {}", match reason { WEnum::Value(v) => format!("{v:?}"), WEnum::Unknown(n) => n.to_string() });
+                eprintln!(
+                    "capture failed: {}",
+                    match reason {
+                        WEnum::Value(v) => format!("{v:?}"),
+                        WEnum::Unknown(n) => n.to_string(),
+                    }
+                );
                 state.failed = true;
             }
             _ => {}
@@ -257,3 +372,34 @@ delegate_noop!(State: ExtImageCaptureSourceV1);
 delegate_noop!(State: OutputSources);
 delegate_noop!(State: WindowSources);
 delegate_noop!(State: ExtImageCopyCaptureManagerV1);
+delegate_noop!(State: WlCompositor);
+delegate_noop!(State: WlRegion);
+delegate_noop!(State: ignore WlSurface);
+delegate_noop!(State: ZwlrLayerShellV1);
+delegate_noop!(State: WpSinglePixelBufferManagerV1);
+
+impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        layer: &ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_layer_surface_v1::Event::Configure { serial, .. } = event {
+            layer.ack_configure(serial);
+            state.nudges_ready += 1;
+        }
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        for nudge in &self.nudges {
+            nudge.layer.destroy();
+            nudge.surface.destroy();
+        }
+        let _ = self.queue.flush();
+    }
+}

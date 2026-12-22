@@ -8,6 +8,7 @@ that can reach each other directly.
 - `DECISIONS.md`: library choices and deliberate differences
 - `crates/wire-core`: identity, encryption, storage, directory client, room rules
 - `crates/wire-p2p`: WebRTC connections and the client engine
+- `crates/wire-media`: screen, window and webcam capture, encoder, viewer window (Linux)
 - `crates/wire-cli`: the `wire-rs` terminal program
 
 Tests, including the ones against the Python client (Linux, needs a Python with Wire's dependencies):

@@ -59,3 +59,31 @@ combines RustCrypto's AES-CBC and HMAC. `unsafe` is forbidden in all three crate
 
 - `/share stop` ends only your own share. Closing the viewer ends watching. Python ends both.
 - File chunks go out as binary frames whenever the peer has `file-bin`. The JSON form costs 1.78 times the size.
+
+## 5. Linux capture and encoder (2026-12-21)
+
+`ext-image-copy-capture-v1` for monitors and single windows: the compositor copies straight into VA-API images, so
+no picture passes through the CPU, and there is no portal dialog. Tested on Hyprland 0.57 only. Other desktops
+need the portal with PipeWire, which is not written.
+
+1080p60 test window, 1920x1200 monitor, RX 7700S, 20 Mbit/s, 4 to 10 s per run
+(`cargo run -p wire-media --example capture`):
+
+| | fps | longest gap | CPU, one core | drawn to encoded, median (p95) |
+|---|---|---|---|---|
+| monitor | 59.9 | 26 ms | 3.1 % | 9.2 ms (9.7) |
+| window, visible | 59.8 | 32 ms | 3.3 % | 8.5 ms (9.2) |
+| window, on a hidden workspace | 59.9 | 29 ms | 3.3 % | 8.5 ms (9.4) |
+| window, covered by another | 53.6 to 58.2 | 34 to 40 ms | not measured alone | 8.5 ms (9.6) |
+| webcam 1280x720, JPEG decoded by the GPU | 29.9 | 36 ms | 3.1 % | 31.8 ms (32.7) from exposure |
+
+- **Hidden windows need help.** Hyprland copies a shared window only while it draws the monitor. With a still
+  desktop a hidden window arrived 9 to 15 times a second with gaps of 1 s. An invisible 1x1 pixel surface that
+  changes with every request makes it draw; the stamps in the test window then changed 51 to 58 times a second.
+  Cost: the monitor is composed 60 times a second while a window is shared, also when nothing moves.
+- Programs that stop drawing by themselves when hidden (mpv does) stay still whatever we do.
+- The webcam drops to about 23 fps in poor light because its firmware lengthens the exposure
+  (`exposure_dynamic_framerate`). Switching it on takes 1.0 to 1.5 s.
+- Encoding uses `h264_vaapi` through FFmpeg's C API: real keyframes on demand, no other keyframes, one picture in,
+  one out. `unsafe` lives in `wire-media/src/linux/gpu.rs` only.
+- Hyprland takes no NV12 images from programs, so the viewer converts to RGB on the GPU before showing them.

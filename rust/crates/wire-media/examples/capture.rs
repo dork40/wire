@@ -1,16 +1,14 @@
-//! linux-capture list
-//! linux-capture monitor <name> <fps> <seconds>
-//! linux-capture window <part of the title> <fps> <seconds>
-//! linux-capture camera <device> <seconds>          switches the webcam on for that time
+//! capture list
+//! capture monitor <name> <fps> <seconds>
+//! capture window <part of the title> <fps> <seconds>
+//! capture camera <device> <seconds>          switches the webcam on for that time
 //!
 //! Prints frame rate, CPU use and latency. Encoded frames are counted and thrown away.
-mod gpu;
-mod screen;
-
 use std::time::Duration;
 
-use gpu::{Camera, Encoder, Gpu, Result, Settings, cpu_us, now_us};
-use screen::{Screen, Wanted};
+use wire_media::linux::gpu::{Camera, Decoder, Encoded, Encoder, Gpu, Result, Settings, cpu_us, now_us, render_node};
+use wire_media::linux::screen::{Screen, Wanted};
+use wire_media::stamp;
 
 const BITRATE: i64 = 20_000_000;
 
@@ -19,9 +17,13 @@ fn main() {
     let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let result = match words[..] {
         ["list"] => list(),
-        [kind @ ("monitor" | "window"), name, fps, seconds] => capture(kind, name, number(fps), number(seconds)),
+        [kind @ ("monitor" | "window"), name, fps, seconds] => capture(kind, name, number(fps), number(seconds), false),
+        // Also decodes and reads the testcard's stamp. Costs CPU, so not for measuring CPU.
+        [kind @ ("monitor" | "window"), name, fps, seconds, "stamps"] => {
+            capture(kind, name, number(fps), number(seconds), true)
+        }
         ["camera", device, seconds] => camera(device, number(seconds)),
-        _ => Err("see the top of src/main.rs for the commands".into()),
+        _ => Err("see the top of examples/capture.rs for the commands".into()),
     };
     if let Err(error) = result {
         eprintln!("error: {error}");
@@ -39,16 +41,6 @@ fn list() -> Result<()> {
     Ok(())
 }
 
-/// The render node of the GPU with this device number.
-fn render_node(device: u64) -> Result<String> {
-    let same_gpu = |number: u64| std::fs::canonicalize(format!("/sys/dev/char/{}:{}/device", libc::major(number), libc::minor(number)));
-    let wanted = same_gpu(device).map_err(|error| error.to_string())?;
-    (128..144)
-        .find(|minor| same_gpu(libc::makedev(226, *minor)).is_ok_and(|path| path == wanted))
-        .map(|minor| format!("/dev/dri/renderD{minor}"))
-        .ok_or("no render node for the compositor's GPU".into())
-}
-
 #[derive(Default)]
 struct Report {
     latencies: Vec<i64>,
@@ -56,6 +48,7 @@ struct Report {
     shown: Vec<i64>,
     bytes: usize,
     keyframes: usize,
+    stamps: Vec<u32>,
 }
 
 impl Report {
@@ -75,23 +68,34 @@ impl Report {
              of that scale+encode {:.1} ms (p95 {:.1}), {:.1} Mbit/s, {} keyframes",
             self.shown.len() as f64 / seconds,
             gap as f64 / 1000.0,
-            latency[0], latency[1], encode[0], encode[1],
+            latency[0],
+            latency[1],
+            encode[0],
+            encode[1],
             self.bytes as f64 * 8.0 / 1e6 / seconds,
             self.keyframes,
         );
+        self.stamps.dedup();
+        if !self.stamps.is_empty() {
+            let gap = self.stamps.windows(2).map(|pair| pair[1].saturating_sub(pair[0])).max().unwrap_or(0);
+            println!(
+                "  different test pictures: {:.1} per second, longest gap {gap} ms",
+                self.stamps.len() as f64 / seconds
+            );
+        }
     }
 
-    fn add(&mut self, shown: i64, encode_started: i64, (bytes, keyframe): (usize, bool)) {
+    fn add(&mut self, shown: i64, encode_started: i64, picture: &Encoded) {
         let now = now_us();
         self.latencies.push(now - shown);
         self.encodes.push(now - encode_started);
         self.shown.push(shown);
-        self.bytes += bytes;
-        self.keyframes += usize::from(keyframe);
+        self.bytes += picture.data.len();
+        self.keyframes += usize::from(picture.keyframe);
     }
 }
 
-fn capture(kind: &str, name: &str, fps: u32, seconds: u32) -> Result<()> {
+fn capture(kind: &str, name: &str, fps: u32, seconds: u32, stamps: bool) -> Result<()> {
     let mut screen = Screen::connect()?;
     let wanted = if kind == "monitor" { screen.select_monitor(name)? } else { screen.select_window(name)? };
     let Wanted { width, height, device, mut modifiers } = wanted;
@@ -107,13 +111,14 @@ fn capture(kind: &str, name: &str, fps: u32, seconds: u32) -> Result<()> {
 
     let interval = 1_000_000 / i64::from(fps);
     let (started, cpu) = (now_us(), cpu_us());
+    let mut decoder = Decoder::new(&gpu)?;
     let mut report = Report::default();
     let (mut index, mut due) = (0, started);
     screen.request(index)?;
     while now_us() - started < i64::from(seconds) * 1_000_000 {
-        let shown = screen.wait()?;
+        let Some(shown) = screen.wait(Duration::from_millis(200))? else { continue };
         let current = index;
-        index = (index + 1) % images.len();
+        index = (index + 1) % images.count();
         // The next request goes out before encoding, so capture and encoder overlap.
         due = (due + interval).max(now_us() - interval);
         let early = due - now_us();
@@ -123,7 +128,12 @@ fn capture(kind: &str, name: &str, fps: u32, seconds: u32) -> Result<()> {
         let encode_started = now_us();
         // A keyframe on demand in the middle: what a viewer asks for after losing packets.
         let keyframe = report.shown.len() == 100;
-        report.add(shown, encode_started, encoder.encode(&images, current, keyframe)?);
+        let picture = encoder.encode(&images, current, keyframe)?;
+        report.add(shown, encode_started, &picture);
+        if stamps && let Some(decoded) = decoder.decode(&picture.data)? {
+            let (brightness, stride) = decoded.brightness(stamp::ROWS)?;
+            report.stamps.extend(stamp::read(&brightness, stride, decoded.size().0 as usize));
+        }
         if early > 0 {
             std::thread::sleep(Duration::from_micros((due - now_us()).max(0) as u64));
             screen.request(index)?;
@@ -140,17 +150,17 @@ fn camera(device: &str, seconds: u32) -> Result<()> {
     let gpu = Gpu::open("/dev/dri/renderD128")?;
     let opened = now_us();
     let mut camera = Camera::open(&gpu, device, "1280x720", 30)?;
-    let (first, _) = camera.next()?;
+    let (first, _) = camera.picture()?;
     println!("camera on after {} ms", (now_us() - opened) / 1000);
     let settings = Settings { width: 1280, height: 720, fps: 30, bitrate: 4_000_000 };
-    let mut encoder = camera.encoder(&first, &settings)?;
+    let mut encoder = Encoder::for_pictures(&first, &settings)?;
     drop(first);
     let (started, cpu) = (now_us(), cpu_us());
     let mut report = Report::default();
     while now_us() - started < i64::from(seconds) * 1_000_000 {
-        let (picture, taken) = camera.next()?;
+        let (picture, taken) = camera.picture()?;
         let encode_started = now_us();
-        report.add(taken, encode_started, encoder.encode_picture(&picture, false)?);
+        report.add(taken, encode_started, &encoder.encode_picture(&picture, false)?);
     }
     report.print("camera", started, cpu);
     drop(camera);

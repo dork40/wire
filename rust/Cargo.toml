@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/wire-core", "crates/wire-p2p", "crates/wire-cli"]
-exclude = ["spikes"]
+members = ["crates/wire-core", "crates/wire-p2p", "crates/wire-media", "crates/wire-cli"]
 
 [workspace.package]
 version = "2.0.0-alpha.1"
