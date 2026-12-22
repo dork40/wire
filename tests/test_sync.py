@@ -358,6 +358,141 @@ class FirstSyncTests(unittest.TestCase):
             self.assertFalse(settings["notifications"])
             self.assertNotIn("_sync_changed", settings)
 
+    # A device that has synced before.
+
+    def used_device(self, **changes):
+        """Signed in once with the copy from date 500, then signed out."""
+        self.store(voice_mode="open", stream_fps=1, **changes)
+        app = self.start()
+        self.sign_in(app)
+        self.fetch(app)
+        return self.start()  # the next start, not signed in yet
+
+    def saved(self, app):
+        app.settings_saved()  # what "sync_saved" does
+
+    def test_change_while_signed_out_goes_out_at_the_next_sign_in(self):
+        app = self.used_device()
+        app.set_setting("notifications", "off")
+        self.assertEqual(self.synced()["updated"], 500)
+        self.sign_in(app)
+        self.fetch(app)
+        self.check_merged(app)
+
+    def test_it_goes_out_after_another_start_and_only_once(self):
+        self.used_device().set_setting("notifications", "off")
+        app = self.start()
+        self.sign_in(app)
+        self.fetch(app)
+        self.check_merged(app)
+        self.saved(app)
+        sent = self.stored
+        for again in (app, self.start()):
+            self.sign_in(again)
+            self.fetch(again)
+        self.assertEqual(self.stored, sent)
+
+    def test_other_devices_changes_from_before_are_kept(self):
+        app = self.used_device()
+        self.store(600, voice_mode="open", stream_fps=1, do_not_disturb=True)
+        app.set_setting("notifications", "off")
+        self.sign_in(app)
+        self.fetch(app)
+        self.check_merged(app)
+        self.assertTrue(self.synced()["settings"]["do_not_disturb"])
+        self.assertEqual(app.sent[-1], {"type": "preferences", "dnd": True, "allow_group_invites": True})
+
+    def test_newer_synced_copy_still_wins(self):
+        app = self.used_device()
+        app.set_setting("notifications", "off")
+        newer = self.store(wire.time.time_ns() + 10 ** 12, voice_mode="open")
+        self.sign_in(app)
+        self.fetch(app)
+        self.assertTrue(app.settings["notifications"])
+        self.assertEqual(self.stored, newer)
+
+    def test_change_the_directory_never_confirmed_is_sent_again(self):
+        app = self.used_device()
+        self.sign_in(app)
+        self.fetch(app)
+        before = self.stored
+        app.set_setting("notifications", "off")
+        self.stored = before  # the connection broke before it arrived
+        app = self.start()
+        self.sign_in(app)
+        self.fetch(app)
+        self.check_merged(app)
+
+    def test_only_the_last_copy_sent_confirms_the_settings(self):
+        app = self.used_device()
+        self.sign_in(app)
+        self.fetch(app)
+        app.set_setting("notifications", "off")
+        app.set_voice_mode("ptt")
+        self.saved(app)
+        self.assertEqual(self.on_disk()["_sync_base"]["changed"], ["notifications", "voice_mode"])
+        self.saved(app)
+        self.assertEqual(self.on_disk()["_sync_base"],
+                         {"name": "alice", "updated": self.synced()["updated"], "changed": []})
+
+    def test_microphone_chosen_while_signed_out_sends_nothing(self):
+        app = self.used_device()
+        sound = mock.Mock()
+        sound.query_devices.return_value = {"name": "My mic", "max_input_channels": 1}
+        with mock.patch.object(wire, "_sd", return_value=sound):
+            app.set_voice_device("input", "3")
+        before = self.store(600, voice_mode="ptt")
+        self.sign_in(app)
+        self.fetch(app)
+        self.assertEqual((app.settings["voice_input"], app.settings["voice_mode"]), (3, "ptt"))
+        self.assertEqual(self.stored, before)
+
+    def test_signing_in_to_another_account_sends_nothing(self):
+        app = self.used_device()
+        app.set_setting("notifications", "off")
+        self.key = Fernet.generate_key()
+        before = self.store(400, voice_mode="ptt")
+        self.sign_in(app)
+        app.name = "bob"
+        self.fetch(app)
+        self.assertEqual(self.stored, before)
+        self.assertFalse(app.settings["notifications"])
+
+    def test_settings_saved_by_an_older_wire(self):
+        saved = {**wire.parse_settings({}), "_sync_updated": 700, "voice_mode": "open", "stream_fps": 1}
+        wire.SETTINGS_FILE.write_text(json.dumps(saved), encoding="utf-8")
+        before = self.store(voice_mode="ptt")
+        app = self.start()
+        self.sign_in(app)
+        self.fetch(app)
+        self.assertEqual(self.stored, before)  # may be another account's; nothing was changed
+        app = self.start()
+        app.set_setting("notifications", "off")
+        self.sign_in(app)
+        self.fetch(app)
+        self.check_merged(app)
+
+    def test_directory_restored_from_an_old_backup_gets_the_settings_back(self):
+        app = self.used_device()
+        self.store(400, voice_mode="ptt")
+        self.sign_in(app)
+        self.fetch(app)
+        self.assertEqual((self.synced()["updated"], self.synced()["settings"]["voice_mode"]), (500, "open"))
+
+    def test_the_sync_marks_stay_on_this_device(self):
+        app = self.used_device()
+        app.set_setting("notifications", "off")
+        self.sign_in(app)
+        self.fetch(app)
+        app.set_voice_mode("ptt")
+        self.assertEqual(set(self.synced()), {"updated", "settings"})
+        self.assertEqual(set(self.synced()["settings"]), set(wire.parse_settings({})))
+
+    def test_saved_sync_base_can_be_nonsense(self):
+        for value in (5, [], {}, {"name": 1, "updated": 1, "changed": []}, {"name": "a", "updated": "1", "changed": []},
+                      {"name": "a", "updated": 1, "changed": 7}):
+            self.assertNotIn("_sync_base", wire.parse_settings({"_sync_updated": 5, "_sync_base": value}))
+
 
 if __name__ == "__main__":
     unittest.main()
