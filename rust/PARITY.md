@@ -1,6 +1,6 @@
 # Compared with the Python client
 
-Everything in Python's `/help` and menus. *done* means a test runs it; *written* means the code exists and nobody has run it.
+Everything in Python's `/help`, menus and command table (compared by script on 2026-12-22: no command is missing). *done* means a test runs it; *written* means the code exists and nobody has run it.
 Test files are in `crates/wire-cli/tests/`. All of this is Linux; Windows is not covered here.
 
 | Command | Status | Test or note |
@@ -29,11 +29,13 @@ Test files are in `crates/wire-cli/tests/`. All of this is Linux; Windows is not
 | /identity, /fingerprint, /safety | done | commands.rs: same numbers as Python |
 | /signup, /login, /logout | done | commands.rs |
 | /settings menu | done | terminal.rs, menu.rs unit tests |
+| "Share codec" in that menu | left out | there is only H.264 here; the choice of the Python client is kept in the file |
+| "Latency mode" in that menu | left out | Python saves it but nothing reads it |
 | settings follow the account to other computers | done | commands.rs settings_reach_the_other_computer |
 | /settings delete | done | commands.rs servers_accounts_and_offline |
 | /private, /public | done | /private in commands.rs; /public not run, it would reach the real server |
 | /ping, /server stats | done | commands.rs |
-| /diagnose [network] | done | commands.rs; network part without STUN and TURN |
+| /diagnose [network] | done | commands.rs; network part without STUN and TURN there, the search itself with both in nat.rs |
 | notifications, /testnotify | done | commands.rs, terminal.rs with a stand-in for notify-send |
 | /checkupdate | written | only the signature check is tested; no request was made |
 | /update | different | tells people to run the installer again |
