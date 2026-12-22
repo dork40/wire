@@ -38,4 +38,4 @@ Test files are in `crates/wire-cli/tests/`. All of this is Linux; Windows is not
 | /checkupdate | written | only the signature check is tested; no request was made |
 | /update | different | tells people to run the installer again |
 | /listen, /connect | not done | not in Python's /help; a direct TCP link without the directory |
-| installer | see log | install-wire-rs.sh |
+| installer | done | install-wire-rs.sh, scripts/test-installer.sh in nine distributions; the download itself waits for a release |

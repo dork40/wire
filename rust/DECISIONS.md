@@ -311,3 +311,25 @@ tested.
 - Microphone and speaker are kept in `wire-rs.json`, because Python numbers devices differently. All other voice settings are shared with Python.
 - Tests run with a sound server of their own and an empty `/dev/snd` (`audio_lab.sh`): nothing is played or recorded.
 - Not tried: real microphones and loudspeakers, echo in a real room, packet loss on a real network, long calls (clock drift).
+
+## 12. Commands, installer and hostile input on Linux (2026-12-22)
+
+- **Command list:** `PARITY.md` compares every command with the Python client and names the test. Left out on purpose:
+  `/listen` and `/connect` (not in Python's `/help`), re-encoding large images as WebP (Python accepts them as they are).
+- **Line editor:** our own on `crossterm` (`wire-cli/src/screen.rs`). It redraws the unfinished line under every text. Without a
+  terminal everything is plain lines. `/settings` covers the screen and keeps what arrives meanwhile.
+- **Settings:** `wire-core/src/settings.rs` has Python's names, limits and synchronisation. Settings of one computer stay there.
+- **Share with sound:** a second track, Opus stereo, 20 ms, 128 kbit/s, recorded from the monitor of the default speaker. Linux only.
+- **Group lists:** `wire-server.py` sends member lists after it has left its lock, so after two changes at once the older list can
+  arrive last (26 of 180 in the test). The client asks once more a second after a change (0 of 180). The clean fix is in the server.
+- **One program for all distributions:** `scripts/build-linux.sh` builds in AlmaLinux 8 (glibc 2.28, baseline x86-64). It also ran
+  under qemu as `qemu64` and `core2duo`. `../install-wire-rs.sh` installs it as `wire-rs`, without root and without Python.
+  The checksum comes from the same place as the program: it finds damage, it does not prove the origin. A release needs a signature.
+- **GPU video needs FFmpeg 9**, the version of the bindings. Debian, Ubuntu and Fedora have others in most releases, and there the
+  processor encodes. Support for more versions means one set of bindings for each.
+- **Slow lines:** a keyframe that is being sent is finished before another one is made. Before, every request of the viewer threw
+  the half-sent one away. The bitrate at most doubles per step and remembers for 6 to 12 s what was too much. Held at 3 Mbit/s
+  (made-up pictures, CPU encoder): worst freeze after the first one 392 to 785 ms, with the old steps 677 to 2161 ms. The first
+  freeze stays at 1.2 to 1.6 s, and full bitrate takes up to 30 s to come back in some runs. Not good yet.
+- **Hostile input:** proptest for frames, a whole room with an authenticated but malicious peer, signals, sound packets and SDP.
+  The third-party decoders (H.264, WebP, PNG) were not fuzzed.
