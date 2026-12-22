@@ -421,8 +421,9 @@ fn python_plays_the_sound_of_our_share() {
     let _ = python.kill();
     let _ = python.wait();
     println!("at Python: {at_python:?}");
-    // Python's player sometimes leaves out blocks (0.37 in 2 of about 25 runs, else about 0.7). Ours in the same place does not.
-    assert!(at_python[0] > 0.2 && at_python[1] < 0.02);
+    // Python's player leaves out blocks here: with Python sending as well it is 0.05 to 0.96 in 20 runs, the same as from us.
+    // So this only asks whether it is our tone that is heard. How evenly we send is seen in a_share_brings_its_sound.
+    assert!(at_python[0] > 0.03 && at_python[0] > at_python[1] * 20.0);
 }
 
 #[test]
