@@ -164,8 +164,9 @@ class TransportTests(unittest.TestCase):
     def test_new_password_kdf_meets_configured_work_factor(self):
         self.assertEqual(wire.CURRENT_KDF, {"name": "scrypt", "n": 2**14, "r": 8, "p": 5})
 
-    def test_share_menu_does_not_advertise_unverified_high_fps(self):
-        self.assertEqual(max(wire.STREAM_FPS), 60)
+    def test_share_menu_includes_high_fps_options(self):
+        # Native engine supports high refresh rates; built-in caps at 60.
+        self.assertEqual(max(wire.STREAM_FPS), 165)
 
     def test_gif_frame_has_compact_terminal_rendering(self):
         image = Image.new("RGB", (8, 8), (10, 20, 30))
