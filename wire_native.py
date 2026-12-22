@@ -908,6 +908,9 @@ class ShareJitterBuffer:
             if packet is None:
                 hole_passed = True
             elif hole_passed and packet.marker:
+                # This is the first good packet after the hole - restore it
+                self.first = (self.first - 1) & 0xFFFF
+                self.packets[self.first] = packet
                 break
         self.next = self.first
         self._advance(frames, JitterFrame)
