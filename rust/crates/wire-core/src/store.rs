@@ -56,6 +56,21 @@ impl DataDir {
         write_private(&self.0.join("server.json"), value.to_string().as_bytes())
     }
 
+    /// Choices for this computer that the Python client does not know. They have a file of their own because Python
+    /// drops unknown entries from `settings.json`, and are not synchronised.
+    pub fn local(&self) -> Result<Local> {
+        self.read_json("wire-rs.json").map(Option::unwrap_or_default)
+    }
+
+    pub fn save_local(&self, local: &Local) -> Result<()> {
+        // Entries of a newer version must survive.
+        let mut all: Map<String, Value> = self.read_json("wire-rs.json")?.unwrap_or_default();
+        if let Value::Object(ours) = serde_json::to_value(local)? {
+            all.extend(ours);
+        }
+        write_private(&self.0.join("wire-rs.json"), &serde_json::to_vec_pretty(&all)?)
+    }
+
     /// Trust on first use for the directory's Ed25519 key.
     pub fn pin_directory(&self, host: &str, port: u16, key: &Key) -> Result<()> {
         let mut pins: BTreeMap<String, String> = self.read_json("directory-keys.json")?.unwrap_or_default();
@@ -104,6 +119,20 @@ impl DataDir {
 
 fn decrypt<T: serde::de::DeserializeOwned>(vault: &Vault, token: &str) -> Option<T> {
     serde_json::from_slice(&vault.open(token.trim()).ok()?).ok()
+}
+
+/// See `DataDir::local`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Local {
+    /// Whether the system draws a line around what is being shared.
+    pub share_outline: bool,
+}
+
+impl Default for Local {
+    fn default() -> Local {
+        Local { share_outline: true }
+    }
 }
 
 pub fn history_file_name(me: &str, peer: &str) -> String {
@@ -280,6 +309,18 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let data = DataDir::new(folder.path().join("wire"));
         (folder, data, Vault::new(&[1; 32]))
+    }
+
+    #[test]
+    fn choices_for_this_computer_are_kept_next_to_unknown_ones() {
+        let folder = tempfile::tempdir().unwrap();
+        let data = DataDir::new(folder.path());
+        assert!(data.local().unwrap().share_outline, "on unless switched off");
+        fs::write(folder.path().join("wire-rs.json"), r#"{"later": 5}"#).unwrap();
+        data.save_local(&Local { share_outline: false }).unwrap();
+        assert!(!data.local().unwrap().share_outline);
+        assert!(fs::read_to_string(folder.path().join("wire-rs.json")).unwrap().contains("later"));
+        assert!(!folder.path().join("settings.json").exists());
     }
 
     #[test]

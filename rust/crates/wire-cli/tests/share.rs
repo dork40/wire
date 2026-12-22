@@ -99,6 +99,29 @@ fn a_share_can_be_declined_and_cancelled() {
     });
 }
 
+/// The line Windows draws. Elsewhere there is none, and wire says so instead of pretending.
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON"]
+fn the_outline_can_be_asked_for_and_the_status_never_hides_a_share() {
+    rooms([Program::Rust, Program::Rust], |a, b, home| {
+        a.send("/share status");
+        a.wait("no active screen share");
+        a.wait("outline around what you share");
+        share(a, b, "--fps 30 --res 720p");
+        moving(b, "watching ashare1");
+        a.send("/share outline off");
+        if cfg!(target_os = "linux") {
+            a.wait("there is no outline to switch");
+            assert!(!home.join("data/wire/wire-rs.json").exists());
+        }
+        a.skip();
+        a.send("/share status");
+        a.wait("sharing with bshare2");
+        a.wait("outline around what you share");
+        moving(b, "watching ashare1");
+    });
+}
+
 /// Python asks for a share, sees ours, and its own /share stop is understood.
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]

@@ -6,13 +6,16 @@
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use windows::Foundation::Metadata::ApiInformation;
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind,
+    GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
+use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
@@ -27,9 +30,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, Interface, PWSTR, Result as Win, factory};
+use windows::core::{BOOL, Interface, PWSTR, Result as Win, factory, h};
 
-use super::gpu::{Gpu, text};
+use super::gpu::{self, Gpu, text};
 use crate::desktop::{self, Target, Targets};
 use crate::video::Result;
 
@@ -168,6 +171,29 @@ pub fn size(target: &Target) -> Result<(u32, u32)> {
     if size.0 < 2 || size.1 < 2 { Err("the window is minimised".into()) } else { Ok(size) }
 }
 
+/// Whether Windows lets us choose if it draws its line around what is captured. It asks the user where it wants to know.
+pub fn allow_outline(on: bool) -> Result<()> {
+    if on {
+        return Ok(());
+    }
+    gpu::start().map_err(text)?;
+    let (session, border) = (h!("Windows.Graphics.Capture.GraphicsCaptureSession"), h!("IsBorderRequired"));
+    if !ApiInformation::IsPropertyPresent(session, border).unwrap_or(false) {
+        return Err(
+            "this version of Windows always draws the outline (Windows 11 can leave it out); it stays on".into()
+        );
+    }
+    let answer = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless);
+    match answer.and_then(|answer| answer.join()) {
+        Ok(AppCapabilityAccessStatus::Allowed) => Ok(()),
+        Ok(AppCapabilityAccessStatus::DeniedByUser) => {
+            Err("Windows' privacy settings do not allow sharing without the outline; it stays on".into())
+        }
+        Ok(_) => Err("this Windows does not allow sharing without the outline; it stays on".into()),
+        Err(error) => Err(format!("Windows refused to leave the outline out, so it stays on: {error}")),
+    }
+}
+
 #[derive(Default)]
 struct Latest {
     frame: Option<Direct3D11CaptureFrame>,
@@ -186,13 +212,13 @@ impl Shared {
     }
 }
 
-/// A running capture. Windows draws its coloured border around the original, which is good to see for the one who
-/// shares.
+/// A running capture. Windows draws a coloured line around the original, unless `desktop::set_outline` says otherwise.
 pub struct Capture {
     shared: Arc<Shared>,
     device: IDirect3DDevice,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
+    outline: bool,
     size: SizeInt32,
 }
 
@@ -247,12 +273,30 @@ impl Capture {
         let session = pool.CreateCaptureSession(item)?;
         // Windows 11 sends at most 60 per second otherwise. Older versions have no limit and no such setting.
         let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000 });
-        session.StartCapture()?;
-        Ok(Capture { shared, device, pool, session, size })
+        let mut capture = Capture { shared, device, pool, session, outline: true, size };
+        capture.follow_outline();
+        capture.session.StartCapture()?;
+        Ok(capture)
+    }
+
+    /// Windows changes the line of a running capture at once.
+    fn follow_outline(&mut self) {
+        let wanted = desktop::outline();
+        if wanted == self.outline {
+            return;
+        }
+        match self.session.SetIsBorderRequired(wanted) {
+            Ok(()) => self.outline = wanted,
+            Err(error) => {
+                crate::note(&format!("the outline stays on: {error}"));
+                desktop::outline_stays_on();
+            }
+        }
     }
 
     /// The newest picture that was not taken yet. `None` when nothing has changed within the limit.
     pub fn next(&mut self, limit: Duration) -> Result<Option<Captured>> {
+        self.follow_outline();
         let waiting = |latest: &mut Latest| latest.frame.is_none() && !latest.closed;
         let waited = self.shared.changed.wait_timeout_while(self.shared.latest(), limit, waiting);
         let (mut latest, _) = waited.unwrap_or_else(PoisonError::into_inner);

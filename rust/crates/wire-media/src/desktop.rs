@@ -1,4 +1,6 @@
 //! Screens, windows and viewers of whatever desktop this is.
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::video::{Result, Settings, Source, Viewer};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +34,27 @@ pub struct Camera {
 pub struct Targets {
     pub monitors: Vec<String>,
     pub windows: Vec<Window>,
+}
+
+/// Whether the system draws a line around what is being shared. Running captures follow it.
+static OUTLINE: AtomicBool = AtomicBool::new(true);
+
+pub fn outline() -> bool {
+    OUTLINE.load(Ordering::Relaxed)
+}
+
+/// Switches the line on or off, also for shares that are going on. An error says why it stays as it is. The first time it
+/// is switched off Windows may ask the user, so this can take a while.
+pub fn set_outline(on: bool) -> Result<()> {
+    imp::allow_outline(on)?;
+    OUTLINE.store(on, Ordering::Relaxed);
+    Ok(())
+}
+
+/// A capture could not leave the line out after all.
+#[cfg(windows)]
+pub(crate) fn outline_stays_on() {
+    OUTLINE.store(true, Ordering::Relaxed);
 }
 
 /// WIRE_SOFTWARE_VIDEO keeps away from the video engine, for tests and for broken drivers.
@@ -91,6 +114,11 @@ mod imp {
         viewer::open_measuring(title, software_only(), tell)
     }
 
+    /// Neither wire nor the desktop draws one here.
+    pub fn allow_outline(_: bool) -> Result<()> {
+        Err("there is no outline to switch: on this system nothing is drawn around what you share".into())
+    }
+
     /// Why this computer can only encode and decode on the CPU, if that is certain and can be changed.
     pub fn engine_problem() -> Option<String> {
         crate::linux::video_libraries().err()
@@ -101,7 +129,7 @@ mod imp {
 mod imp {
     pub use super::missing::{cameras, engine_problem, open_camera};
     use super::*;
-    pub use crate::windows::capture::{size, targets};
+    pub use crate::windows::capture::{allow_outline, size, targets};
     use crate::windows::share::ScreenSource;
     use crate::windows::viewer;
 
@@ -154,6 +182,10 @@ mod missing {
     }
 
     pub fn open_viewer(_: &str, _: bool) -> Result<Box<dyn Viewer>> {
+        Err(MISSING.into())
+    }
+
+    pub fn allow_outline(_: bool) -> Result<()> {
         Err(MISSING.into())
     }
 

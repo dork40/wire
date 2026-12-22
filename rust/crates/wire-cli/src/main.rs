@@ -33,7 +33,8 @@ login <name>                           sign in
 /share accept|decline <code>           answer someone else's share
 /share stop                            end your share, not the one you watch
 /share leave                           stop watching
-/share pause | resume | stats
+/share pause | resume | stats | status
+/share outline on|off                  the coloured line Windows draws around what you share
 /camera list | pick <number>           choose a camera
 /camera on                             offer your camera; it goes on when they accept
 /camera off                            switch it off

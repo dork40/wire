@@ -273,3 +273,14 @@ Measured on the PC (i9-12900K) with a test window of 962x572: 30.2 pictures per 
 1.1 ms CPU each, colours right after decoding. PC to laptop over the real network through `wire-rs`: 38.1 per second shown,
 longest gap 61 ms, the PC sent 42 to 45. The test window's own timer may be the limit; that was not checked. 1080p60 from the PC is not
 tested.
+
+### The line around what is shared (2026-12-21)
+
+- Windows draws it (`GraphicsCaptureSession.IsBorderRequired`), not wire. `/share outline on|off`, on by default, also while a
+  share runs. Windows is asked for permission (`GraphicsCaptureAccess`, `Borderless`) each time the program first needs it. If the
+  version has no such setting or the user has refused, wire says so and the line stays.
+- Without the line wire still says who sees what when the share starts, and in `/share status`.
+- The choice is kept in `wire-rs.json`, a file of the Rust client alone: Python drops entries it does not know from
+  `settings.json`, and the choice belongs to this computer.
+- Linux: neither wire nor Hyprland draws anything around a shared monitor (no new layer surface appears during a capture), so the
+  command says that there is nothing to switch.

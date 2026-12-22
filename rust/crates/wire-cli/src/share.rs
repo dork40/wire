@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use wire_core::share::{ShareKind, ShareOffer, ShareSignal};
+use wire_core::store::{DataDir, Local};
 use wire_core::{Error, Result, new_id, printable};
 use wire_media::desktop::{self, CAMERA_SIZE, Camera, Target, Targets};
 use wire_media::quality::Wish;
@@ -16,7 +17,7 @@ use wire_p2p::client::Client;
 
 const USAGE: &str = "use: /share [--window <n|title>] [--monitor <n|name>] [--quality auto|manual] \
 [--res 720p|1080p|1440p|WxH] [--fps 15|24|30|60] | /share windows | /share accept|decline <code> | \
-/share pause|resume|stop|leave|stats";
+/share pause|resume|stop|leave|stats|status | /share outline on|off";
 const SIZES: [(u32, u32); 7] =
     [(640, 360), (854, 480), (1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)];
 const SPEEDS: [u32; 4] = [15, 24, 30, 60];
@@ -222,6 +223,12 @@ impl Shares {
             ["pause"] => self.pause(true)?,
             ["resume"] => self.pause(false)?,
             ["stats"] => self.stats(),
+            ["status"] => {
+                self.stats();
+                println!("{}", outline_status());
+            }
+            ["outline"] => println!("{}", outline_status()),
+            ["outline", word @ ("on" | "off")] => self.outline(word == "on").await?,
             [first, ..] if !first.starts_with("--") => return Err(invalid(USAGE)),
             _ => {
                 let room = room.ok_or(Error::Invalid("open a room with someone first"))?;
@@ -264,6 +271,27 @@ impl Shares {
             _ => return Err(invalid(CAMERA_USAGE)),
         }
         Ok(())
+    }
+
+    /// Only the line around the original. Who sees what is always said here, whatever this is set to.
+    async fn outline(&mut self, on: bool) -> Result<()> {
+        // Windows may ask the user first.
+        let done = tokio::task::spawn_blocking(move || desktop::set_outline(on)).await;
+        done.map_err(|_| Error::Invalid("internal error"))?.map_err(Error::Media)?;
+        DataDir::new(DataDir::default_path()?).save_local(&Local { share_outline: on })?;
+        println!("{}", outline_status());
+        Ok(())
+    }
+
+    /// What was chosen last time. Windows has to be asked again each time the program runs.
+    async fn use_saved_outline(&mut self) {
+        let saved = DataDir::default_path().and_then(|path| DataDir::new(path).local());
+        if desktop::outline()
+            && saved.is_ok_and(|local| !local.share_outline)
+            && let Ok(Err(problem)) = tokio::task::spawn_blocking(|| desktop::set_outline(false)).await
+        {
+            println!("{problem}");
+        }
     }
 
     fn pick(&mut self, number: &str) -> Result<String> {
@@ -311,6 +339,7 @@ impl Shares {
         if self.ours.iter().any(|ours| ours.kind != ShareKind::Camera) {
             return Err(Error::Invalid("you are already sharing; /share stop ends that"));
         }
+        self.use_saved_outline().await;
         let targets = targets()?;
         let Options { wish, target } = parse(words, &targets)?;
         let target = match target {
@@ -537,6 +566,11 @@ impl Shares {
                 }
                 if let Some(ours) = self.ours.iter().find(|ours| ours.id == id) {
                     println!("{}: {} sees your {} ({engine})", title(ours.kind), ours.peer, what(ours.kind));
+                    if ours.kind != ShareKind::Camera && !desktop::outline() {
+                        println!(
+                            "the outline around it is off; /share status shows what you share, /share stop ends it"
+                        );
+                    }
                 } else if let Some(watching) = self.watching.get(&id) {
                     let what = if watching.kind == ShareKind::Camera { "camera" } else { "screen" };
                     println!("{}: showing {}'s {what} ({engine})", title(watching.kind), watching.peer);
@@ -557,6 +591,16 @@ impl Shares {
                 println!("{} ended{}", title(kind), reason.map(|reason| format!(": {reason}")).unwrap_or_default());
             }
         }
+    }
+}
+
+fn outline_status() -> &'static str {
+    if cfg!(not(windows)) {
+        "outline around what you share: none on this system, nothing to switch"
+    } else if desktop::outline() {
+        "outline around what you share: on"
+    } else {
+        "outline around what you share: off"
     }
 }
 

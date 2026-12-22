@@ -96,7 +96,6 @@ fn builder() -> str0m::RtcConfig {
         .clear_codecs()
         .enable_h264(true)
         .set_send_buffer_video(HISTORY)
-        .set_stats_interval(Some(Duration::from_secs(2)))
         // The first report also tells the receiver the round trip time, which its repeat requests wait for.
         .set_rtcp_report_interval_video(Duration::from_millis(200))
 }
@@ -171,7 +170,6 @@ struct Driver {
     heard: Instant,
     /// str0m's time, at most a STEP ahead of the real one.
     clock: Instant,
-    trace: (i64, i64, i64),
     #[cfg(windows)]
     _timers: crate::windows::timers::ExactTimers,
 }
@@ -185,7 +183,6 @@ impl Driver {
             give_up: Some(Instant::now() + CONNECT_LIMIT),
             heard: Instant::now(),
             clock: Instant::now(),
-            trace: (now_us(), now_us(), now_us()),
             #[cfg(windows)]
             _timers: crate::windows::timers::ExactTimers::new(),
         }
@@ -210,11 +207,6 @@ impl Driver {
         let Ok(contents) = data.as_slice().try_into() else { return Ok(()) };
         let receive = Receive { proto: Protocol::Udp, source, destination: local, contents };
         let now = self.now();
-        let at = now_us();
-        if at - self.trace.1 > 70_000 {
-            crate::note(&format!("{} TRACE nothing heard for {} ms", at / 1000, (at - self.trace.1) / 1000));
-        }
-        self.trace.1 = at;
         self.heard = Instant::now();
         self.rtc.handle_input(Input::Receive(now, receive))
     }
@@ -228,25 +220,7 @@ impl Driver {
                     self.tick()?;
                 }
                 Output::Timeout(at) => return Ok(Err(at)),
-                Output::Transmit(packet) => {
-                    let before = now_us();
-                    if before - self.trace.0 > 60_000 {
-                        crate::note(&format!(
-                            "{} TRACE nothing sent for {} ms",
-                            before / 1000,
-                            (before - self.trace.0) / 1000
-                        ));
-                    }
-                    self.network.send(&packet).await;
-                    self.trace.0 = now_us();
-                    if self.trace.0 - before > 10_000 {
-                        crate::note(&format!(
-                            "{} TRACE sending took {} ms",
-                            before / 1000,
-                            (self.trace.0 - before) / 1000
-                        ));
-                    }
-                }
+                Output::Transmit(packet) => self.network.send(&packet).await,
                 Output::Event(Event::IceConnectionStateChange(state)) => match state {
                     IceConnectionState::Disconnected => self.give_up = Some(Instant::now() + RECONNECT_GRACE),
                     _ if self.connected => self.give_up = None,
@@ -380,14 +354,6 @@ impl Driver {
                     }
                     Ok(Event::MediaData(data)) => {
                         let keyframe = data.is_keyframe();
-                        if now_us() - self.trace.2 > 45_000 {
-                            let (gap, size) = ((now_us() - self.trace.2) / 1000, data.data.len());
-                            crate::note(&format!(
-                                "{} TRACE no picture for {gap} ms, now {size} bytes, key {keyframe}",
-                                now_us() / 1000
-                            ));
-                        }
-                        self.trace.2 = now_us();
                         if !data.contiguous && !waiting {
                             crate::note(&format!("{} a picture is missing", now_us() / 1000));
                         }
@@ -402,7 +368,7 @@ impl Driver {
                             match pictures.try_send(picture) {
                                 Ok(()) => asked = None,
                                 Err(mpsc::error::TrySendError::Full(_)) => {
-                                    crate::note(&format!("{} TRACE decoder behind", now_us() / 1000));
+                                    crate::note(&format!("{} the decoder is behind", now_us() / 1000));
                                     waiting = true;
                                     stats.dropped += 1;
                                 }
@@ -414,13 +380,6 @@ impl Driver {
                         }
                         let _ = out.send(stats);
                     }
-                    Ok(Event::MediaIngressStats(stats)) => crate::note(&format!(
-                        "{} TRACE nacks {} packets {} loss {:?}",
-                        now_us() / 1000,
-                        stats.nacks,
-                        stats.packets,
-                        stats.loss
-                    )),
                     Ok(_) => {}
                 }
             };

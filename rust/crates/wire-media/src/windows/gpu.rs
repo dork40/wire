@@ -41,7 +41,7 @@ fn nothing() -> Error {
 }
 
 /// COM for this thread, Media Foundation for the program. Neither is ever switched off again.
-fn start() -> Win<()> {
+pub fn start() -> Win<()> {
     static STARTED: OnceLock<Win<()>> = OnceLock::new();
     // SAFETY: plain calls. An answer that COM is already there in another mode is fine too.
     unsafe {
