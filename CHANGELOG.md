@@ -26,6 +26,9 @@
   second server of its own on 47666. When it does start one (localhost:47666 or
   `WIRE_LOCAL_DIRECTORY=1`), it listens on this machine only, unless `WIRE_HOST`
   is set, and stops when Wire exits.
+- Several Wires on one machine can share that server: when the one that started it
+  exits, another one starts it again and reconnects within a few seconds. It stops
+  with the last one. A server you run yourself is never replaced.
 
 ## 1.8.1
 
