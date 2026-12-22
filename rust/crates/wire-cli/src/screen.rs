@@ -346,6 +346,26 @@ pub fn looking() -> bool {
     screen().as_ref().is_some_and(|screen| screen.in_front.unwrap_or(screen.typed.elapsed() < LOOKING))
 }
 
+/// Columns and rows. Without a terminal there is no end to them.
+pub fn size() -> (usize, usize) {
+    if !is_terminal() {
+        return (usize::MAX, usize::MAX);
+    }
+    terminal::size().map_or((80, 24), |(width, height)| (width.into(), height.into()))
+}
+
+/// What fits into one row.
+pub fn cut(line: &str, width: usize) -> String {
+    let mut left = width;
+    let fits = |c: &char| {
+        let wide = c.width().unwrap_or(0);
+        let fits = wide <= left;
+        left = left.saturating_sub(wide);
+        fits
+    };
+    line.chars().take_while(fits).collect()
+}
+
 /// Covers the screen. False without a terminal. Keys arrive as `Input::Key` until `close_menu`.
 pub fn open_menu() -> bool {
     let Some(screen) = &mut *screen() else { return false };
@@ -413,6 +433,8 @@ fn read_keys() {
                 screen.did(did, secret);
             }
             Event::Resize(..) if screen.menu.is_none() => screen.show(None),
+            // Draws the menu again.
+            Event::Resize(..) => drop(screen.input.send(Input::Key(KeyCode::Null))),
             Event::FocusGained => screen.in_front = Some(true),
             Event::FocusLost => screen.in_front = Some(false),
             _ => {}

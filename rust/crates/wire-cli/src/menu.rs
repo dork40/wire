@@ -6,7 +6,7 @@ use wire_core::store::{DataDir, Local};
 use wire_core::{Result, printable};
 use wire_voice::device::{self, Info};
 
-use crate::share;
+use crate::{screen, share};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Row {
@@ -113,15 +113,22 @@ impl Menu {
         Menu { selected: 0, choices }
     }
 
-    pub fn text(&self) -> Result<String> {
+    /// Cut to the size of the screen, with the selected row on it.
+    pub fn text(&self, (width, height): (usize, usize)) -> Result<String> {
         let (settings, local) = (data()?.checked_settings()?, data()?.local()?);
-        let mut text = "WIRE SETTINGS  (Up/Down: select   Left/Right: change   Enter/Esc: back)\n".to_owned();
-        text += "Changes save automatically.\n\n";
-        for (index, (row, label, _)) in ROWS.iter().enumerate() {
+        let mut lines = vec![
+            "WIRE SETTINGS  (Up/Down: select   Left/Right: change   Enter/Esc: back)".to_owned(),
+            "Changes save automatically.".into(),
+            String::new(),
+        ];
+        let most = height.saturating_sub(lines.len() + 3).clamp(1, ROWS.len());
+        let first = self.selected.saturating_sub(most / 2).min(ROWS.len() - most);
+        for (index, (row, label, _)) in ROWS.iter().enumerate().skip(first).take(most) {
             let (marker, value) = (if index == self.selected { ">" } else { " " }, self.value(*row, &settings, &local));
-            text += &format!("{marker} {label}{}{value}\n", if value.is_empty() { "" } else { ": " });
+            lines.push(format!("{marker} {label}{}{value}", if value.is_empty() { "" } else { ": " }));
         }
-        Ok(text + "\n" + ROWS[self.selected].2 + "\n")
+        lines.extend([String::new(), ROWS[self.selected].2.to_owned()]);
+        Ok(lines.iter().map(|line| screen::cut(line, width)).collect::<Vec<_>>().join("\n"))
     }
 
     fn value(&self, row: Row, settings: &Settings, local: &Local) -> String {

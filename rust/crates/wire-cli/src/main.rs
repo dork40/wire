@@ -648,10 +648,10 @@ impl App {
             [] => {
                 let menu = blocking(|| Ok(Menu::new())).await?;
                 if screen::open_menu() {
-                    screen::draw_menu(&menu.text()?);
+                    screen::draw_menu(&menu.text(screen::size())?);
                     self.menu = Some(menu);
                 } else {
-                    say!("{}", menu.text()?);
+                    say!("{}", menu.text(screen::size())?);
                 }
                 Ok(true)
             }
@@ -691,7 +691,7 @@ impl App {
             }
             Step::Stay => {}
         }
-        screen::draw_menu(&menu.text()?);
+        screen::draw_menu(&menu.text(screen::size())?);
         Ok(())
     }
 

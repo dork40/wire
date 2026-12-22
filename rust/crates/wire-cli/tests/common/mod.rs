@@ -94,6 +94,36 @@ impl Drop for Server {
     }
 }
 
+/// A data folder with this server in it, and surroundings in which nothing reaches the desktop or the internet.
+pub fn prepare(command: &mut Command, home: &Path, server: &Server) {
+    // Written before the first start, so no client ever looks at the public server.
+    let data = home.join("data/wire");
+    std::fs::create_dir_all(&data).unwrap();
+    let config = format!(r#"{{"mode": "private", "host": "{}", "port": {}}}"#, server.host, server.port);
+    std::fs::write(data.join("server.json"), config).unwrap();
+    for camera in ["camera1", "camera2"] {
+        std::fs::write(home.join(camera), "").unwrap();
+    }
+    // Notifications go into a file instead of onto the desktop of whoever runs the tests.
+    let programs = home.join("bin");
+    std::fs::create_dir_all(&programs).unwrap();
+    let note = format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", home.join("notifications").display());
+    std::fs::write(programs.join("notify-send"), note).unwrap();
+    std::fs::set_permissions(programs.join("notify-send"), PermissionsExt::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", programs.display(), std::env::var("PATH").unwrap());
+    command
+        .env("HOME", home)
+        .env("PATH", path)
+        .env("WIRE_NO_UPDATE_CHECK", "1")
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("WIRE_TEST_MEDIA", home.join("camera")) // made-up pictures, no windows
+        .env_remove("WIRE_DIRECTORY_KEY")
+        .env_remove("WIRE_TURN_URL")
+        .env("WIRE_STUN", "")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS");
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Program {
     Rust,
@@ -121,21 +151,6 @@ impl Client {
         home: &Path,
         server: &Server,
     ) -> Client {
-        // Written before the first start, so no client ever looks at the public server.
-        let data = home.join("data/wire");
-        std::fs::create_dir_all(&data).unwrap();
-        let config = format!(r#"{{"mode": "private", "host": "{}", "port": {}}}"#, server.host, server.port);
-        std::fs::write(data.join("server.json"), config).unwrap();
-        for camera in ["camera1", "camera2"] {
-            std::fs::write(home.join(camera), "").unwrap();
-        }
-        // Notifications go into a file instead of onto the desktop of whoever runs the tests.
-        let programs = home.join("bin");
-        std::fs::create_dir_all(&programs).unwrap();
-        let note = format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", home.join("notifications").display());
-        std::fs::write(programs.join("notify-send"), note).unwrap();
-        std::fs::set_permissions(programs.join("notify-send"), PermissionsExt::from_mode(0o755)).unwrap();
-        let path = format!("{}:{}", programs.display(), std::env::var("PATH").unwrap());
         // A new session has no terminal, so Python's getpass reads the password from stdin.
         let mut command = match network {
             Some(network) => {
@@ -153,19 +168,13 @@ impl Client {
             Program::Rust => command.arg(env!("CARGO_BIN_EXE_wire-rs")),
             Program::Python => command.arg(python()).arg(checkout("wire.py")),
         };
+        prepare(&mut command, home, server);
+        if network.is_some() {
+            command.env("WIRE_STUN", "stun.l.google.com:19302"); // the lab has its own
+        }
         let mut process = command
-            .env("HOME", home)
-            .env("PATH", path)
-            .env("WIRE_NO_UPDATE_CHECK", "1")
-            .env("XDG_DATA_HOME", home.join("data"))
-            .env("XDG_CONFIG_HOME", home.join("config"))
             .env("PYTHONUNBUFFERED", "1")
             .env("TERM", "dumb")
-            .env("WIRE_TEST_MEDIA", home.join("camera")) // made-up pictures, no windows
-            .env_remove("WIRE_DIRECTORY_KEY")
-            .env_remove("WIRE_TURN_URL")
-            .env("WIRE_STUN", if network.is_some() { "stun.l.google.com:19302" } else { "" }) // the lab has its own
-            .env_remove("DBUS_SESSION_BUS_ADDRESS") // no desktop notifications
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
