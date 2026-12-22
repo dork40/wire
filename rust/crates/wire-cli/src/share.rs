@@ -530,6 +530,11 @@ impl Shares {
     pub async fn news(&mut self, client: &Client, News::Media(id, event): News) {
         match event {
             Event::Started(engine) => {
+                if engine.starts_with("CPU")
+                    && let Some(problem) = desktop::engine_problem()
+                {
+                    println!("{problem}, so the processor does the video work and the quality is lower");
+                }
                 if let Some(ours) = self.ours.iter().find(|ours| ours.id == id) {
                     println!("{}: {} sees your {} ({engine})", title(ours.kind), ours.peer, what(ours.kind));
                 } else if let Some(watching) = self.watching.get(&id) {

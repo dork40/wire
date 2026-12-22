@@ -1,5 +1,6 @@
 //! Linux: ext-image-copy-capture, VA-API through FFmpeg, and a Wayland window.
 pub mod camera;
+mod ffmpeg;
 pub mod gpu;
 pub mod screen;
 pub mod share;
@@ -12,6 +13,11 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use wayland_client::EventQueue;
 use wayland_client::backend::WaylandError;
+
+/// Loads FFmpeg, which the video engine needs.
+pub fn video_libraries() -> gpu::Result<()> {
+    ffmpeg::load()
+}
 
 /// Memory that can be shared with the compositor.
 fn memory_file(name: &str, size: usize) -> gpu::Result<File> {

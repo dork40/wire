@@ -108,8 +108,10 @@ Wire has to run well on old and weak machines, so nothing may depend on a GPU ex
   the finished program: every function with AVX instructions belongs to a library that detects the CPU first
   (aes, sha2, curve25519-dalek, chacha20, rand_chacha, memchr). Not run on a CPU without AVX. The program needs glibc 2.34
   when built on this laptop; older distributions need a build in an older container.
-- **Problem to solve before a release:** the program is linked to FFmpeg's libraries of one exact major version, and does
-  not start without them, not even for chat. They have to be loaded when needed or shipped along.
+- **FFmpeg is loaded when video is used, not with the program** (`wire-media/src/linux/ffmpeg.rs`). The program itself only needs
+  the C and C++ libraries, checked by `wire-cli/tests/start.rs`. Its structures differ between major versions, so only the version it was
+  built with is taken (9 today). Without it the client says so, shares and shows with the CPU, and has no camera. Tested with the
+  real libraries hidden: two clients open a room, share and watch. AWS-LC is built in too; Arch has a shared one that others lack.
 - Libraries that use AVX2 or AES instructions must detect them while running.
 - Encoder, decoder and viewer sit behind interfaces in `wire-media` (`video.rs`), with a GPU and a CPU version. The
   CPU version (section 9) is used by itself when the video driver does not work.

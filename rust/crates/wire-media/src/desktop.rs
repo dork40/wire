@@ -85,11 +85,16 @@ mod imp {
     pub fn open_viewer(title: &str, software: bool) -> Result<Box<dyn Viewer>> {
         viewer::open(title, software || software_only())
     }
+
+    /// Why this computer can only encode and decode on the CPU, if that is certain and can be changed.
+    pub fn engine_problem() -> Option<String> {
+        crate::linux::video_libraries().err()
+    }
 }
 
 #[cfg(windows)]
 mod imp {
-    pub use super::missing::{cameras, open_camera, open_viewer};
+    pub use super::missing::{cameras, engine_problem, open_camera, open_viewer};
     use super::*;
     use crate::windows::ScreenSource;
     pub use crate::windows::{size, targets};
@@ -137,6 +142,11 @@ mod missing {
     pub fn open_viewer(_: &str, _: bool) -> Result<Box<dyn Viewer>> {
         Err(MISSING.into())
     }
+
+    /// Why this computer can only encode and decode on the CPU, if that is certain and can be changed.
+    pub fn engine_problem() -> Option<String> {
+        None
+    }
 }
 
-pub use imp::{cameras, open_camera, open_source, open_viewer, size, targets};
+pub use imp::{cameras, engine_problem, open_camera, open_source, open_viewer, size, targets};

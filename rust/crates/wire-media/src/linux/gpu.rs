@@ -1,4 +1,4 @@
-//! The only module with `unsafe`: FFmpeg's C API for GPU images, scaling and encoding.
+//! FFmpeg's C API for GPU images, scaling and encoding.
 //!
 //! Rules that keep it sound:
 //! - every FFmpeg object is owned by exactly one Rust value and freed in its `Drop`;
@@ -9,8 +9,7 @@ use std::ffi::{CStr, CString};
 use std::os::fd::{BorrowedFd, RawFd};
 use std::ptr;
 
-use ffmpeg_sys_next as ff;
-
+use super::ffmpeg as ff;
 pub use crate::clock::now_us;
 use crate::software::Yuv;
 pub use crate::video::{Encoded, Result, Settings};
@@ -129,6 +128,7 @@ pub struct Gpu(Buffer);
 
 impl Gpu {
     pub fn open(node: &str) -> Result<Gpu> {
+        ff::load()?;
         let mut device = ptr::null_mut();
         let kind = ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI;
         // SAFETY: the log level is a plain number inside FFmpeg.
@@ -589,6 +589,7 @@ impl CameraInput {
     /// Switches the camera on. `format` is a pixel format in FFmpeg's words, `None` takes what the camera offers
     /// first. The driver may choose another size than the wanted one.
     pub fn open(device: &str, format: Option<&str>, (width, height): (u32, u32), fps: u32) -> Result<CameraInput> {
+        ff::load().map_err(|problem| format!("the camera cannot be used: {problem}"))?;
         let device = CString::new(device).map_err(|_| "no such camera")?;
         let mut camera = CameraInput { input: ptr::null_mut(), packet: ptr::null_mut() };
         // SAFETY: each object is checked before use, and an early return frees what exists already.
