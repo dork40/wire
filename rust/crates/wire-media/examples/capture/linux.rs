@@ -1,10 +1,10 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use wire_media::desktop::open_camera;
-use wire_media::linux::feed;
+use wire_media::desktop::{self, Target, open_camera};
 use wire_media::linux::gpu::{Decoder, Encoded, Encoder, Gpu, Result, Settings, cpu_us, now_us, render_node};
-use wire_media::linux::portal::Chosen;
+use wire_media::linux::portal::{Chosen, Stream};
 use wire_media::linux::screen::{Screen, Wanted};
+use wire_media::linux::{feed, x11};
 use wire_media::software::SoftDecoder;
 use wire_media::stamp;
 use wire_media::video::Source;
@@ -24,6 +24,10 @@ pub fn main() {
         ["portal", kind @ ("monitor" | "window"), way @ ("gpu" | "cpu"), seconds] => {
             portal(kind == "window", way == "cpu", number(seconds))
         }
+        ["share", kind @ ("monitor" | "window"), seconds] => share(kind == "window", number(seconds)),
+        ["cancel"] => cancel(),
+        ["x11", part, way @ ("gpu" | "cpu"), seconds] => x11(part, way == "cpu", number(seconds)),
+        ["node", way @ ("gpu" | "cpu"), seconds, node] => stream(number(node), way == "cpu", number(seconds)),
         ["camera", device, seconds] => camera(device, number(seconds)),
         _ => Err("see the top of examples/capture.rs for the commands".into()),
     };
@@ -151,12 +155,65 @@ fn capture(kind: &str, name: &str, fps: u32, seconds: u32, stamps: bool) -> Resu
 
 /// What the user picks in the dialog of the desktop, the way `/share` does it.
 fn portal(window: bool, software: bool, seconds: u32) -> Result<()> {
-    let chosen = Chosen::ask(window)?;
+    let chosen = Chosen::ask(window, &|| false)?;
     println!("{:?}", chosen.stream);
     let size = feed::size_of(&chosen)?;
     println!("pictures are {size:?}");
     let settings = Settings { width: 1920, height: 1080, fps: 60, bitrate: BITRATE, high_profile: true };
     watch(&mut feed::open(&chosen, settings, software)?, seconds)
+}
+
+/// The way of `/share`, whatever desktop this is: the first monitor or window.
+fn share(window: bool, seconds: u32) -> Result<()> {
+    let targets = desktop::targets()?;
+    println!("{targets:?}");
+    let first = if window {
+        targets.windows.first().map(|window| Target::Window(window.id.clone()))
+    } else {
+        targets.monitors.first().map(|name| Target::Monitor(name.clone()))
+    };
+    let target = first.ok_or("nothing to share")?;
+    println!("size {:?}, asks: {}", desktop::size(&target)?, desktop::asks(&target));
+    let open = desktop::opener(target, false);
+    let settings = Settings { width: 1920, height: 1080, fps: 60, bitrate: BITRATE, high_profile: true };
+    // Again without the video engine, as after a failure. Nobody may be asked twice.
+    for software in [false, true] {
+        watch(&mut *open(settings, software, &|| false)?, seconds)?;
+    }
+    Ok(())
+}
+
+/// Gives up while the dialog of the desktop is open.
+fn cancel() -> Result<()> {
+    let begun = Instant::now();
+    let stop = Duration::from_secs(3);
+    let answer = Chosen::ask(true, &|| begun.elapsed() > stop).map(drop);
+    println!("cancelled: {answer:?}, {:?} after the wish to stop", begun.elapsed().saturating_sub(stop));
+    Ok(())
+}
+
+/// The window whose title contains `part`, or the first monitor for "monitor".
+fn x11(part: &str, software: bool, seconds: u32) -> Result<()> {
+    let (monitors, windows) = x11::targets()?;
+    println!("{monitors:?}, {:?}", windows.iter().map(|w| (&w.id, &w.title, &w.app)).collect::<Vec<_>>());
+    let what = if part == "monitor" {
+        x11::What::Monitor(monitors.first().ok_or("no monitor")?.clone())
+    } else {
+        x11::What::window(&windows.iter().find(|window| window.title.contains(part)).ok_or("no such window")?.id)?
+    };
+    println!("size {:?}", x11::size_of(&what)?);
+    let settings = Settings { width: 1920, height: 1080, fps: 60, bitrate: BITRATE, high_profile: true };
+    watch(&mut feed::open_x11(what, settings, software)?, seconds)
+}
+
+/// A stream that somebody else has asked for, from the PipeWire of this user.
+fn stream(node: u32, software: bool, seconds: u32) -> Result<()> {
+    let folder = std::env::var("XDG_RUNTIME_DIR").map_err(|error| error.to_string())?;
+    let remote = std::os::unix::net::UnixStream::connect(format!("{folder}/pipewire-0"));
+    let remote = remote.map_err(|error| error.to_string())?.into();
+    let stream = Stream { node, serial: None, size: None };
+    let settings = Settings { width: 1920, height: 1080, fps: 60, bitrate: BITRATE, high_profile: true };
+    watch(&mut feed::open_stream(remote, &stream, Default::default(), settings, software)?, seconds)
 }
 
 fn watch(source: &mut dyn Source, seconds: u32) -> Result<()> {

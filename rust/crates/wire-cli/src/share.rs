@@ -381,9 +381,9 @@ impl Shares {
             return Err(invalid(format!("{peer}'s version of Wire does not support the camera")));
         }
         let open: OpenSource = if made_up() {
-            Box::new(move |settings, _| Ok(Box::new(MadeUp::camera(&id, MADE_UP, settings)?)))
+            Box::new(move |settings, _, _| Ok(Box::new(MadeUp::camera(&id, MADE_UP, settings)?)))
         } else {
-            Box::new(move |settings, software| desktop::open_camera(&id, settings, software))
+            Box::new(move |settings, software, _| desktop::open_camera(&id, settings, software))
         };
         let wish = Wish { bitrate: Some(CAMERA_BITRATE), ..Wish::default() };
         self.offer(client, peer, ShareKind::Camera, CAMERA_SIZE, (wish, false), open).await?;
@@ -410,14 +410,18 @@ impl Shares {
         let processor = !settings.on("stream_hardware");
         let size = if made_up() { MADE_UP } else { desktop::size(&target).map_err(Error::Media)? };
         let kind = if matches!(target, Target::Window(_)) { ShareKind::Window } else { ShareKind::Screen };
+        let asks = !made_up() && desktop::asks(&target);
         let open: OpenSource = if made_up() {
-            Box::new(|settings, _| Ok(Box::new(MadeUp::open(MADE_UP, settings)?)))
+            Box::new(|settings, _, _| Ok(Box::new(MadeUp::open(MADE_UP, settings)?)))
         } else {
-            Box::new(move |settings, software| desktop::open_source(&target, settings, software || processor))
+            desktop::opener(target, processor)
         };
         self.offer(client, peer, kind, size, (wish, sound), open).await?;
         let with = if sound { " with the sound of this computer" } else { "" };
         say!("screen share{with} offered to {peer}; waiting for them to accept");
+        if asks {
+            say!("your desktop will ask you what to share as soon as they do");
+        }
         Ok(())
     }
 

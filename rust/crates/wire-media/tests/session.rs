@@ -56,7 +56,7 @@ async fn pair(open: OpenSource, wish: Wish) -> Pair {
 }
 
 fn made_up() -> OpenSource {
-    Box::new(|settings, _| Ok(Box::new(MadeUp::open(SIZE, settings)?)))
+    Box::new(|settings, _, _| Ok(Box::new(MadeUp::open(SIZE, settings)?)))
 }
 
 const SMALL: Wish = Wish { size: Some((960, 540)), fps: Some(30), bitrate: Some(4_000_000) };
@@ -129,7 +129,7 @@ impl Source for Lamp {
 
 fn lamp(on: &Arc<AtomicBool>, opened: Arc<Mutex<u32>>) -> OpenSource {
     let on = on.clone();
-    Box::new(move |settings, _| {
+    Box::new(move |settings, _, _| {
         let mut opened = opened.lock().unwrap();
         *opened += 1;
         assert!(!on.swap(true, Ordering::SeqCst), "opened twice at the same time");
@@ -201,7 +201,7 @@ impl Source for Still {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_picture_that_does_not_move_for_long_is_no_reason_to_end_the_share() {
-    let open: OpenSource = Box::new(|settings, _| Ok(Box::new(Still(MadeUp::open(SIZE, settings)?, false))));
+    let open: OpenSource = Box::new(|settings, _, _| Ok(Box::new(Still(MadeUp::open(SIZE, settings)?, false))));
     let pair = pair(open, SMALL).await;
     wait_for(&pair.watching, |event| matches!(event, Event::Started(_)));
     tokio::time::sleep(Duration::from_secs(25)).await;

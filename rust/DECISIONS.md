@@ -63,8 +63,8 @@ combines RustCrypto's AES-CBC and HMAC. `unsafe` is forbidden in all three crate
 ## 5. Linux capture and encoder (2026-12-21)
 
 `ext-image-copy-capture-v1` for monitors and single windows: the compositor copies straight into VA-API images, so
-no picture passes through the CPU, and there is no portal dialog. Tested on Hyprland 0.57 only. Other desktops
-need the portal with PipeWire, which is not written.
+no picture passes through the CPU, and there is no portal dialog. Tested on Hyprland 0.57 only. Other desktops:
+see section 16.
 
 1080p60 test window, 1920x1200 monitor, RX 7700S, 20 Mbit/s, 4 to 10 s per run
 (`cargo run -p wire-media --example capture`):
@@ -249,7 +249,7 @@ that is what the measured steps in `quality.rs` are for, and it was not tried on
 - `WIRE_SOFTWARE_VIDEO=1` forces this path.
 - The colours assume BT.709. The Python client does not say what it sends, so its colours may be slightly off here.
 - Capture still needs a compositor with `ext-image-copy-capture` (Hyprland, Sway, other wlroots). **Older computers often run
-  GNOME, KDE or X11; those need the portal with PipeWire or X11 capture, which is not written.** Watching needs Wayland.
+  GNOME, KDE or X11; those are in section 16.** Watching needs Wayland.
 
 ## 10. Camera (2026-12-21)
 
@@ -385,3 +385,21 @@ Laptop in its quiet power profile, two cores for each side, made-up pictures, no
   done. In a measurement of the encoder alone, always busy, the same work took 7 ms, and 720p 12 ms. Deciding by the time used is careful, and
   leaves quality unused on such a computer. Not changed: the clock of an old computer cannot be tried here.
 - Old hardware itself was not tried, only qemu's `qemu64` and `core2duo` (section 12).
+
+## 16. Sharing on GNOME, KDE and X11 (2026-12-22)
+
+`desktop.rs` takes the first that works: the Wayland protocols of section 5, the ScreenCast portal, X11.
+
+- **Portal** (`ashpd` for D-Bus, `linux/portal.rs`): the desktop asks the user what to share, when the other person has
+  accepted. So the chat goes on meanwhile, `/share stop` takes the dialog away, and nobody learns about it before.
+  Until then the size is unknown, and the offer says 1920x1080. The choice is kept for the whole share and never longer.
+- **PipeWire** (`linux/pipewire.rs`): libpipewire is loaded when it is needed, like FFmpeg, with the few structures
+  written down here and their sizes tested. The crate `pipewire` would need its headers and make it a condition for
+  starting. Pictures stay inside the GPU where desktop and encoder know the same layout, else they go through memory.
+- **X11** (`linux/x11.rs`, `x11rb`, no unsafe code): MIT-SHM into a memfd, DAMAGE to know when, COMPOSITE for windows, so
+  whatever lies in front of a window is not shared.
+- Tried without a screen, in a container that sees nothing of the real desktop (`scripts/desktop-test.sh`): KWin with
+  its real dialog, X11 on Xvfb, 60 pictures per second each with GPU and CPU. GNOME: its pictures straight from Mutter
+  59.7 with the GPU, 30.6 with the CPU at 1080p, and its dialog opens and can be cancelled, but no script could choose
+  in it. **Nobody has tried a real GNOME, KDE or X11 session, and other graphics cards than AMD have not been tried.**
+- **Watching still needs Wayland.** On an X11 desktop one can share but not see.

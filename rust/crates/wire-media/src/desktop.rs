@@ -66,8 +66,30 @@ pub fn software_only() -> bool {
 mod imp {
     use super::*;
     use crate::linux::camera::{self, CameraSource};
+    use crate::linux::portal::Chosen;
     use crate::linux::share::{ScreenSource, What, size_of};
-    use crate::linux::{screen::Screen, viewer};
+    use crate::linux::{feed, screen::Screen, viewer, x11};
+    use crate::session::OpenSource;
+    use std::sync::{Mutex, PoisonError};
+
+    /// How this desktop lets programs see it.
+    enum Way {
+        /// By the protocols that Hyprland, Sway and others have.
+        Wayland(Box<Screen>),
+        /// The desktop asks the user: GNOME, KDE.
+        Portal,
+        X11,
+    }
+
+    fn way() -> Result<Way> {
+        let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+        match Screen::connect() {
+            Ok(screen) => Ok(Way::Wayland(Box::new(screen))),
+            Err(_) if set("WAYLAND_DISPLAY") => Ok(Way::Portal),
+            Err(_) if set("DISPLAY") => Ok(Way::X11),
+            Err(error) => Err(error),
+        }
+    }
 
     fn what(target: &Target) -> What {
         match target {
@@ -76,23 +98,70 @@ mod imp {
         }
     }
 
+    fn x11_what(target: &Target) -> Result<x11::What> {
+        match target {
+            Target::Monitor(name) => Ok(x11::What::Monitor(name.clone())),
+            Target::Window(id) => x11::What::window(id),
+        }
+    }
+
+    /// Stands for whatever the user picks in the dialog of the desktop.
+    const ASK: &str = "the one you pick when your desktop asks";
+
     /// What can be shared right now.
     pub fn targets() -> Result<Targets> {
-        let screen = Screen::connect()?;
-        let windows = screen.windows().into_iter().filter(|window| !window.title.is_empty());
-        Ok(Targets {
-            monitors: screen.monitors().into_iter().map(str::to_owned).collect(),
-            windows: windows.map(|w| Window { id: w.id, title: w.title, app: w.app }).collect(),
+        let (monitors, windows) = match way()? {
+            Way::Wayland(screen) => (screen.monitors().into_iter().map(str::to_owned).collect(), screen.windows()),
+            Way::X11 => x11::targets()?,
+            Way::Portal => {
+                let window = Window { id: ASK.into(), title: ASK.into(), app: "any program".into() };
+                return Ok(Targets { monitors: vec![ASK.into()], windows: vec![window] });
+            }
+        };
+        let windows = windows.into_iter().filter(|window| !window.title.is_empty());
+        let windows = windows.map(|w| Window { id: w.id, title: w.title, app: w.app }).collect();
+        Ok(Targets { monitors, windows })
+    }
+
+    /// The size of the original. Nothing is captured yet. Where the desktop asks the user it is not known before that; the
+    /// pictures then keep their shape within this.
+    pub fn size(target: &Target) -> Result<(u32, u32)> {
+        match way()? {
+            Way::Wayland(_) => size_of(&what(target)),
+            Way::Portal => Ok((1920, 1080)),
+            Way::X11 => x11::size_of(&x11_what(target)?),
+        }
+    }
+
+    /// The desktop shows a dialog when the share begins.
+    pub fn asks(target: &Target) -> bool {
+        matches!(target, Target::Monitor(id) | Target::Window(id) if id == ASK)
+    }
+
+    /// Opens it as often as necessary. The user is asked only once: the choice is kept until this is dropped.
+    pub fn opener(target: Target, software: bool) -> OpenSource {
+        let software = software || software_only();
+        let chosen: Mutex<Option<Chosen>> = Mutex::default();
+        Box::new(move |settings, without_gpu, stopped| {
+            let software = software || without_gpu;
+            if asks(&target) {
+                let mut chosen = chosen.lock().unwrap_or_else(PoisonError::into_inner);
+                let chosen = match &mut *chosen {
+                    Some(chosen) => chosen,
+                    none => none.insert(Chosen::ask(matches!(target, Target::Window(_)), stopped)?),
+                };
+                return Ok(Box::new(feed::open(chosen, settings, software)?));
+            }
+            open_source(&target, settings, software)
         })
     }
 
-    /// The size of the original. Nothing is captured yet.
-    pub fn size(target: &Target) -> Result<(u32, u32)> {
-        size_of(&what(target))
-    }
-
     pub fn open_source(target: &Target, settings: Settings, software: bool) -> Result<Box<dyn Source>> {
-        Ok(Box::new(ScreenSource::open(&what(target), settings, software || software_only())?))
+        let software = software || software_only();
+        Ok(match way()? {
+            Way::X11 => Box::new(feed::open_x11(x11_what(target)?, settings, software)?),
+            _ => Box::new(ScreenSource::open(&what(target), settings, software)?),
+        })
     }
 
     /// The cameras of this computer. None is switched on for this.
@@ -133,10 +202,21 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use crate::session::OpenSource;
     use crate::windows::camera::{self, CameraSource};
     pub use crate::windows::capture::{allow_outline, size, targets};
     use crate::windows::share::ScreenSource;
     use crate::windows::viewer;
+
+    /// The program itself shows what there is.
+    pub fn asks(_: &Target) -> bool {
+        false
+    }
+
+    /// Opens it as often as necessary.
+    pub fn opener(target: Target, software: bool) -> OpenSource {
+        Box::new(move |settings, without_gpu, _| open_source(&target, settings, software || without_gpu))
+    }
 
     pub fn open_source(target: &Target, settings: Settings, software: bool) -> Result<Box<dyn Source>> {
         Ok(Box::new(ScreenSource::open(target, settings, software || software_only())?))
@@ -192,6 +272,14 @@ mod missing {
         Err(MISSING.into())
     }
 
+    pub fn asks(_: &Target) -> bool {
+        false
+    }
+
+    pub fn opener(target: Target, _: bool) -> crate::session::OpenSource {
+        Box::new(move |settings, software, _| open_source(&target, settings, software))
+    }
+
     pub fn open_source(_: &Target, _: Settings, _: bool) -> Result<Box<dyn Source>> {
         Err(MISSING.into())
     }
@@ -226,4 +314,4 @@ mod missing {
 
 #[cfg(any(target_os = "linux", windows))]
 pub use imp::open_measuring_viewer;
-pub use imp::{cameras, engine, engine_problem, open_camera, open_source, open_viewer, size, targets};
+pub use imp::{asks, cameras, engine, engine_problem, open_camera, open_source, open_viewer, opener, size, targets};

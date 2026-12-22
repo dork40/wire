@@ -3,7 +3,7 @@
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -92,7 +92,11 @@ async fn serve(window: bool, tell: SyncSender<Result<Stream>>, mut orders: mpsc:
         Ok(both) => both,
         Err(problem) => return drop(tell.send(Err(problem))),
     };
-    let chosen = choose(&portal, &session, window).await;
+    let chosen = tokio::select! {
+        chosen = choose(&portal, &session, window) => chosen,
+        // Nobody waits for it any more. Closing the session takes the dialog away.
+        _ = orders.recv() => Err("stopped".into()),
+    };
     let failed = chosen.is_err();
     if tell.send(chosen).is_err() || failed {
         let _ = within(ANSWER, session.close()).await;
@@ -116,8 +120,8 @@ async fn serve(window: bool, tell: SyncSender<Result<Stream>>, mut orders: mpsc:
 }
 
 impl Chosen {
-    /// Opens the dialog and waits for the user.
-    pub fn ask(window: bool) -> Result<Chosen> {
+    /// Opens the dialog and waits for the user, or until `stopped`.
+    pub fn ask(window: bool, stopped: &dyn Fn() -> bool) -> Result<Chosen> {
         let (tell, answer) = sync_channel(1);
         let (orders, received) = mpsc::unbounded_channel();
         let ended = Arc::new(AtomicBool::new(false));
@@ -129,7 +133,18 @@ impl Chosen {
             }
             over.store(true, Ordering::Relaxed);
         });
-        let stream = answer.recv().unwrap_or_else(|_| Err("the desktop gave no answer".into()))?;
+        let stream = loop {
+            match answer.recv_timeout(Duration::from_millis(50)) {
+                Ok(answer) => break answer?,
+                Err(RecvTimeoutError::Disconnected) => return Err("the desktop gave no answer".into()),
+                Err(RecvTimeoutError::Timeout) if stopped() => {
+                    drop(orders);
+                    let _ = thread.join();
+                    return Err("stopped".into());
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        };
         Ok(Chosen { stream, orders: Some(orders), ended, thread: Some(thread) })
     }
 

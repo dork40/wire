@@ -2,6 +2,10 @@
 //! capture monitor <name> <fps> <seconds>
 //! capture window <part of the title> <fps> <seconds>
 //! capture portal monitor|window gpu|cpu <seconds>   opens the dialog of the desktop
+//! capture node gpu|cpu <seconds> <node>   pictures that somebody else has asked PipeWire for
+//! capture x11 monitor|<title> gpu|cpu <seconds>
+//! capture share monitor|window <seconds>   the way of `/share`, with the GPU and then without
+//! capture cancel   gives up while the desktop asks
 //! capture camera <device> <seconds>          switches the webcam on for that time
 //!   COLOURS=1 also decodes and prints the average colour. Costs CPU.
 //!

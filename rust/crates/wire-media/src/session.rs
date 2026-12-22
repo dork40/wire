@@ -157,8 +157,9 @@ impl Drop for Running {
 }
 
 pub type Events = Arc<dyn Fn(Event) + Send + Sync>;
-/// Opens a screen, window or camera. The flag asks for encoding without the video engine.
-pub type OpenSource = Box<dyn Fn(Settings, bool) -> Result<Box<dyn Source>> + Send>;
+/// Opens a screen, window or camera. The flag asks for encoding without the video engine. This may have to wait for the
+/// user; the last argument says when to give up.
+pub type OpenSource = Box<dyn Fn(Settings, bool, &dyn Fn() -> bool) -> Result<Box<dyn Source>> + Send>;
 /// Opens a window. The flag asks for decoding without the video engine.
 pub type OpenViewer = Box<dyn Fn(bool) -> Result<Box<dyn Viewer>> + Send>;
 
@@ -190,7 +191,7 @@ fn sending(
     let mut reopened: VecDeque<Instant> = VecDeque::new();
     let mut started = false;
     loop {
-        let mut source = open(quality.settings(), software)?;
+        let mut source = open(quality.settings(), software, &|| shared.stopped())?;
         if source.software() {
             quality.software(cores);
             source.change(quality.settings())?;

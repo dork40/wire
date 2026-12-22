@@ -176,7 +176,13 @@ fn through_tls(first: Program, second: Program) {
     let output = String::from_utf8(Command::new("sh").args(["-c", &script]).output().unwrap().stdout).unwrap();
     let [username, credential] = output.lines().collect::<Vec<_>>()[..] else { panic!("{output}") };
     let _turn = Helper::turn();
-    std::thread::sleep(std::time::Duration::from_secs(1));
+    // The one before used the same port, and the system may not give it back at once.
+    let begun = std::time::Instant::now();
+    while std::net::TcpStream::connect("203.0.113.1:3478").is_err() {
+        assert!(begun.elapsed().as_secs() < 30, "the relay does not start");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    eprintln!("the relay listens after {:?}", begun.elapsed());
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let relay = |url: &str| {
         let turn = wire_core::directory::Turn {

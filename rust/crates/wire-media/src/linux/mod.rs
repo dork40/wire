@@ -12,6 +12,7 @@ pub mod screen;
 pub mod share;
 pub mod viewer;
 pub mod window;
+pub mod x11;
 
 use std::fs::File;
 use std::time::{Duration, Instant};

@@ -1,6 +1,6 @@
 //! Shares pictures that somebody else hands over at his own pace: PipeWire or an X server. They are encoded by the GPU,
 //! copied there first when they are in ordinary memory, or by the CPU when nothing else works.
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use super::gpu::{Encoder, Frame, Gpu, Imports, Plane, now_us, render_node};
 use super::pipewire::{Capture, Place};
-use super::portal::Chosen;
-use super::{layouts, pipewire};
+use super::portal::{Chosen, Stream};
+use super::{layouts, pipewire, x11};
 use crate::software::{Pixels, SoftEncoder};
 use crate::video::{Encoded, Result, Settings, Source, fit};
 
@@ -286,6 +286,17 @@ pub fn size_of(chosen: &Chosen) -> Result<(u32, u32)> {
 }
 
 pub fn open(chosen: &Chosen, settings: Settings, software: bool) -> Result<FeedSource> {
+    open_stream(chosen.remote()?, &chosen.stream, chosen.ended(), settings, software)
+}
+
+/// `ended` becomes true when the pictures are over.
+pub fn open_stream(
+    remote: OwnedFd,
+    stream: &Stream,
+    ended: Arc<AtomicBool>,
+    settings: Settings,
+    software: bool,
+) -> Result<FeedSource> {
     let (gpu, layouts) = if software {
         (None, Vec::new())
     } else {
@@ -297,8 +308,14 @@ pub fn open(chosen: &Chosen, settings: Settings, software: bool) -> Result<FeedS
             }
         }
     };
-    let capture = Capture::open(chosen.remote()?, &chosen.stream, &layouts, FASTEST)?;
+    let capture = Capture::open(remote, stream, &layouts, FASTEST)?;
     let size = capture.size(FIRST)?;
-    let feed = Desktop { capture, last: None, size, ended: chosen.ended() };
+    let feed = Desktop { capture, last: None, size, ended };
     FeedSource::new(Box::new(feed), gpu, settings)
+}
+
+/// Something on an X server.
+pub fn open_x11(what: x11::What, settings: Settings, software: bool) -> Result<FeedSource> {
+    let gpu = if software { None } else { any_gpu().ok() };
+    FeedSource::new(Box::new(x11::Screen::open(what)?), gpu, settings)
 }
