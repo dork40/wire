@@ -5,6 +5,8 @@ pub mod engine;
 pub mod jitter;
 pub mod mixer;
 pub mod packet;
+#[cfg(target_os = "linux")]
+mod pulse;
 pub mod speech;
 
 pub const RATE: usize = 48_000;
@@ -14,3 +16,10 @@ pub const FRAME_MS: f64 = 20.0;
 
 pub type Sound = [i16; FRAME];
 pub const SILENCE: Sound = [0; FRAME];
+
+/// Details for whoever looks for a fault. WIRE_DEBUG=1 shows them.
+fn note(text: &str) {
+    if std::env::var_os("WIRE_DEBUG").is_some() {
+        eprintln!("wire: {text}");
+    }
+}

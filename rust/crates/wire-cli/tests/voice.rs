@@ -1,0 +1,317 @@
+//! Voice calls between the real programs with a real sound server that has only virtual devices (audio_lab.sh): nothing
+//! can be heard or recorded. A made-up voice goes into one microphone, and its pitch has to come out of the other speaker.
+//! Needs WIRE_TEST_PYTHON, PipeWire with WirePlumber, and pactl.
+#![cfg(target_os = "linux")]
+mod common;
+
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use common::*;
+
+const RATE: usize = 48_000;
+
+/// Runs this same test again inside the lab. True when we are already there.
+fn in_lab(test: &str) -> bool {
+    if std::env::var_os("WIRE_AUDIO_LAB").is_some() {
+        assert_eq!(std::fs::read_dir("/dev/snd").unwrap().count(), 0, "real sound cards are out of reach");
+        return true;
+    }
+    let status = Command::new("sh")
+        .arg(checkout("rust/crates/wire-voice/tests/audio_lab.sh"))
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--include-ignored", "--nocapture"])
+        // Python's push-to-talk must not watch the real keyboard.
+        .env("PYNPUT_BACKEND", "dummy")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    false
+}
+
+fn pactl(words: &[&str]) -> String {
+    let output = Command::new("pactl").args(words).output().unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Someone speaking into a virtual microphone, in syllables with pauses.
+struct Speech {
+    stop: Arc<AtomicBool>,
+    player: Child,
+}
+
+impl Speech {
+    fn into(microphone: &str, pitch: f32) -> Speech {
+        let device = format!("--device={microphone}");
+        let words = ["--playback", &device, "--rate=48000", "--channels=1", "--format=s16le", "--latency-msec=40"];
+        let mut player = Command::new("pacat").args(words).stdin(Stdio::piped()).spawn().unwrap();
+        let (stop, mut input) = (Arc::new(AtomicBool::new(false)), player.stdin.take().unwrap());
+        let stopped = stop.clone();
+        std::thread::spawn(move || {
+            for n in 0.. {
+                let t = n as f32 / RATE as f32;
+                let loud = if (t * 5.0) as usize % 3 == 2 { 0.0 } else { 6000.0 };
+                let wave = |times: f32| (t * times * pitch * std::f32::consts::TAU).sin();
+                let sample = (loud * (wave(1.0) + 0.5 * wave(2.0) + 0.3 * wave(3.0))) as i16;
+                if stopped.load(Ordering::Relaxed) || input.write_all(&sample.to_le_bytes()).is_err() {
+                    return;
+                }
+            }
+        });
+        Speech { stop, player }
+    }
+}
+
+impl Drop for Speech {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.player.kill();
+        let _ = self.player.wait();
+    }
+}
+
+/// How much of a virtual speaker's sound has each of these pitches, 0 to 1. Listens for two seconds, keeps nothing.
+fn heard(speaker: &str, pitches: &[f32]) -> Vec<f32> {
+    let device = format!("--device={speaker}.monitor");
+    let words = ["--record", &device, "--rate=48000", "--channels=1", "--format=s16le", "--latency-msec=40"];
+    let mut recorder = Command::new("pacat").args(words).stdout(Stdio::piped()).spawn().unwrap();
+    let mut data = vec![0; RATE * 2 * 2];
+    recorder.stdout.take().unwrap().read_exact(&mut data).unwrap();
+    let _ = recorder.kill();
+    let _ = recorder.wait();
+    let sound: Vec<f32> = data.as_chunks::<2>().0.iter().map(|bytes| f32::from(i16::from_le_bytes(*bytes))).collect();
+    let all: f32 = sound.iter().map(|sample| sample * sample).sum();
+    if all / (sound.len() as f32) < 100.0 {
+        return vec![0.0; pitches.len()];
+    }
+    let share = |pitch: &f32| {
+        // In pieces of 50 ms, because the clocks on the way are not quite the same.
+        let piece = |piece: &[f32]| {
+            let (mut re, mut im) = (0.0, 0.0);
+            for (n, sample) in piece.iter().enumerate() {
+                let t = n as f32 / RATE as f32 * pitch * std::f32::consts::TAU;
+                (re, im) = (re + sample * t.cos(), im + sample * t.sin());
+            }
+            2.0 * (re * re + im * im) / piece.len() as f32
+        };
+        sound.chunks(RATE / 20).map(piece).sum::<f32>() / all
+    };
+    pitches.iter().map(share).collect()
+}
+
+/// Gives a program microphone and speaker of its own: `<name>mic` and `<name>out`.
+fn devices(home: &Path, name: &str) {
+    for sink in ["mic", "out"] {
+        pactl(&["load-module", "module-null-sink", &format!("sink_name={name}{sink}")]);
+    }
+    let folder = home.join("data/wire");
+    std::fs::create_dir_all(&folder).unwrap();
+    let ours = format!(r#"{{"microphone": "{name}mic.monitor", "speaker": "{name}out"}}"#);
+    std::fs::write(folder.join("wire-rs.json"), ours).unwrap();
+    std::fs::write(folder.join("settings.json"), r#"{"voice_mode": "open", "notifications": false}"#).unwrap();
+}
+
+fn microphones_in_use() -> usize {
+    std::thread::sleep(Duration::from_millis(300));
+    pactl(&["list", "short", "source-outputs"]).lines().filter(|line| !line.trim().is_empty()).count()
+}
+
+fn call(from: &mut Client, to: &mut Client) {
+    from.send("/call");
+    to.wait(&format!("{} wants a voice call", from.name));
+    to.send(&format!("/acceptcall {}", from.name));
+    to.wait("voice call connected with");
+    from.wait("voice call connected with");
+}
+
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON and PipeWire"]
+fn two_people_hear_each_other_and_every_way_out_releases_the_microphone() {
+    if !in_lab("two_people_hear_each_other_and_every_way_out_releases_the_microphone") {
+        return;
+    }
+    let server = Server::start();
+    let homes = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    devices(homes[0].path(), "a");
+    devices(homes[1].path(), "b");
+    let mut a = Client::start(Program::Rust, "avoice1", homes[0].path(), &server);
+    let mut b = Client::start(Program::Rust, "bvoice2", homes[1].path(), &server);
+    a.sign_up();
+    b.sign_up();
+    open_room(&mut a, &mut b);
+    assert_eq!(microphones_in_use(), 0);
+    a.send("/call");
+    b.wait("wants a voice call");
+    assert_eq!(microphones_in_use(), 0, "off until the other one accepts");
+    b.send("/declinecall avoice1");
+    a.wait("bvoice2 declined the voice call");
+    b.send("/acceptcall avoice1");
+    b.wait("no voice call request from that person");
+    call(&mut a, &mut b);
+    assert_eq!(microphones_in_use(), 2);
+
+    let (_one, _two) = (Speech::into("amic", 230.0), Speech::into("bmic", 330.0));
+    std::thread::sleep(Duration::from_secs(1));
+    let at_b = heard("bout", &[230.0, 330.0]);
+    let at_a = heard("aout", &[230.0, 330.0]);
+    println!("at b: {at_b:?}, at a: {at_a:?}");
+    assert!(at_b[0] > 0.4 && at_b[1] < 0.05 && at_a[1] > 0.4 && at_a[0] < 0.05);
+    a.skip();
+    a.send("/voice stats");
+    a.wait("bvoice2: opus speaking");
+    println!("{}", a.rest_of_line());
+
+    a.send("/voice mute");
+    a.wait("voice: muted");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(heard("bout", &[230.0]), [0.0], "muted");
+    a.send("/voice unmute");
+    a.send("/voice volume bvoice2 0");
+    a.wait("voice volume for bvoice2: 0%");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(heard("aout", &[330.0]), [0.0], "volume 0");
+    a.send("/voice volume bvoice2 100");
+    a.send("/voice deafen");
+    a.wait("voice: muted, deafened");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!((heard("aout", &[330.0]), heard("bout", &[230.0])), (vec![0.0], vec![0.0]), "deafened");
+    a.send("/voice undeafen");
+
+    // Push-to-talk with a key of the desktop: that starts the program once more. Client a listens if it started last; tell both.
+    a.send("/voice mode ptt");
+    a.wait("voice is push-to-talk");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(heard("bout", &[230.0]), [0.0], "the key is not held");
+    a.send("/voice talk on");
+    a.wait("voice: talking");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(heard("bout", &[230.0])[0] > 0.4);
+    b.send("/voice mode ptt");
+    b.wait("voice is push-to-talk");
+    let key = |word: &str| Command::new(env!("CARGO_BIN_EXE_wire-rs")).args(["talk", word]).status().unwrap();
+    assert!(key("on").success());
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(heard("aout", &[330.0])[0] > 0.4, "the key of the desktop");
+    assert!(key("off").success());
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(heard("aout", &[330.0]), [0.0]);
+
+    a.send("/hangup");
+    a.wait("voice call with bvoice2 ended");
+    b.wait("voice call with avoice1 ended");
+    assert_eq!(microphones_in_use(), 0, "after /hangup");
+    call(&mut b, &mut a);
+    b.send("/exit");
+    a.wait("bvoice2 disconnected");
+    assert_eq!(microphones_in_use(), 0, "after the room was closed");
+    open_room(&mut a, &mut b);
+    call(&mut a, &mut b);
+    b.quit();
+    a.wait("voice call with bvoice2 ended");
+    assert_eq!(microphones_in_use(), 0, "after /quit");
+}
+
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON and PipeWire"]
+fn python_and_rust_hear_each_other() {
+    if !in_lab("python_and_rust_hear_each_other") {
+        return;
+    }
+    let server = Server::start();
+    let homes = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    devices(homes[0].path(), "a");
+    devices(homes[1].path(), "b");
+    // Python uses the system's devices.
+    pactl(&["set-default-sink", "bout"]);
+    pactl(&["set-default-source", "bmic.monitor"]);
+    let mut a = Client::start(Program::Rust, "avoice1", homes[0].path(), &server);
+    let mut b = Client::start(Program::Python, "bvoice2", homes[1].path(), &server);
+    a.sign_up();
+    b.sign_up();
+    open_room(&mut a, &mut b);
+    for python_calls in [false, true] {
+        if python_calls {
+            call(&mut b, &mut a);
+        } else {
+            call(&mut a, &mut b);
+        }
+        let (_one, _two) = (Speech::into("amic", 230.0), Speech::into("bmic", 330.0));
+        std::thread::sleep(Duration::from_millis(1500));
+        let (at_b, at_a) = (heard("bout", &[230.0, 330.0]), heard("aout", &[230.0, 330.0]));
+        println!("python calls: {python_calls}; at python: {at_b:?}, at rust: {at_a:?}");
+        a.skip();
+        a.send("/voice stats");
+        a.wait("bvoice2: opus");
+        println!("rust: {}", a.rest_of_line());
+        b.skip();
+        b.send("/voice stats");
+        b.wait("avoice1: opus");
+        println!("python: {}", b.rest_of_line());
+        assert!(at_b[0] > 0.4 && at_a[1] > 0.4);
+        a.send("/hangup");
+        b.wait("voice call with avoice1 ended");
+        assert_eq!(microphones_in_use(), 0);
+    }
+}
+
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON and PipeWire"]
+fn a_group_call_connects_everyone_with_everyone() {
+    if !in_lab("a_group_call_connects_everyone_with_everyone") {
+        return;
+    }
+    let server = Server::start();
+    let homes = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let names = ["avoice1", "bvoice2", "cvoice3"];
+    let mut people: Vec<Client> = Vec::new();
+    for (n, name) in names.into_iter().enumerate() {
+        devices(homes[n].path(), &name[..1]);
+        people.push(Client::start(Program::Rust, name, homes[n].path(), &server));
+        people[n].sign_up();
+    }
+    let [a, b, c] = &mut people[..] else { panic!() };
+    for other in [&mut *b, &mut *c] {
+        a.send(&format!("/friend add {}", other.name));
+        other.wait("friend request from avoice1");
+        other.send("/friend accept avoice1");
+        a.wait(&format!("friends with {}", other.name));
+    }
+    a.send("/group create crew bvoice2 cvoice3");
+    for other in [&mut *b, &mut *c] {
+        other.wait("invited you to group crew");
+        other.send("/group accept crew");
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    // Nobody has a room open: the links are made for the call. b and c are not even friends.
+    a.send("/group open crew");
+    a.wait("group open: crew");
+    a.send("/call");
+    for other in [&mut *b, &mut *c] {
+        other.wait("avoice1 wants a voice call");
+        other.send("/acceptcall avoice1");
+        other.wait("voice call connected with avoice1");
+    }
+    b.wait("voice call connected with cvoice3");
+    c.wait("voice call connected with bvoice2");
+    let pitches = [230.0, 330.0, 410.0];
+    let _speech = [Speech::into("amic", 230.0), Speech::into("bmic", 330.0), Speech::into("cmic", 410.0)];
+    std::thread::sleep(Duration::from_millis(1500));
+    for (n, speaker) in ["aout", "bout", "cout"].into_iter().enumerate() {
+        let shares = heard(speaker, &pitches);
+        println!("{speaker}: {shares:?}");
+        for (other, share) in shares.iter().enumerate() {
+            assert!(if other == n { *share < 0.03 } else { *share > 0.1 }, "{speaker}: {shares:?}");
+        }
+    }
+    a.send("/hangup");
+    b.wait("voice call with avoice1 ended");
+    c.wait("voice call with avoice1 ended");
+    std::thread::sleep(Duration::from_millis(500));
+    let left = heard("bout", &pitches);
+    assert!(left[0] < 0.03 && left[2] > 0.4, "the others go on: {left:?}");
+    assert_eq!(microphones_in_use(), 2);
+}

@@ -14,9 +14,10 @@ use wire_core::directory::{
 use wire_core::frame::{Decoder, Frame, encode_json};
 use wire_core::identity::{Account, Unlocked};
 use wire_core::room::{Received, Room, RoomEvent};
-use wire_core::session::{CAMERA, Handshake, Hello, Session};
+use wire_core::session::{CAMERA, Handshake, Hello, Session, VOICE_CHANNEL};
 use wire_core::share::ShareSignal;
 use wire_core::store::{DataDir, History, Record};
+use wire_core::voice::VoiceSignal;
 use wire_core::{Error, MAX_MESSAGE_CHARS, Result, new_id};
 
 use crate::link::{self, Connecting, Link, PendingOffer};
@@ -92,13 +93,38 @@ pub enum ClientEvent {
 enum Command {
     Directory(Value),
     Accept(String),
-    Say { peer: String, text: String },
-    Share { peer: String, signal: Value },
-    ShareRoute { peer: String, answer: oneshot::Sender<Result<ShareRoute>> },
+    Say {
+        peer: String,
+        text: String,
+    },
+    Share {
+        peer: String,
+        signal: Value,
+    },
+    Voice {
+        peer: String,
+        signal: VoiceSignal,
+    },
+    /// Where the voices of a call go, and how to send ours.
+    VoiceRoute {
+        peer: String,
+        heard: Heard,
+        answer: oneshot::Sender<Result<mpsc::Sender<Vec<u8>>>>,
+    },
+    ShareRoute {
+        peer: String,
+        answer: oneshot::Sender<Result<ShareRoute>>,
+    },
     Close(String),
     OpenGroup(String),
-    SayGroup { group: String, text: String },
+    SayGroup {
+        group: String,
+        text: String,
+    },
 }
+
+/// Gets every packet of sound from one person. Must not wait.
+pub type Heard = Box<dyn FnMut(Vec<u8>) + Send>;
 
 /// What a share with someone needs to know.
 pub struct ShareRoute {
@@ -109,7 +135,10 @@ pub struct ShareRoute {
 
 /// Handle for a front end. Dropping it signs out.
 #[derive(Clone)]
-pub struct Client(mpsc::Sender<Command>);
+pub struct Client {
+    commands: mpsc::Sender<Command>,
+    name: Arc<str>,
+}
 
 impl Client {
     /// Logs in to the directory. Later drops are repaired in the background.
@@ -121,6 +150,7 @@ impl Client {
         me: Unlocked,
     ) -> Result<(Client, mpsc::Receiver<ClientEvent>)> {
         let backup = account.backup_packet(&me)?;
+        let name = me.identity.name().into();
         let server = Arc::new(Server { data, host: host.to_owned(), port, me });
         let directory = Directory::login(&server.data, host, port, &server.me.identity).await?;
         let (commands, from_user) = mpsc::channel(32);
@@ -143,11 +173,16 @@ impl Client {
             outboxes: HashMap::new(),
         };
         tokio::spawn(state.run(directory, from_user, from_tasks));
-        Ok((Client(commands), to_user))
+        Ok((Client { commands, name }, to_user))
+    }
+
+    /// Our own name.
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     async fn command(&self, command: Command) -> Result<()> {
-        self.0.send(command).await.map_err(|_| Error::Closed)
+        self.commands.send(command).await.map_err(|_| Error::Closed)
     }
 
     pub async fn friends(&self) -> Result<()> {
@@ -183,6 +218,19 @@ impl Client {
     /// Tells the person in an open room something about a share.
     pub async fn share_signal(&self, peer: &str, signal: &ShareSignal) -> Result<()> {
         self.command(Command::Share { peer: peer.to_owned(), signal: signal.to_control() }).await
+    }
+
+    /// Tells the person in an open room something about a call.
+    pub async fn voice_signal(&self, peer: &str, signal: VoiceSignal) -> Result<()> {
+        self.command(Command::Voice { peer: peer.to_owned(), signal }).await
+    }
+
+    /// Connects sound with an open room, until the returned sender is dropped or the room closes. Sound goes straight to the
+    /// room, not through the queue of all other commands. Use `try_send`: what cannot go now is too late anyway.
+    pub async fn voice_route(&self, peer: &str, heard: Heard) -> Result<mpsc::Sender<Vec<u8>>> {
+        let (answer, route) = oneshot::channel();
+        self.command(Command::VoiceRoute { peer: peer.to_owned(), heard, answer }).await?;
+        route.await.map_err(|_| Error::Closed)?
     }
 
     /// An error when there is no open room with this person.
@@ -271,6 +319,7 @@ struct Expected {
 #[derive(Default)]
 struct Outbox {
     frames: VecDeque<Value>,
+    call: Option<VoiceSignal>,
     retry_at: Option<Instant>,
 }
 
@@ -296,6 +345,8 @@ struct OpenRoom {
 enum ToPeer {
     Message(String),
     Control(Value),
+    Voice(VoiceSignal),
+    Call { heard: Heard, sounds: mpsc::Receiver<Vec<u8>> },
 }
 
 /// Results of background tasks.
@@ -382,6 +433,31 @@ impl State {
                 if let Some(room) = self.rooms.get(&peer.to_lowercase()) {
                     let _ = room.say.send(ToPeer::Control(signal)).await;
                 }
+            }
+            Command::Voice { peer, signal } => {
+                let key = peer.to_lowercase();
+                if let Some(room) = self.rooms.get(&key) {
+                    let _ = room.say.send(ToPeer::Voice(signal)).await;
+                } else if matches!(signal, VoiceSignal::Offer { .. }) {
+                    if self.group_member(&key).is_none() {
+                        let text = format!("not called: open a room with {peer} first (/open {peer})");
+                        return self.notice(text).await;
+                    }
+                    // Someone from a group: connect in the background, as for a group message.
+                    self.outboxes.entry(key.clone()).or_default().call = Some(signal);
+                    self.deliver_group_messages(&key).await;
+                }
+            }
+            Command::VoiceRoute { peer, heard, answer } => {
+                let route = match self.rooms.get(&peer.to_lowercase()) {
+                    Some(room) => {
+                        let (sender, sounds) = mpsc::channel(8);
+                        let sent = room.say.send(ToPeer::Call { heard, sounds }).await;
+                        sent.map(|()| sender).map_err(|_| Error::Closed)
+                    }
+                    None => Err(Error::Invalid("open a room with that person first")),
+                };
+                let _ = answer.send(route);
             }
             Command::ShareRoute { peer, answer } => {
                 let room = self.rooms.get(&peer.to_lowercase()).filter(|room| room.shown);
@@ -796,6 +872,9 @@ impl State {
                     return self.outbox_failed(key);
                 }
             }
+            if let Some(call) = outbox.call.take() {
+                let _ = room.say.send(ToPeer::Voice(call)).await;
+            }
             self.outboxes.remove(key);
         } else if !self.expected.contains_key(key) {
             let Some(member) = self.group_member(key).cloned() else {
@@ -812,6 +891,8 @@ impl State {
 
     fn outbox_failed(&mut self, key: &str) {
         if let Some(outbox) = self.outboxes.get_mut(key) {
+            // A call is for now. Nobody wants to be called again and again.
+            outbox.call = None;
             outbox.retry_at = Some(Instant::now() + GROUP_RETRY);
         }
     }
@@ -859,7 +940,8 @@ async fn shake_hands(server: &Server, peer: &PeerIdentity, connecting: Connectin
     link.sender.send(hello).await.map_err(|_| Error::Closed)?;
     // Nothing may follow the peer's hello before it has ours, but it can: keep what is left.
     let mut decoder = Decoder::default();
-    let theirs = timeout(HELLO_LIMIT, next_frame(&mut link, &mut decoder)).await.map_err(|_| Error::Timeout)??;
+    let theirs =
+        timeout(HELLO_LIMIT, next_frame(&mut link.receiver, &mut decoder)).await.map_err(|_| Error::Timeout)??;
     let Frame::Json(theirs) = theirs else { return Err(Error::Invalid("bad handshake")) };
     let theirs: Hello = serde_json::from_value(theirs)?;
     let session = handshake.finish(me, &theirs, &peer.name, unix_time())?;
@@ -870,12 +952,12 @@ async fn shake_hands(server: &Server, peer: &PeerIdentity, connecting: Connectin
     Ok((session, link))
 }
 
-async fn next_frame(link: &mut Link, decoder: &mut Decoder) -> Result<Frame> {
+async fn next_frame(receiver: &mut mpsc::Receiver<Vec<u8>>, decoder: &mut Decoder) -> Result<Frame> {
     loop {
         if let Some(frame) = decoder.next()? {
             return Ok(frame);
         }
-        decoder.push(&link.receiver.recv().await.ok_or(Error::Closed)?);
+        decoder.push(&receiver.recv().await.ok_or(Error::Closed)?);
     }
 }
 
@@ -888,14 +970,44 @@ async fn run_room(
 ) {
     let peer = room.peer_name().to_owned();
     let mut decoder = std::mem::take(&mut link.unread);
+    let mut call: Option<(Heard, mpsc::Receiver<Vec<u8>>)> = None;
+    if room.session().has_cap(VOICE_CHANNEL) {
+        link.voice.open();
+    }
     loop {
         let (event, bytes) = tokio::select! {
-            frame = next_frame(&mut link, &mut decoder) => match frame {
+            // Sound first: it is little, and late sound is lost.
+            biased;
+            sound = next_sound(&mut call) => {
+                let Some(sound) = sound else {
+                    call = None;
+                    continue;
+                };
+                let datagram = link.voice.ready();
+                if let Ok(data) = room.audio_frame(&sound, datagram) {
+                    // The room must not wait for a slow path because of sound.
+                    let _ = if datagram { link.voice.sender.try_send(data) } else { link.sender.try_send(data) };
+                }
+                continue;
+            }
+            Some(data) = link.voice.receiver.recv() => {
+                if let (Some((heard, _)), Ok(sound)) = (&mut call, room.receive_datagram(&data)) {
+                    heard(sound);
+                }
+                continue;
+            }
+            frame = next_frame(&mut link.receiver, &mut decoder) => match frame {
                 Err(_) => return, // Disconnected, or a stream that can no longer be followed.
                 Ok(frame) => match room.receive(&frame) {
                     Ok(Received { event: Some(RoomEvent::GroupMessage { group, id, text }), .. }) => {
                         // Who is in which group is known to the client, not to the room.
                         let _ = internal.send(Internal::GroupMessage { peer: peer.clone(), group, id, text }).await;
+                        (None, None)
+                    }
+                    Ok(Received { event: Some(RoomEvent::Audio(sound)), .. }) => {
+                        if let Some((heard, _)) = &mut call {
+                            heard(sound);
+                        }
                         (None, None)
                     }
                     Ok(received) => (received.event.map(|event| ClientEvent::Room { peer: peer.clone(), event }), received.reply),
@@ -908,6 +1020,11 @@ async fn run_room(
             line = lines.recv() => match line {
                 None => return,
                 Some(ToPeer::Control(control)) => (None, room.control_frame(&control).ok()),
+                Some(ToPeer::Voice(signal)) => (None, room.voice_frame(&signal).ok()),
+                Some(ToPeer::Call { heard, sounds }) => {
+                    call = Some((heard, sounds));
+                    (None, None)
+                }
                 Some(ToPeer::Message(text)) => match room.send(&text, None) {
                     Ok((_, bytes)) => (None, Some(bytes)),
                     Err(error) => (Some(ClientEvent::Notice(format!("not sent: {error}"))), None),
@@ -922,5 +1039,13 @@ async fn run_room(
         {
             return;
         }
+    }
+}
+
+/// What we say in a call. Waits forever while there is none.
+async fn next_sound(call: &mut Option<(Heard, mpsc::Receiver<Vec<u8>>)>) -> Option<Vec<u8>> {
+    match call {
+        Some((_, sounds)) => sounds.recv().await,
+        None => std::future::pending().await,
     }
 }

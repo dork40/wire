@@ -8,6 +8,7 @@ pub mod room;
 pub mod session;
 pub mod share;
 pub mod store;
+pub mod voice;
 
 pub use error::{Error, Result};
 

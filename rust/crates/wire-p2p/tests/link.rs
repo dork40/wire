@@ -46,6 +46,45 @@ async fn both_directions_work_at_once() {
 }
 
 #[tokio::test]
+async fn sound_gets_a_channel_of_its_own_next_to_a_large_transfer() {
+    let (mut a, mut b) = pair().await;
+    assert!(!a.voice.ready() && !b.voice.ready(), "not before both know that the other one can");
+    a.voice.open();
+    b.voice.open();
+    let ready = async {
+        while !(a.voice.ready() && b.voice.ready()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, ready).await.expect("the channel did not open");
+    let sender = a.sender.clone();
+    let transfer = tokio::spawn(async move {
+        for _ in 0..200 {
+            sender.send(vec![7; 100_000]).await.unwrap();
+        }
+    });
+    let mut bytes = 0;
+    let mut heard = 0;
+    for n in 0..100_u8 {
+        a.voice.sender.send(vec![n; 200]).await.unwrap();
+        b.voice.sender.send(vec![n; 200]).await.unwrap();
+        let end = tokio::time::sleep(Duration::from_millis(20));
+        tokio::pin!(end);
+        loop {
+            tokio::select! {
+                () = &mut end => break,
+                Some(sound) = b.voice.receiver.recv() => heard += usize::from(sound.len() == 200),
+                Some(_) = a.voice.receiver.recv() => heard += 1,
+                Some(data) = b.receiver.recv() => bytes += data.len(),
+            }
+        }
+    }
+    println!("{heard} of 200 sounds next to {bytes} bytes");
+    assert!(heard > 180 && bytes > 5_000_000, "{heard} sounds, {bytes} bytes");
+    transfer.abort();
+}
+
+#[tokio::test]
 async fn an_unanswered_connection_times_out() {
     let (_pending, offer) = link::offer(&IceServers::default()).await.unwrap();
     let (answering, _) = link::answer(&offer, &IceServers::default()).await.unwrap();

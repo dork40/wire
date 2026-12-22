@@ -15,8 +15,10 @@ use crate::{Error, MAX_MESSAGE_CHARS, Result, valid_id};
 
 const MAX_CLOCK_SKEW: u64 = 120;
 const REPLAY_WINDOW: usize = 4096;
-/// Transport features this client really has. `voice-dc` follows with voice (phase 4).
-const CAPS: &[&str] = if cfg!(target_os = "linux") { &["file-bin", CAMERA] } else { &["file-bin"] };
+/// Features this client really has.
+const CAPS: &[&str] = if cfg!(target_os = "linux") { &[VOICE_CHANNEL, "file-bin", CAMERA] } else { &["file-bin"] };
+/// Sound on a channel of its own, where a lost packet does not hold up the next ones.
+pub const VOICE_CHANNEL: &str = "voice-dc";
 /// This client can show a camera (only on Linux so far): it shows such an offer as a camera, next to a screen share. Older ones would call it a
 /// screen, so they are not asked.
 pub const CAMERA: &str = "camera";
@@ -237,6 +239,22 @@ impl Session {
         frame::encode_json(&json!({"type": kind.labels().0, "nonce": b64(&nonce), "data": b64(&data)}))
     }
 
+    /// The same without the length in front, for a channel that keeps messages apart.
+    pub fn seal_datagram(&mut self, kind: Kind, plain: &[u8]) -> Result<Vec<u8>> {
+        let mut data = self.seal(kind, plain)?;
+        data.drain(..4);
+        Ok(data)
+    }
+
+    /// From the voice channel. Only sound may come that way.
+    pub fn open_datagram(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+        let packet: Value = serde_json::from_slice(data)?;
+        if packet["type"] != Kind::Audio.labels().0 {
+            return Err(Error::Invalid("unknown packet type"));
+        }
+        Ok(self.open(&Frame::Json(packet))?.plain)
+    }
+
     pub fn seal_json(&mut self, kind: Kind, value: &Value) -> Result<Vec<u8>> {
         self.seal(kind, value.to_string().as_bytes())
     }
@@ -337,6 +355,17 @@ mod tests {
         assert!(b.open(&Frame::Json(packet.clone())).is_err());
         packet["type"] = "control".into();
         assert!(b.open(&Frame::Json(packet)).is_ok(), "a failed frame must not use up the nonce");
+    }
+
+    #[test]
+    fn only_sound_comes_through_the_voice_channel() {
+        let (mut a, mut b) = pair();
+        let sound = a.seal_datagram(Kind::Audio, b"sound").unwrap();
+        assert_eq!(b.open_datagram(&sound).unwrap(), b"sound");
+        assert!(b.open_datagram(&sound).is_err(), "replay");
+        let control = a.seal_datagram(Kind::Control, b"{}").unwrap();
+        assert!(b.open_datagram(&control).is_err());
+        assert!(b.open_datagram(b"{").is_err());
     }
 
     #[test]

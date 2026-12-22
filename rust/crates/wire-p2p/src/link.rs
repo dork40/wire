@@ -5,13 +5,15 @@
 use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
-use str0m::channel::ChannelId;
+use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc, RtcError};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::{sleep_until, timeout};
 use wire_core::frame::Decoder;
 use wire_core::{Error, Result};
@@ -28,6 +30,10 @@ const LOW_WATER: usize = 256 * 1024;
 const RECONNECT_GRACE: Duration = Duration::from_secs(15);
 /// Messages the owner has not taken yet. Above this we stop reading and SCTP slows the peer down.
 const INCOMING_LIMIT: usize = 512;
+/// The largest voice message the Python client takes.
+const MAX_VOICE: usize = 8 * 1024;
+/// What waits longer than this is too late to be heard.
+const VOICE_BUFFER: usize = 32 * 1024;
 const CLOSE_DRAIN: Duration = Duration::from_secs(2);
 
 /// An open connection. Dropping it closes the connection after sending what is queued.
@@ -40,6 +46,28 @@ pub struct Link {
     pub(crate) unread: Decoder,
     /// The packets go through a TURN server, ours or the peer's.
     pub relayed: bool,
+    pub voice: Voice,
+}
+
+/// A second channel that loses packets rather than repeating them. Both ends exist from the start, but nothing goes through
+/// before `ready`.
+pub struct Voice {
+    pub sender: mpsc::Sender<Vec<u8>>,
+    pub receiver: mpsc::Receiver<Vec<u8>>,
+    ready: Arc<AtomicBool>,
+    wanted: Arc<Notify>,
+}
+
+impl Voice {
+    /// Only after both have said that they know this channel: older clients take the first one they see for the main one. The
+    /// side that made the offer opens it; on the other side this does nothing.
+    pub fn open(&self) {
+        self.wanted.notify_one();
+    }
+
+    pub fn ready(&self) -> bool {
+        self.ready.load(Ordering::Relaxed)
+    }
 }
 
 pub struct PendingOffer {
@@ -51,6 +79,7 @@ pub struct PendingOffer {
 pub struct Connecting(oneshot::Receiver<Link>);
 
 struct Endpoint {
+    offerer: bool,
     rtc: Rtc,
     network: Network,
     /// The peer's addresses at a TURN server.
@@ -76,7 +105,7 @@ impl Endpoint {
         let network = Network::open(servers).await?;
         let mut rtc = Rtc::builder().set_sctp_max_buffered_amount(SEND_BUFFER).build(Instant::now());
         network.add_candidates(&mut rtc);
-        Ok(Endpoint { rtc, network, peer_relays: Vec::new() })
+        Ok(Endpoint { offerer: false, rtc, network, peer_relays: Vec::new() })
     }
 
     fn start(self) -> Connecting {
@@ -91,7 +120,7 @@ impl Endpoint {
 
 /// Creates the offer. All addresses are in the SDP, Wire has no trickle ICE.
 pub async fn offer(servers: &IceServers) -> Result<(PendingOffer, String)> {
-    let mut endpoint = Endpoint::new(servers).await?;
+    let mut endpoint = Endpoint { offerer: true, ..Endpoint::new(servers).await? };
     let mut change = endpoint.rtc.sdp_api();
     change.add_channel(MAIN_CHANNEL.into());
     let (offer, pending) = change.apply().ok_or(Error::Invalid("could not create an offer"))?;
@@ -125,6 +154,8 @@ impl Connecting {
 enum Step {
     Datagram(Datagram),
     Send(Option<Vec<u8>>),
+    OpenVoice,
+    Speak(Option<Vec<u8>>),
     Deliver,
     Tick,
     GiveUp,
@@ -137,6 +168,13 @@ struct Driver {
     opened: Option<oneshot::Sender<Link>>,
     link: Option<Link>,
     channel: Option<ChannelId>,
+    offerer: bool,
+    voice: Option<ChannelId>,
+    voice_ready: Arc<AtomicBool>,
+    voice_wanted: Arc<Notify>,
+    /// `None` when the owner has gone.
+    voice_from_owner: Option<mpsc::Receiver<Vec<u8>>>,
+    voice_to_owner: mpsc::Sender<Vec<u8>>,
     from_owner: mpsc::Receiver<Vec<u8>>,
     to_owner: mpsc::Sender<Vec<u8>>,
     outgoing: VecDeque<u8>,
@@ -152,12 +190,28 @@ impl Driver {
     fn new(endpoint: Endpoint, opened: oneshot::Sender<Link>) -> Driver {
         let (sender, from_owner) = mpsc::channel(16);
         let (to_owner, receiver) = mpsc::channel(64);
+        // Sound that nobody takes in time is dropped.
+        let (voice_sender, voice_from_owner) = mpsc::channel(8);
+        let (voice_to_owner, voice_receiver) = mpsc::channel(32);
+        let (voice_ready, voice_wanted) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+        let voice = Voice {
+            sender: voice_sender,
+            receiver: voice_receiver,
+            ready: voice_ready.clone(),
+            wanted: voice_wanted.clone(),
+        };
         Driver {
+            offerer: endpoint.offerer,
+            voice: None,
+            voice_ready,
+            voice_wanted,
+            voice_from_owner: Some(voice_from_owner),
+            voice_to_owner,
             rtc: endpoint.rtc,
             network: endpoint.network,
             peer_relays: endpoint.peer_relays,
             opened: Some(opened),
-            link: Some(Link { sender, receiver, unread: Decoder::default(), relayed: false }),
+            link: Some(Link { sender, receiver, unread: Decoder::default(), relayed: false, voice }),
             channel: None,
             from_owner,
             to_owner,
@@ -187,6 +241,8 @@ impl Driver {
             let step = tokio::select! {
                 datagram = self.network.receive(), if self.incoming.len() < INCOMING_LIMIT => Step::Datagram(datagram),
                 data = self.from_owner.recv(), if self.channel.is_some() && self.close_by.is_none() && self.outgoing.is_empty() => Step::Send(data),
+                () = self.voice_wanted.notified(), if self.offerer && self.voice.is_none() && self.channel.is_some() => Step::OpenVoice,
+                sound = next_sound(&mut self.voice_from_owner), if self.voice_from_owner.is_some() => Step::Speak(sound),
                 permit = self.to_owner.reserve(), if !self.incoming.is_empty() => {
                     if let (Ok(permit), Some(data)) = (permit, self.incoming.pop_front()) {
                         permit.send(data);
@@ -207,6 +263,22 @@ impl Driver {
                 }
                 Step::Send(Some(data)) => self.outgoing.extend(data),
                 Step::Send(None) => self.close_by = Some(Instant::now() + CLOSE_DRAIN),
+                Step::OpenVoice => {
+                    let reliability = Reliability::MaxRetransmits { retransmits: 0 };
+                    let label = VOICE_CHANNEL.to_owned();
+                    let config = ChannelConfig { label, ordered: false, reliability, ..Default::default() };
+                    self.voice = Some(self.rtc.direct_api().create_data_channel(config));
+                }
+                Step::Speak(Some(sound)) => {
+                    let ready = self.voice_ready.load(Ordering::Relaxed);
+                    if let Some(mut channel) = self.voice.filter(|_| ready).and_then(|id| self.rtc.channel(id))
+                        && channel.buffered_amount() < VOICE_BUFFER
+                        && sound.len() <= MAX_VOICE
+                    {
+                        channel.write(true, &sound)?;
+                    }
+                }
+                Step::Speak(None) => self.voice_from_owner = None,
                 Step::Deliver => {}
                 Step::Tick => self.rtc.handle_input(Input::Timeout(Instant::now()))?,
                 Step::GiveUp => return Ok(()),
@@ -242,7 +314,18 @@ impl Driver {
                     self.closed |= opened.send(link).is_err();
                 }
             }
+            Event::ChannelOpen(id, label) if label == VOICE_CHANNEL && self.voice.is_none_or(|voice| voice == id) => {
+                self.voice = Some(id);
+                self.voice_ready.store(true, Ordering::Relaxed);
+            }
             Event::ChannelData(data) if Some(data.id) == self.channel => self.incoming.push_back(data.data),
+            Event::ChannelData(data) if Some(data.id) == self.voice && data.data.len() <= MAX_VOICE => {
+                let _ = self.voice_to_owner.try_send(data.data);
+            }
+            Event::ChannelClose(id) if Some(id) == self.voice => {
+                // What is said from now on goes through the main channel.
+                self.voice_ready.store(false, Ordering::Relaxed);
+            }
             Event::ChannelClose(id) if Some(id) == self.channel => self.closed = true,
             Event::Closed => self.closed = true,
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
@@ -278,6 +361,13 @@ impl Driver {
             self.rtc.close()?;
         }
         Ok(ready)
+    }
+}
+
+async fn next_sound(sounds: &mut Option<mpsc::Receiver<Vec<u8>>>) -> Option<Vec<u8>> {
+    match sounds {
+        Some(sounds) => sounds.recv().await,
+        None => std::future::pending().await,
     }
 }
 

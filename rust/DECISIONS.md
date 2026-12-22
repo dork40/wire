@@ -291,3 +291,23 @@ tested.
   `settings.json`, and the choice belongs to this computer.
 - Linux: neither wire nor Hyprland draws anything around a shared monitor (no new layer surface appears during a capture), so the
   command says that there is nothing to switch.
+
+## 11. Voice (2026-12-21)
+
+| part | choice | why |
+|---|---|---|
+| codec | libopus through `opus` 0.4, built in | the same packets as Python; nothing to install; needs `cmake` and a C compiler to build |
+| echo, noise, volume | `sonora` 0.3 (BSD-3), WebRTC's audio processing in Rust | what Python uses, without C++ |
+| sound on Linux | the PulseAudio protocol directly (`pulseaudio` 0.3) | PipeWire and PulseAudio both speak it, no library to link. `cpal` always links ALSA, and then the program does not start without it. **ALSA alone is not supported** |
+| sound on Windows | not written | the commands say so |
+
+- Sound goes through the unordered `wire-voice` channel, straight from the sound thread to the room, not through the client's command queue.
+- The microphone goes on when a call is accepted and off when it ends: after `/hangup`, a closed room and `/quit`, checked with the sound
+  server. An offer lasts 90 s, and an "accept" nobody asked for is refused (Python starts the call).
+- `/call` in a group calls everyone who is online and makes the links for that. All are connected with all, as in Python.
+- **Push-to-talk:** Wayland gives programs in a terminal no keys of other windows. `wire-rs talk on|off|toggle` tells the running client through
+  a socket in `$XDG_RUNTIME_DIR`; bind it to a key in the desktop. In Hyprland: `bind = , F12, exec, wire-rs talk on` and
+  `bindr = , F12, exec, wire-rs talk off`.
+- Microphone and speaker are kept in `wire-rs.json`, because Python numbers devices differently. All other voice settings are shared with Python.
+- Tests run with a sound server of their own and an empty `/dev/snd` (`audio_lab.sh`): nothing is played or recorded.
+- Not tried: real microphones and loudspeakers, echo in a real room, packet loss on a real network, long calls (clock drift).

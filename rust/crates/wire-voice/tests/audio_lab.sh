@@ -10,7 +10,8 @@ mount -t tmpfs tmpfs /dev/snd
 [ -z "$(ls /dev/snd)" ] || exit 9
 home=$(mktemp -d)
 export XDG_RUNTIME_DIR="$home" XDG_CONFIG_HOME="$home/config" XDG_STATE_HOME="$home/state" PIPEWIRE_RUNTIME_DIR="$home"
-unset PULSE_SERVER PIPEWIRE_REMOTE
+unset PIPEWIRE_REMOTE
+export PULSE_SERVER="unix:$home/pulse/native"
 chmod 700 "$home"
 pipewire >"$home/pipewire.log" 2>&1 &
 sleep 0.5

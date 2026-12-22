@@ -4,6 +4,8 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -54,6 +56,20 @@ impl DataDir {
     pub fn save_server(&self, mode: &str, host: &str, port: u16) -> Result<()> {
         let value = json!({"mode": mode, "host": host, "port": port});
         write_private(&self.0.join("server.json"), value.to_string().as_bytes())
+    }
+
+    /// The settings both clients share, exactly as they are in the file. Python's defaults apply to what is missing.
+    pub fn settings(&self) -> Result<Map<String, Value>> {
+        self.read_json("settings.json").map(Option::unwrap_or_default)
+    }
+
+    pub fn change_settings(&self, change: impl FnOnce(&mut Map<String, Value>)) -> Result<()> {
+        let mut settings = self.settings()?;
+        change(&mut settings);
+        // Tells other computers that this is newer than what they have.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos() as u64);
+        settings.insert("_sync_updated".into(), now.into());
+        write_private(&self.0.join("settings.json"), &serde_json::to_vec(&settings)?)
     }
 
     /// Choices for this computer that the Python client does not know. They have a file of their own because Python
@@ -133,11 +149,14 @@ pub struct Local {
     pub share_outline: bool,
     /// Whether Cisco's OpenH264 may be fetched and used where there is no video engine.
     pub cisco_codec: bool,
+    /// Names of the sound devices, empty for what the system uses. Python numbers and names them differently.
+    pub microphone: String,
+    pub speaker: String,
 }
 
 impl Default for Local {
     fn default() -> Local {
-        Local { share_outline: true, cisco_codec: true }
+        Local { share_outline: true, cisco_codec: true, microphone: String::new(), speaker: String::new() }
     }
 }
 
@@ -315,6 +334,17 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let data = DataDir::new(folder.path().join("wire"));
         (folder, data, Vault::new(&[1; 32]))
+    }
+
+    #[test]
+    fn changed_settings_keep_the_others_and_become_newer() {
+        let folder = tempfile::tempdir().unwrap();
+        let data = DataDir::new(folder.path());
+        fs::write(folder.path().join("settings.json"), r#"{"stream_fps": 2, "_sync_updated": 5}"#).unwrap();
+        data.change_settings(|settings| drop(settings.insert("voice_mode".into(), "open".into()))).unwrap();
+        let settings = data.settings().unwrap();
+        assert_eq!((&settings["stream_fps"], &settings["voice_mode"]), (&json!(2), &json!("open")));
+        assert!(settings["_sync_updated"].as_u64().unwrap() > 1_000_000_000_000_000_000);
     }
 
     #[test]

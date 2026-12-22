@@ -2910,6 +2910,7 @@ dependencies = [
  "wire-core",
  "wire-media",
  "wire-p2p",
+ "wire-voice",
 ]
 
 [[package]]

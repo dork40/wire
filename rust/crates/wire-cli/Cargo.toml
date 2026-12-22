@@ -17,11 +17,12 @@ workspace = true
 
 [dependencies]
 rpassword = "7.5"
+serde_json.workspace = true
 tokio.workspace = true
 wire-core.workspace = true
 wire-media.workspace = true
 wire-p2p.workspace = true
+wire-voice.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile = "3"

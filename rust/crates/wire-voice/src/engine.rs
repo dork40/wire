@@ -284,9 +284,9 @@ pub struct Speaker {
 
 impl Speaker {
     /// The next 20 ms for the loudspeaker.
-    pub fn next(&mut self) -> Sound {
+    pub fn play(&mut self) -> Sound {
         let mut voices = lock(&self.shared.voices);
-        let sounds: Vec<(Sound, f32)> = voices.values_mut().map(|voice| (voice.next(), voice.volume)).collect();
+        let sounds: Vec<(Sound, f32)> = voices.values_mut().map(|voice| (voice.play(), voice.volume)).collect();
         drop(voices);
         let deaf = self.shared.deafened.load(Ordering::Relaxed);
         let sound = if deaf { SILENCE } else { mixer::mix(sounds.iter().map(|(sound, volume)| (sound, *volume))) };
@@ -297,7 +297,7 @@ impl Speaker {
 }
 
 impl Voice {
-    fn next(&mut self) -> Sound {
+    fn play(&mut self) -> Sound {
         let play = self.jitter.pop();
         let sound = match (play, self.legacy) {
             (Play::Silence, _) => SILENCE,
@@ -353,7 +353,7 @@ fn bitrate(loss: f64, jitter: f64, round_trip: f64) -> i32 {
 
 impl<F: FnMut(&str, &[u8])> Microphone<F> {
     /// The next 20 ms from the microphone.
-    pub fn next(&mut self, sound: &Sound) -> Result<()> {
+    pub fn hear(&mut self, sound: &Sound) -> Result<()> {
         self.time = self.time.wrapping_add(1);
         let clean = self.clean(sound)?;
         let speech = self.detector.speech(&clean);
@@ -453,11 +453,12 @@ mod tests {
     use super::*;
 
     const PLAIN: Effects = Effects { echo: false, noise: 0, gain: false };
+    type SendTo = Box<dyn FnMut(&str, &[u8])>;
     type Sent = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
     struct Side {
         engine: Engine,
-        microphone: Microphone<Box<dyn FnMut(&str, &[u8])>>,
+        microphone: Microphone<SendTo>,
         speaker: Speaker,
         sent: Sent,
     }
@@ -465,8 +466,7 @@ mod tests {
     fn side(effects: Effects, partners: &[(&str, bool)]) -> Side {
         let sent = Sent::default();
         let store = sent.clone();
-        let send: Box<dyn FnMut(&str, &[u8])> =
-            Box::new(move |name, data| lock(&store).push((name.into(), data.into())));
+        let send: SendTo = Box::new(move |name, data| lock(&store).push((name.into(), data.into())));
         let (engine, microphone, speaker) = start(effects, send).unwrap();
         for (name, opus) in partners {
             engine.add(name, *opus, 1.0).unwrap();
@@ -476,7 +476,7 @@ mod tests {
 
     impl Side {
         fn say(&mut self, sound: &Sound) -> Vec<(String, Vec<u8>)> {
-            self.microphone.next(sound).unwrap();
+            self.microphone.hear(sound).unwrap();
             std::mem::take(&mut *lock(&self.sent))
         }
     }
@@ -514,7 +514,7 @@ mod tests {
                 bytes += data.len();
                 b.engine.received("alice", &data);
             }
-            heard.extend(b.speaker.next());
+            heard.extend(b.speaker.play());
         }
         assert!(share_of(&heard[FRAME * 5..], 220.0) > 0.5, "{}", share_of(&heard[FRAME * 5..], 220.0));
         assert!((8_000..30_000).contains(&bytes), "{bytes} bytes in 3 s");
@@ -535,7 +535,7 @@ mod tests {
             for (_, data) in carol.say(&voice(frame, 310.0)) {
                 me.engine.received("carol", &data);
             }
-            heard.extend(me.speaker.next());
+            heard.extend(me.speaker.play());
         }
         let shares = (share_of(&heard, 200.0), share_of(&heard, 310.0));
         assert!(shares.0 > 0.5 && shares.1 < 0.01, "{shares:?}");
@@ -551,7 +551,7 @@ mod tests {
         let mut heard = Vec::new();
         for frame in 0..50 {
             me.engine.received("old", &packet::legacy(&voice(frame, 220.0)));
-            heard.extend(me.speaker.next());
+            heard.extend(me.speaker.play());
         }
         assert!(share_of(&heard, 220.0) > 0.5);
     }
@@ -589,7 +589,7 @@ mod tests {
             for (_, data) in far.say(&voice(frame)) {
                 me.engine.received("far", &data);
             }
-            air.push(me.speaker.next().map(|sample| sample / 3));
+            air.push(me.speaker.play().map(|sample| sample / 3));
             let echo = air.remove(0);
             let clean = me.microphone.clean(&echo).unwrap();
             if frame > 250 {
@@ -661,7 +661,7 @@ mod tests {
             });
             let packet = Packet { number: number as u16, time: number, flags: 0, opus: opus.collect() };
             me.engine.received("bob", &packet.write());
-            me.speaker.next();
+            me.speaker.play();
         }
     }
 }

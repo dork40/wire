@@ -1,11 +1,12 @@
 //! Minimal Wire client: sign up, log in, friends, open a room, chat.
 //! It uses Wire's normal data folder, so point XDG_DATA_HOME somewhere else for experiments.
 mod share;
+mod voice;
 
 use std::io::{BufRead, IsTerminal};
 
 use tokio::sync::mpsc;
-use wire_core::directory::Directory;
+use wire_core::directory::{Directory, Group};
 use wire_core::identity::{Account, Unlocked};
 use wire_core::room::RoomEvent;
 use wire_core::store::{DataDir, Record};
@@ -13,6 +14,7 @@ use wire_core::{Error, Result, printable};
 use wire_p2p::client::{Client, ClientEvent};
 
 use share::{News, Shares};
+use voice::Calls;
 
 const HELP: &str = "\
 signup <name>                          create an account on this computer
@@ -40,6 +42,15 @@ login <name>                           sign in
 /camera off                            switch it off
 /camera accept|decline <code>          answer someone else's camera
 /camera leave                          stop watching it
+/call [name ...]                       call the person or group in the chat, or add people
+/acceptcall | /declinecall <name>      answer a call
+/hangup [name]                         end the call, or drop one person from it
+/voice stats | devices                 how the call goes; microphones and speakers
+/voice input | output <number>         choose one
+/voice mode open | ptt                 always on, or only while you talk (/voice talk on|off)
+/voice mute | unmute | deafen | undeafen
+/voice volume <name> <0-200>
+/voice echo on|off, noise 0-3, gain on|off
 /codec                                 the video codec for computers without a video engine
 /quit                                  leave Wire
 Inside a room, everything without / is sent as a message.";
@@ -89,26 +100,47 @@ struct App {
     show_groups: bool,
     shares: Shares,
     news: mpsc::UnboundedReceiver<News>,
+    calls: Calls,
+    call_news: mpsc::UnboundedReceiver<voice::News>,
 }
 
 /// Where a line without a command goes.
 enum Place {
     Person(String),
-    Group(String),
+    /// Its name, and who else is online.
+    Group(String, Vec<String>),
 }
 
 #[tokio::main]
 async fn main() {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    if let [command, word] = &words[..]
+        && command == "talk"
+    {
+        if let Err(error) = voice::talk(word) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     println!("wire-rs {}\ntype /help", env!("CARGO_PKG_VERSION"));
     share::use_codec_setting();
     let (shares, news) = Shares::new();
-    let mut app = App { lines: Lines::new(), client: None, room: None, show_groups: false, shares, news };
+    let (calls, call_news) = Calls::new();
+    calls.listen_for_keys();
+    let lines = Lines::new();
+    let mut app = App { lines, client: None, room: None, show_groups: false, shares, news, calls, call_news };
     while let Some(input) = app.next().await {
         match input {
             Input::Event(event) => app.show(event).await,
             Input::News(news) => {
                 if let Some((client, _)) = &app.client {
                     app.shares.news(client, news).await;
+                }
+            }
+            Input::Call(news) => {
+                if let Some((client, _)) = &app.client {
+                    app.calls.news(client, news).await;
                 }
             }
             Input::Line(line) if line == "/quit" || line == "quit" => break,
@@ -119,8 +151,11 @@ async fn main() {
             }
         }
     }
-    // Releases the screen and the camera first.
-    drop(app.shares);
+    if let Some((client, _)) = &app.client {
+        let _ = app.calls.hang_up(client, None).await;
+    }
+    // Releases the screen, the camera and the microphone first.
+    drop((app.shares, app.calls));
     // Dropping the client closes the rooms; give the goodbye a moment to leave.
     if app.client.take().is_some() {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -131,6 +166,7 @@ enum Input {
     Line(String),
     Event(ClientEvent),
     News(News),
+    Call(voice::News),
 }
 
 impl App {
@@ -142,6 +178,7 @@ impl App {
             line = self.lines.next() => line.map(|line| Input::Line(line.trim().to_owned())),
             event = events.recv() => event.map(Input::Event),
             Some(news) = self.news.recv() => Some(Input::News(news)),
+            Some(news) = self.call_news.recv() => Some(Input::Call(news)),
         }
     }
 
@@ -152,7 +189,7 @@ impl App {
         if let (Some(room), Some((client, _)), false) = (&self.room, &self.client, line.starts_with('/')) {
             return match room {
                 Place::Person(name) => client.say(name, line).await,
-                Place::Group(name) => client.say_group(name, line).await,
+                Place::Group(name, _) => client.say_group(name, line).await,
             };
         }
         let mut words = line.trim_start_matches('/').split_whitespace();
@@ -170,6 +207,9 @@ impl App {
                 "camera" => self.shares.camera(client, room, rest).await,
                 _ => self.shares.command(client, room, rest).await,
             };
+        }
+        if let Some(command @ ("call" | "acceptcall" | "declinecall" | "hangup" | "voice")) = words.clone().next() {
+            return self.call_command(command, &words.skip(1).collect::<Vec<_>>()).await;
         }
         let words = (words.next().unwrap_or_default(), words.next(), words.next());
         match words {
@@ -194,13 +234,44 @@ impl App {
             ("accept", Some(name), None) => client.accept(name).await,
             ("exit", None, None) => match self.room.take() {
                 Some(Place::Person(name)) => client.close(&name).await,
-                Some(Place::Group(_)) => {
+                Some(Place::Group(..)) => {
                     println!("group closed");
                     Ok(())
                 }
                 None => Err(Error::Invalid("no chat is open")),
             },
             _ => Err(Error::Invalid("unknown command; type /help")),
+        }
+    }
+
+    async fn call_command(&mut self, command: &str, words: &[&str]) -> Result<()> {
+        if command == "voice" {
+            return self.calls.command(words).await;
+        }
+        let (client, _) = self.client.as_ref().ok_or(Error::Invalid("sign in first; /help shows the commands"))?;
+        match (command, words) {
+            ("call", ["stats"]) => self.calls.command(words).await,
+            ("call", []) => {
+                let names = match &self.room {
+                    Some(Place::Person(name)) => vec![name.clone()],
+                    Some(Place::Group(_, members)) if members.is_empty() => {
+                        return Err(Error::Invalid("nobody else in this group is online"));
+                    }
+                    Some(Place::Group(_, members)) => members.clone(),
+                    None => return Err(Error::Invalid("open a room before calling")),
+                };
+                self.calls.ask(client, &names).await
+            }
+            ("call", names) => {
+                self.calls.ask(client, &names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>()).await
+            }
+            ("acceptcall", [name]) => self.calls.accept(client, name).await,
+            ("declinecall", [name]) => self.calls.decline(client, name).await,
+            ("hangup", []) => self.calls.hang_up(client, None).await,
+            ("hangup", [name]) => self.calls.hang_up(client, Some(name)).await,
+            _ => {
+                Err(Error::Invalid("use: /call [name ...] | /acceptcall <name> | /declinecall <name> | /hangup [name]"))
+            }
         }
     }
 
@@ -300,6 +371,7 @@ impl App {
             ClientEvent::RoomClosed { peer } => {
                 println!("{peer} disconnected");
                 self.shares.peer_left(&peer).await;
+                self.calls.peer_left(&peer).await;
                 self.room
                     .take_if(|room| matches!(room, Place::Person(name) if name.to_lowercase() == peer.to_lowercase()));
             }
@@ -317,9 +389,20 @@ impl App {
                         self.shares.signal(client, &peer, signal).await;
                     }
                 }
-                RoomEvent::Typing | RoomEvent::GroupMessage { .. } => {}
+                RoomEvent::Voice(signal) => {
+                    if let Some((client, _)) = &self.client {
+                        self.calls.signal(client, &peer, signal).await;
+                    }
+                }
+                RoomEvent::Audio(_) | RoomEvent::Typing | RoomEvent::GroupMessage { .. } => {}
             },
             ClientEvent::Groups(groups) => {
+                let me = self.client.as_ref().map(|(client, _)| client.name().to_lowercase()).unwrap_or_default();
+                if let Some(Place::Group(name, online)) = &mut self.room
+                    && let Some(group) = groups.iter().find(|group| group.name.to_lowercase() == name.to_lowercase())
+                {
+                    *online = online_members(group, &me);
+                }
                 // The list also comes after every change somebody makes.
                 if std::mem::take(&mut self.show_groups) {
                     println!("GROUPS");
@@ -334,8 +417,9 @@ impl App {
             }
             ClientEvent::GroupLeft { group, kicked } => {
                 println!("{} {}", if kicked { "you were removed from group" } else { "left group" }, printable(&group));
-                self.room
-                    .take_if(|room| matches!(room, Place::Group(name) if name.to_lowercase() == group.to_lowercase()));
+                self.room.take_if(
+                    |room| matches!(room, Place::Group(name, _) if name.to_lowercase() == group.to_lowercase()),
+                );
             }
             ClientEvent::GroupOpen { group, history } => {
                 for member in &group.members {
@@ -346,7 +430,9 @@ impl App {
                     println!("{}", render(record));
                 }
                 println!("group open: {} (type normally; /exit closes it)", printable(&group.name));
-                self.room = Some(Place::Group(group.name));
+                let me = self.client.as_ref().map(|(client, _)| client.name().to_lowercase()).unwrap_or_default();
+                let others = online_members(&group, &me);
+                self.room = Some(Place::Group(group.name, others));
             }
             ClientEvent::GroupMessage { group, from, text } => {
                 println!("[{}] {from} > {}", printable(&group), printable(&text));
@@ -354,6 +440,12 @@ impl App {
             ClientEvent::Notice(text) => println!("{}", printable(&text)),
         }
     }
+}
+
+/// Everyone of the group we could call now.
+fn online_members(group: &Group, me: &str) -> Vec<String> {
+    let others = group.members.iter().filter(|member| member.online).map(|member| member.identity.name());
+    others.filter(|name| name.to_lowercase() != me).map(str::to_owned).collect()
 }
 
 fn render(record: &Record) -> String {

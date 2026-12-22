@@ -5,9 +5,10 @@ use crate::frame::Frame;
 use crate::session::{Kind, Opened, Session};
 use crate::share::ShareSignal;
 use crate::store::{History, Record};
+use crate::voice::VoiceSignal;
 use crate::{MAX_MESSAGE_CHARS, Result, new_id, valid_id};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum RoomEvent {
     Message {
         id: String,
@@ -38,6 +39,10 @@ pub enum RoomEvent {
     },
     /// About a screen or camera share.
     Share(ShareSignal),
+    /// About a voice call.
+    Voice(VoiceSignal),
+    /// The voice of a call, for `wire-voice`.
+    Audio(Vec<u8>),
     /// The peer tried something this client cannot do yet; it was declined.
     Declined(&'static str),
 }
@@ -86,6 +91,19 @@ impl Room {
         self.session.seal_json(Kind::Control, control)
     }
 
+    pub fn voice_frame(&mut self, signal: &VoiceSignal) -> Result<Vec<u8>> {
+        self.session.seal_json(Kind::Voice, &signal.to_frame())
+    }
+
+    /// `datagram` when it goes through the voice channel.
+    pub fn audio_frame(&mut self, sound: &[u8], datagram: bool) -> Result<Vec<u8>> {
+        if datagram { self.session.seal_datagram(Kind::Audio, sound) } else { self.session.seal(Kind::Audio, sound) }
+    }
+
+    pub fn receive_datagram(&mut self, data: &[u8]) -> Result<Vec<u8>> {
+        self.session.open_datagram(data)
+    }
+
     /// An error means the frame was dropped (or the history could not be saved); the room stays usable.
     pub fn receive(&mut self, frame: &Frame) -> Result<Received> {
         let opened = self.session.open(frame)?;
@@ -95,9 +113,10 @@ impl Room {
             Kind::Image if opened.json()?["kind"] == "offer" => {
                 self.decline(Kind::Image, "decline", &opened.json()?["id"], "image")
             }
-            Kind::Voice if opened.json()?["kind"] == "offer" => {
-                self.decline(Kind::Voice, "end", &Value::Null, "voice call")
+            Kind::Voice => {
+                Ok(Received { event: VoiceSignal::read(&opened.json()?).map(RoomEvent::Voice), reply: None })
             }
+            Kind::Audio => Ok(Received { event: Some(RoomEvent::Audio(opened.plain)), reply: None }),
             _ => Ok(Received::default()),
         }
     }
@@ -195,7 +214,6 @@ impl Room {
     fn decline(&mut self, channel: Kind, kind: &str, id: &Value, what: &'static str) -> Result<Received> {
         let answer = match id.as_str() {
             Some(id) if valid_id(id) => json!({"kind": kind, "id": id}),
-            _ if channel == Kind::Voice => json!({"kind": kind}),
             _ => return Ok(Received::default()),
         };
         let reply = self.session.seal_json(channel, &answer)?;
@@ -306,7 +324,6 @@ mod tests {
                 json!({"kind": "webrtc_decline", "id": id}),
             ),
             (Kind::Image, json!({"kind": "offer", "id": id}), json!({"kind": "decline", "id": id})),
-            (Kind::Voice, json!({"kind": "offer", "codecs": ["opus"]}), json!({"kind": "end"})),
         ] {
             let wire = a.session.seal_json(channel, &offer).unwrap();
             let received = deliver(&mut b, &wire);
