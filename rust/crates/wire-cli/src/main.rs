@@ -45,8 +45,9 @@ login <name>                           sign in
 /camera accept|decline <code>          answer someone else's camera
 /camera leave                          stop watching it
 /send <path>                           send a file, an image or a folder
-/file accept | decline | resume <code>
-/image accept | decline <code>
+/file accept|decline|resume <code>
+/image accept|decline <code>
+/preview <video>                       play its first five seconds
 /call [name ...]                       call the person or group in the chat, or add people
 /acceptcall | /declinecall <name>      answer a call
 /hangup [name]                         end the call, or drop one person from it
@@ -241,6 +242,9 @@ impl App {
         let words = (words.next().unwrap_or_default(), words.next(), words.next());
         match words {
             ("help", ..) => println!("{HELP}"),
+            ("preview", ..) => {
+                files::preview_video(line.trim_start_matches('/').strip_prefix("preview").unwrap_or_default())?
+            }
             ("codec", word, None) => share::codec_command(word)?,
             ("signup", Some(name), None) => self.signup(name).await?,
             ("login", Some(name), None) => self.login(name).await?,

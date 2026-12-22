@@ -290,6 +290,10 @@ impl Room {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use sha2::{Digest, Sha256};
+
     use super::*;
     use crate::crypto::Vault;
     use crate::frame::Decoder;
@@ -323,6 +327,12 @@ mod tests {
         let mut decoder = Decoder::default();
         decoder.push(wire);
         to.receive(&decoder.next().unwrap().unwrap()).unwrap()
+    }
+
+    fn frame_of(wire: &[u8]) -> Frame {
+        let mut decoder = Decoder::default();
+        decoder.push(wire);
+        decoder.next().unwrap().unwrap()
     }
 
     #[test]
@@ -389,5 +399,59 @@ mod tests {
         decoder.push(&received.reply.unwrap());
         let answer = a.session.open(&decoder.next().unwrap().unwrap()).unwrap().json().unwrap();
         assert_eq!(answer, json!({"kind": "webrtc_decline", "id": id}));
+    }
+
+    /// Everything a client that was changed on purpose can say about a file.
+    #[test]
+    fn a_hostile_sender_writes_nowhere_else() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut a, mut b) = rooms(folder.path());
+        let files = folder.path().join("downloads/bob/Files");
+        fs::create_dir_all(&files).unwrap();
+        fs::write(files.join("mine.txt"), "mine").unwrap();
+        std::os::unix::fs::symlink(folder.path().join("outside"), files.join("link.txt")).unwrap();
+        let hash = hex::encode(Sha256::digest(b"evil"));
+        let names = [
+            "../../../up.txt",
+            "/tmp/wire-rs-evil",
+            "..",
+            ".",
+            "/",
+            "mine.txt",
+            "link.txt",
+            "NUL",
+            "a/../../b",
+            "x\0y",
+            "~/.ssh/id",
+            "-rf",
+        ];
+        for (number, name) in names.iter().enumerate() {
+            let id = format!("{number:032x}");
+            let offer = json!({"kind": "file_offer", "offer": {"id": id, "name": name, "size": 4, "sha256": hash}});
+            assert!(deliver(&mut b, &a.session.seal_json(Kind::Control, &offer).unwrap()).event.is_some(), "{name:?}");
+            b.transfer(TransferOrder::Answer { code: id.clone(), what: What::File, accept: true }).unwrap();
+            let start = json!({"kind": "start", "id": id, "name": name, "size": 4, "sha256": hash, "offset": 0});
+            deliver(&mut b, &a.session.seal_json(Kind::File, &start).unwrap());
+            deliver(&mut b, &a.session.seal_file_chunk(&id, 0, b"evil").unwrap());
+            let end = a.session.seal_json(Kind::File, &json!({"kind": "end", "id": id, "size": 4})).unwrap();
+            let Some(RoomEvent::Transfer(TransferEvent::Received { path, .. })) = deliver(&mut b, &end).event else {
+                panic!("{name:?}")
+            };
+            assert_eq!(path.parent(), Some(&*files), "{name:?}");
+            assert!(!path.file_name().unwrap().to_string_lossy().starts_with('.'), "{path:?}");
+            assert_eq!(fs::read(&path).unwrap(), b"evil");
+        }
+        assert_eq!(fs::read(files.join("mine.txt")).unwrap(), b"mine");
+        assert!(!folder.path().join("outside").exists());
+        assert_eq!(fs::read_dir(&files).unwrap().count(), names.len() + 2);
+        // Frames that make no sense are ignored, and the room goes on.
+        for frame in
+            [json!(null), json!([]), json!({"kind": 5}), json!({"kind": "chunk", "id": {}}), json!({"kind": "end"})]
+        {
+            let _ = b.receive(&frame_of(&a.session.seal_json(Kind::File, &frame).unwrap()));
+            let _ = b.receive(&frame_of(&a.session.seal_json(Kind::Image, &frame).unwrap()));
+        }
+        let (_, hello) = a.send("still here", None).unwrap();
+        assert!(deliver(&mut b, &hello).event.is_some());
     }
 }

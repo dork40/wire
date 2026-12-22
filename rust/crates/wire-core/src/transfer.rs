@@ -22,7 +22,7 @@ const IMAGES: [&str; 6] = ["png", "jpg", "jpeg", "gif", "bmp", "webp"];
 /// Offers of one person that wait for an answer. More are declined.
 const MOST_OFFERS: usize = 32;
 const MOST_CONTENTS: usize = 50;
-const REPORT_EVERY: Duration = Duration::from_secs(3);
+const REPORT_EVERY: Duration = Duration::from_secs(1);
 /// Bytes. File systems allow 255, and " (2)" and ".part" have to fit as well.
 const LONGEST_NAME: usize = 180;
 
@@ -42,10 +42,12 @@ pub enum TransferEvent {
         contents: Vec<String>,
     },
     Declined {
+        what: What,
         name: String,
     },
     /// They have it, complete and checked. Images are not confirmed: they are only sent.
     Sent {
+        what: What,
         name: String,
     },
     Received {
@@ -65,6 +67,7 @@ pub enum TransferEvent {
         name: String,
     },
     Failed {
+        what: What,
         name: String,
         why: String,
     },
@@ -141,6 +144,10 @@ impl Prepared {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub fn what(&self) -> What {
+        self.what
     }
 }
 
@@ -358,7 +365,7 @@ impl Transfers {
                 let name = upload.prepared.name.clone();
                 self.drop_upload(&id);
                 let end = TransferFrame::Json(Kind::Image, json!({"kind": "end", "id": id}));
-                (Some(TransferEvent::Sent { name }), Some(end))
+                (Some(TransferEvent::Sent { what, name }), Some(end))
             }
             Ok((_, None)) => {
                 // Kept until they say that it is complete, or ask for the rest.
@@ -367,7 +374,7 @@ impl Transfers {
                 (None, Some(TransferFrame::Json(Kind::File, end)))
             }
             Err(error) => {
-                let event = TransferEvent::Failed { name: upload.prepared.name.clone(), why: error.to_string() };
+                let event = TransferEvent::Failed { what, name: upload.prepared.name.clone(), why: error.to_string() };
                 self.drop_upload(&id);
                 let abort = if what == What::Image { "image_abort" } else { "file_relay_abort" };
                 (Some(event), Some(control(abort, &id)))
@@ -399,7 +406,8 @@ impl Transfers {
             "file_relay_decline" => self.declined(id, What::File),
             "file_relay_complete" => {
                 let name = self.uploads.get(id).filter(|upload| upload.sent == upload.prepared.size);
-                let event = name.map(|upload| TransferEvent::Sent { name: upload.prepared.name.clone() });
+                let event =
+                    name.map(|upload| TransferEvent::Sent { what: What::File, name: upload.prepared.name.clone() });
                 if event.is_some() {
                     self.drop_upload(id);
                 }
@@ -436,7 +444,7 @@ impl Transfers {
                         let done = (what == What::File).then(|| control("file_relay_complete", id));
                         (Some(TransferEvent::Received { what, path }), done)
                     }
-                    Err((name, error)) => (Some(TransferEvent::Failed { name, why: error.to_string() }), None),
+                    Err((name, error)) => (Some(TransferEvent::Failed { what, name, why: error.to_string() }), None),
                 }
             }
             Err(error) => (self.fail(id, &error.to_string()), None),
@@ -490,7 +498,7 @@ impl Transfers {
             Ok(())
         };
         if let Err(error) = begin(upload) {
-            let event = TransferEvent::Failed { name: upload.prepared.name.clone(), why: error.to_string() };
+            let event = TransferEvent::Failed { what, name: upload.prepared.name.clone(), why: error.to_string() };
             self.drop_upload(id);
             return (Some(event), Some(control("file_relay_abort", id)));
         }
@@ -506,7 +514,7 @@ impl Transfers {
 
     fn declined(&mut self, id: &str, what: What) -> Outcome {
         let upload = self.uploads.get(id).filter(|upload| upload.prepared.what == what);
-        let event = upload.map(|upload| TransferEvent::Declined { name: upload.prepared.name.clone() });
+        let event = upload.map(|upload| TransferEvent::Declined { what, name: upload.prepared.name.clone() });
         if event.is_some() {
             self.drop_upload(id);
         }
@@ -517,7 +525,7 @@ impl Transfers {
         let download = self.incoming.remove(id)?;
         let name = safe_name(&download.offer.name);
         let _ = fs::remove_file(&download.part);
-        Some(TransferEvent::Failed { name, why: why.to_owned() })
+        Some(TransferEvent::Failed { what: download.offer.what, name, why: why.to_owned() })
     }
 
     /// The connection is gone. Files can go on later, images are small enough to start again.

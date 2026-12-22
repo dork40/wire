@@ -199,7 +199,17 @@ impl Client {
         }
     }
 
+    pub fn wait_long(&mut self, needle: &str, seconds: u64) {
+        if let Err(problem) = self.wait_for(needle, Duration::from_secs(seconds)) {
+            panic!("{problem}");
+        }
+    }
+
     pub fn try_wait(&mut self, needle: &str) -> Result<(), String> {
+        self.wait_for(needle, Duration::from_secs(75))
+    }
+
+    fn wait_for(&mut self, needle: &str, limit: Duration) -> Result<(), String> {
         let start = Instant::now();
         loop {
             let all = self.output.lock().unwrap().clone();
@@ -207,7 +217,7 @@ impl Client {
                 self.seen += at + needle.len();
                 return Ok(());
             }
-            if start.elapsed() > Duration::from_secs(75) {
+            if start.elapsed() > limit {
                 return Err(format!("{}: no {needle:?} in:\n{all}", self.name));
             }
             sleep(Duration::from_millis(30));
