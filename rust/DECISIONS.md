@@ -365,3 +365,23 @@ problem in 374 crates. Found and fixed, each with a test unless it says otherwis
 
 Known and left as they are, because the protocol would have to change: PROTOCOL.md, section 11. Not reviewed: str0m, OpenH264 and FFmpeg
 themselves, the Windows code. The third-party picture decoders were not fuzzed.
+
+## 15. Two cores and no video engine, next to Python (2026-12-22)
+
+Laptop in its quiet power profile, two cores for each side, made-up pictures, no windows, 5 ms delay, 20 to 25 s
+(`bench-share/rust/weak.sh`, `startup.py`). The two do not send the same thing, so this shows what a user gets, not which encoder is faster.
+
+| | Rust | Python |
+|---|---|---|
+| start until `/help` is answered (two threads of one core) | 2 ms | 710 ms |
+| memory then | 7 MB | 129 MB |
+| share, chosen by itself / asked for | 540p30 | 1080p60 |
+| pictures per second at the viewer | 29.8, 29.8 | 55.4, 50.0 |
+| longest gap | 57, 57 ms | 613, 838 ms |
+| processor time of the sender | half a core | one and a half cores |
+| memory of the sender | 59 MB | not measured |
+
+- Rust stayed at 540p30 because one picture took 16 to 17 ms here: a laptop that saves power keeps its clock low while little is
+  done. In a measurement of the encoder alone, always busy, the same work took 7 ms, and 720p 12 ms. Deciding by the time used is careful, and
+  leaves quality unused on such a computer. Not changed: the clock of an old computer cannot be tried here.
+- Old hardware itself was not tried, only qemu's `qemu64` and `core2duo` (section 12).
