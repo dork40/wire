@@ -40,6 +40,7 @@ login <name>                           sign in
 /camera off                            switch it off
 /camera accept|decline <code>          answer someone else's camera
 /camera leave                          stop watching it
+/codec                                 the video codec for computers without a video engine
 /quit                                  leave Wire
 Inside a room, everything without / is sent as a message.";
 
@@ -99,6 +100,7 @@ enum Place {
 #[tokio::main]
 async fn main() {
     println!("wire-rs {}\ntype /help", env!("CARGO_PKG_VERSION"));
+    share::use_codec_setting();
     let (shares, news) = Shares::new();
     let mut app = App { lines: Lines::new(), client: None, room: None, show_groups: false, shares, news };
     while let Some(input) = app.next().await {
@@ -172,6 +174,7 @@ impl App {
         let words = (words.next().unwrap_or_default(), words.next(), words.next());
         match words {
             ("help", ..) => println!("{HELP}"),
+            ("codec", word, None) => share::codec_command(word)?,
             ("signup", Some(name), None) => self.signup(name).await?,
             ("login", Some(name), None) => self.login(name).await?,
             _ => self.online_command(words).await?,

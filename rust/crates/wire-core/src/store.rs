@@ -71,6 +71,10 @@ impl DataDir {
         write_private(&self.0.join("wire-rs.json"), &serde_json::to_vec_pretty(&all)?)
     }
 
+    pub fn codec_folder(&self) -> PathBuf {
+        self.0.join("codec")
+    }
+
     /// Trust on first use for the directory's Ed25519 key.
     pub fn pin_directory(&self, host: &str, port: u16, key: &Key) -> Result<()> {
         let mut pins: BTreeMap<String, String> = self.read_json("directory-keys.json")?.unwrap_or_default();
@@ -127,11 +131,13 @@ fn decrypt<T: serde::de::DeserializeOwned>(vault: &Vault, token: &str) -> Option
 pub struct Local {
     /// Whether the system draws a line around what is being shared.
     pub share_outline: bool,
+    /// Whether Cisco's OpenH264 may be fetched and used where there is no video engine.
+    pub cisco_codec: bool,
 }
 
 impl Default for Local {
     fn default() -> Local {
-        Local { share_outline: true }
+        Local { share_outline: true, cisco_codec: true }
     }
 }
 
@@ -317,7 +323,7 @@ mod tests {
         let data = DataDir::new(folder.path());
         assert!(data.local().unwrap().share_outline, "on unless switched off");
         fs::write(folder.path().join("wire-rs.json"), r#"{"later": 5}"#).unwrap();
-        data.save_local(&Local { share_outline: false }).unwrap();
+        data.save_local(&Local { share_outline: false, ..Local::default() }).unwrap();
         assert!(!data.local().unwrap().share_outline);
         assert!(fs::read_to_string(folder.path().join("wire-rs.json")).unwrap().contains("later"));
         assert!(!folder.path().join("settings.json").exists());

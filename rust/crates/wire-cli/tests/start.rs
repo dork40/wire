@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 use std::process::Command;
 
-const EVERYWHERE: [&str; 6] = ["linux-vdso", "ld-linux", "libc.so", "libm.so", "libgcc_s.so", "libstdc++.so"];
+const EVERYWHERE: [&str; 5] = ["linux-vdso", "ld-linux", "libc.so", "libm.so", "libgcc_s.so"];
 
 #[test]
 fn needs_only_libraries_that_every_system_has() {

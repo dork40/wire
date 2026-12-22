@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 use wire_core::share::{ShareKind, ShareOffer, ShareSignal};
 use wire_core::store::{DataDir, Local};
 use wire_core::{Error, Result, new_id, printable};
+use wire_media::codec;
 use wire_media::desktop::{self, CAMERA_SIZE, Camera, Target, Targets};
 use wire_media::quality::Wish;
 use wire_media::session::{self, Event, Events, OpenSource, OpenViewer, Report, Running};
@@ -278,7 +279,8 @@ impl Shares {
         // Windows may ask the user first.
         let done = tokio::task::spawn_blocking(move || desktop::set_outline(on)).await;
         done.map_err(|_| Error::Invalid("internal error"))?.map_err(Error::Media)?;
-        DataDir::new(DataDir::default_path()?).save_local(&Local { share_outline: on })?;
+        let data = DataDir::new(DataDir::default_path()?);
+        data.save_local(&Local { share_outline: on, ..data.local()? })?;
         println!("{}", outline_status());
         Ok(())
     }
@@ -592,6 +594,42 @@ impl Shares {
             }
         }
     }
+}
+
+/// Before anything is shared: where the codec for the CPU is, and whether it may be used.
+pub fn use_codec_setting() {
+    if let Ok(data) = DataDir::default_path().map(DataDir::new) {
+        // An unreadable file does not switch anything on.
+        codec::configure(data.codec_folder(), data.local().is_ok_and(|local| local.cisco_codec));
+    }
+}
+
+/// `/codec`. Cisco's conditions: the user can switch it, and reads whose it is here.
+pub fn codec_command(word: Option<&str>) -> Result<()> {
+    let data = DataDir::new(DataDir::default_path()?);
+    match word {
+        None => {}
+        Some("on" | "off") => {
+            data.save_local(&Local { cisco_codec: word == Some("on"), ..data.local()? })?;
+            use_codec_setting();
+        }
+        Some("licence" | "license") => {
+            println!("{}", codec::LICENCE);
+            return Ok(());
+        }
+        Some(_) => return Err(invalid("use: /codec | /codec on|off | /codec licence")),
+    }
+    println!("{}", codec::NOTICE);
+    println!(
+        "It is used where the graphics card cannot do the video work, and is fetched from Cisco when needed first."
+    );
+    let state = match (data.local()?.cisco_codec, codec::present()) {
+        (false, _) => "off: without a video engine you cannot share or watch",
+        (true, true) => "on, already on this computer",
+        (true, false) => "on, not needed so far",
+    };
+    println!("codec: {state}. /codec on|off switches it for new shares, /codec licence shows its licence");
+    Ok(())
 }
 
 fn outline_status() -> &'static str {

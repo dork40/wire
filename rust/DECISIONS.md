@@ -213,16 +213,23 @@ delay each way, everything on one laptop, 15 to 20 s per run.
 
 ## 9. H.264 on the CPU: OpenH264 (2026-12-21)
 
-| | OpenH264 (crate `openh264` 0.9, built from source) | x264 |
+| | OpenH264 (crate `openh264` 0.9) | x264 |
 |---|---|---|
 | Licence | BSD-2-Clause, library and Rust wrapper; fits Wire's MIT licence | GPL-2.0-or-later: a program shipped with it has to be GPL as a whole |
-| Needs | a C++ compiler, and `nasm` for speed, only when building | |
+| Needs | a download of about 0.6 MB at first use | |
 | Works on Windows too | yes, the same code | |
 
-**OpenH264**, for encoding and decoding. Its licence text has to be shipped with the program. **Patents are a separate
-question:** H.264 is licensed through a patent pool. Cisco pays only for the binary it distributes itself, not for builds
-from source. This is no different from the x264 and FFmpeg builds the Python client uses today, but it is dorki's decision whether to
-load Cisco's binary instead (the crate can do that with its `libloading` feature).
+**OpenH264**, for encoding and decoding. **wire uses Cisco's own prebuilt file (2.7.0), not a build of ours** (decided by dorki,
+2026-12-21): H.264 is licensed through a patent pool, and Cisco pays only for the binary people download from Cisco.
+
+- Fetched from `ciscobinary.openh264.org` when the CPU has to do video work for the first time, kept in `codec/` in the data
+  folder, and loaded only when its SHA-256 is one of those built into the crate. The sum is checked at every start of the codec, so
+  plain HTTP is enough. A wrong file is deleted and never loaded.
+- Cisco's conditions, all from its `BINARY_LICENSE.txt`: the file is not part of our packages; the user can switch it (`/codec
+  on|off`); the notice "OpenH264 Video Codec provided by Cisco Systems, Inc." stands there; the licence is shown by `/codec licence`.
+- **The licence covers personal use and use without pay only**, and Cisco promises nothing about other patent holders.
+- No connection, codec switched off, or a computer Cisco has no file for: a plain message, chat, files and hardware video go on.
+- Same speed as our own build, and no C++ compiler, `nasm` or `libstdc++` needed any more.
 
 Measured on two cores of the Ryzen 7735HS, scaling and colour conversion included:
 
@@ -263,7 +270,7 @@ the colours of a real picture are therefore not checked.** The colour conversion
 ## 11. Windows, first steps (2026-12-21)
 
 - The whole workspace builds on Windows 10.0.26300 with Rust 1.100 and Visual Studio Build Tools. On Windows it needs
-  no FFmpeg. `nasm` is needed for a fast OpenH264.
+  no FFmpeg.
 - **Capture: `windows-capture` 2 (MIT)**, a wrapper around Windows Graphics Capture, so there is no `unsafe` of our own for it. Monitor
   or one window; a new window size is followed without a new capture. Windows draws its coloured border around what is shared.
 - Encoding is on the CPU for now. **Missing on Windows:** the video engine (Media Foundation or NVENC), a viewer window, the camera.

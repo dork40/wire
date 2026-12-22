@@ -1,5 +1,6 @@
 //! Screen, window and camera sharing: capture, encode, send, receive, show.
 pub mod clock;
+pub mod codec;
 pub mod desktop;
 #[cfg(target_os = "linux")]
 pub mod linux;

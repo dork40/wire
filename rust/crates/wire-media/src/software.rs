@@ -1,12 +1,13 @@
 //! H.264 on the CPU, for computers without a usable video engine (DECISIONS.md, section 9). OpenH264 does the
 //! coding and looks at the CPU's abilities itself. The colour conversion here is plain Rust for any x86-64.
-use openh264::decoder::Decoder;
+use openh264::Timestamp;
+use openh264::decoder::{Decoder, DecoderConfig};
 use openh264::encoder::{
     BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, Profile, RateControlMode, UsageType, VuiConfig,
 };
 use openh264::formats::{YUVSlices, YUVSource};
-use openh264::{OpenH264API, Timestamp};
 
+use crate::codec;
 use crate::video::{Encoded, Result, Settings};
 
 fn text(error: impl std::fmt::Display) -> String {
@@ -136,7 +137,7 @@ impl SoftEncoder {
             .background_detection(false)
             .num_threads(1)
             .vui(VuiConfig::bt709());
-        let encoder = Encoder::with_api_config(OpenH264API::from_source(), config).map_err(text)?;
+        let encoder = Encoder::with_api_config(codec::api()?, config).map_err(text)?;
         Ok(SoftEncoder { encoder, planes: Planes::new(settings.width as usize & !1, settings.height as usize & !1) })
     }
 
@@ -175,7 +176,7 @@ pub struct Decoded {
 
 impl SoftDecoder {
     pub fn new() -> Result<SoftDecoder> {
-        Ok(SoftDecoder(Decoder::new().map_err(text)?))
+        Ok(SoftDecoder(Decoder::with_api_config(codec::api()?, DecoderConfig::new()).map_err(text)?))
     }
 
     /// `None` when the decoder needs more data first. `reuse` is an old picture whose memory may be taken.
