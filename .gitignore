@@ -8,5 +8,6 @@ wire-server-data/
 transfer-temp/
 __pycache__/
 *.pyc
+*.egg-info/
 *.zip
 *.spec
