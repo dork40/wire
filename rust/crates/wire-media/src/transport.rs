@@ -269,7 +269,14 @@ impl Driver {
             let mut deadline = loop {
                 match self.next().await? {
                     Err(deadline) => break deadline,
-                    Ok(Event::MediaAdded(added)) => video = Some(added.mid),
+                    Ok(Event::MediaAdded(added)) => {
+                        video = Some(added.mid);
+                        // Without a separate stream for repeats (RTX) str0m does not ask for any. The Python
+                        // client offers none, but repeats packets in the main stream.
+                        if let Some(stream) = self.rtc.direct_api().stream_rx_by_mid(added.mid, None) {
+                            stream.suppress_nack(false);
+                        }
+                    }
                     Ok(Event::MediaData(data)) => {
                         let keyframe = data.is_keyframe();
                         waiting = !keyframe && (waiting || !data.contiguous);

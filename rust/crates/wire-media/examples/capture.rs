@@ -111,6 +111,8 @@ fn capture(kind: &str, name: &str, fps: u32, seconds: u32, stamps: bool) -> Resu
 
     let interval = 1_000_000 / i64::from(fps);
     let (started, cpu) = (now_us(), cpu_us());
+    // Python's viewer leaves a margin on scaled screens: WIRE_STAMP_WIDTH is the width of the picture in it.
+    let stamp_width = std::env::var("WIRE_STAMP_WIDTH").ok().map(|width| width.parse::<usize>().expect("a number"));
     let mut decoder = Decoder::new(&gpu)?;
     let mut report = Report::default();
     let (mut index, mut due) = (0, started);
@@ -132,7 +134,7 @@ fn capture(kind: &str, name: &str, fps: u32, seconds: u32, stamps: bool) -> Resu
         report.add(shown, encode_started, &picture);
         if stamps && let Some(decoded) = decoder.decode(&picture.data)? {
             let (brightness, stride) = decoded.brightness(stamp::ROWS)?;
-            report.stamps.extend(stamp::read(&brightness, stride, decoded.size().0 as usize));
+            report.stamps.extend(stamp::read(&brightness, stride, stamp_width.unwrap_or(decoded.size().0 as usize)));
         }
         if early > 0 {
             std::thread::sleep(Duration::from_micros((due - now_us()).max(0) as u64));

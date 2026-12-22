@@ -106,8 +106,9 @@ Wire has to run well on old and weak machines, so nothing may depend on a GPU ex
 
 - Release builds target baseline x86-64. Libraries that use AVX2 or AES instructions must detect them while running.
 - Encoder, decoder and viewer sit behind interfaces in `wire-media` (`video.rs`). VA-API is one implementation;
-  a software implementation is chosen by itself when no hardware encoder or decoder works, or when the GPU
-  cannot take the compositor's images. It starts low (720p30 or 540p30) and steps by measured encoding time.
+  a software implementation shall be chosen by itself when no hardware encoder or decoder works, or when the GPU
+  cannot take the compositor's images. It shall start low (720p30 or 540p30) and step by measured encoding time.
+  **Not written yet**; only the interfaces exist. Baseline release builds have not been set up or tested either.
 - Chat, files and voice never load `wire-media`'s GPU code.
 
 ## 8. Screen share transport (2026-12-21)
@@ -144,3 +145,26 @@ What made the difference, each found by measuring:
 
 Still open: more than 60 fps, a real Wi-Fi link, two shares at once, H.264 above 1080p with old viewers, and all of
 section 7 for video.
+
+### With the Python client (2026-12-21)
+
+`scripts/share_peer.py` runs the Python client's share engine against `examples/share`, 12 Mbit/s maximum, 1080p60, 5 ms
+delay each way, everything on one laptop, 15 to 20 s per run.
+
+| direction | loss | per second | longest gap | counted |
+|---|---|---|---|---|
+| Python -> Rust | 0 % | 60.0 | 36 ms | on the screen |
+| Python -> Rust | 2 % | 36.4 (repeat: 41.6, 40.2) | 1442 ms | on the screen |
+| Python -> Rust | 5 % | 17.8 (repeat: 25.5, 18.0) | 2054 ms | on the screen |
+| Rust -> Python, its window open | 0 % | 32.0 (42.3 decoded) | 67 ms | captured from its window |
+| Rust -> Python, no window | 0 % | 55.9 | 62 ms | decoded only |
+| Rust -> Python, no window | 2 % | 53.5 | 474 ms | decoded only |
+| Python -> Python, no window | 0 / 2 / 5 % | 58.3 / 55.4 / 50.5 | 505 / 541 / 1829 ms | decoded only |
+
+- **With loss, Python -> Rust is not good enough.** aiortc offers no RTX, so str0m asked for no repeats at all; now it
+  does (3.4 -> about 40 per second at 2 %). aiortc keeps only 128 packets for repeating, about 0.1 s, which may be the
+  remaining limit; not proven. Rust drops pictures until the next keyframe, aiortc may decode damaged ones, so the
+  Python -> Python row does not compare directly.
+- Showing damaged pictures instead of waiting was tried and gave no improvement, so it is not in the code.
+- With Python's window open the Rust sender itself falls to about 42 per second. Hyprland used up to 94 % of a core
+  then. Whether that is only because both ends share one laptop needs two computers.
