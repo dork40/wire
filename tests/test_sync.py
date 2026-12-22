@@ -6,6 +6,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives.asymmetric import ed25519
@@ -172,6 +173,190 @@ class EncryptedSyncTests(unittest.TestCase):
                 (server.STATE, server.USERS_FILE, server.GROUPS_FILE,
                  server.SYNC_FILE, server.BACKUPS_FILE) = original_paths
                 wire.SETTINGS_FILE = original_settings
+
+
+class FirstSyncTests(unittest.TestCase):
+    """Settings that began as defaults must not win over the account's synced copy."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.key = Fernet.generate_key()
+        self.stored = None  # the blob the directory keeps
+        for name, value in (("DATA", self.root), ("SETTINGS_FILE", self.root / "settings.json"),
+                            ("say", lambda _text="": None)):
+            patcher = mock.patch.object(wire, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def start(self):
+        app = wire.Wire()
+        app.sent = []
+        self.addCleanup(app.closing.set)
+        return app
+
+    def server_send(self, app, packet):
+        app.sent.append(packet)
+        if packet["type"] == "sync_put_settings":
+            self.stored = packet["blob"]
+
+    def sign_in(self, app):
+        app.name, app.history_key, app.server = "alice", self.key, object()
+        app.server_send = lambda packet: self.server_send(app, packet)
+
+    def fetch(self, app):
+        app.apply_sync_state({"settings": self.stored, "messages": [], "done": True})
+
+    def synced(self):
+        return json.loads(Fernet(self.key).decrypt(self.stored))
+
+    def store(self, updated=500, **changes):
+        settings = {**wire.parse_settings({}), "_sync_updated": updated, **changes}
+        payload = json.dumps({"updated": updated, "settings": settings}).encode()
+        self.stored = Fernet(self.key).encrypt(payload).decode()
+        return self.stored
+
+    def on_disk(self):
+        return json.loads(wire.SETTINGS_FILE.read_bytes())
+
+    def check_merged(self, app):
+        """notifications was changed here; everything else is the synced copy's."""
+        for settings in (app.settings, self.on_disk(), self.synced()["settings"]):
+            self.assertFalse(settings["notifications"])
+            self.assertEqual((settings["voice_mode"], settings["stream_fps"]), ("open", 1))
+        self.assertGreater(self.synced()["updated"], 500)
+        self.assertEqual(app.settings["_sync_updated"], self.synced()["updated"])
+
+    def test_change_before_signing_in_on_a_new_install(self):
+        self.store(voice_mode="open", stream_fps=1)
+        app = self.start()
+        app.set_setting("notifications", "off")
+        self.sign_in(app)
+        self.fetch(app)
+        self.check_merged(app)
+
+    def test_change_before_signing_in_with_a_damaged_file(self):
+        self.store(voice_mode="open", stream_fps=1)
+        wire.SETTINGS_FILE.write_bytes(b"\x00 half a file")
+        app = self.start()
+        app.set_setting("notifications", "off")
+        self.sign_in(app)
+        self.fetch(app)
+        self.check_merged(app)
+
+    def test_change_is_remembered_until_a_later_start(self):
+        self.store(voice_mode="open", stream_fps=1)
+        self.start().set_setting("notifications", "off")
+        app = self.start()
+        self.assertFalse(app.settings["notifications"])
+        self.sign_in(app)
+        self.fetch(app)
+        self.check_merged(app)
+
+    def test_change_between_signing_in_and_the_synced_copy_arriving(self):
+        before = self.store(voice_mode="open", stream_fps=1)
+        app = self.start()
+        self.sign_in(app)
+        app.set_setting("notifications", "off")
+        self.assertEqual(self.stored, before)  # not replaced by defaults
+        self.fetch(app)
+        self.check_merged(app)
+
+    def test_choosing_the_default_value_is_a_change_too(self):
+        self.store(voice_mode="open", notifications=False)
+        app = self.start()
+        app.set_voice_mode("ptt")
+        self.sign_in(app)
+        self.fetch(app)
+        self.assertEqual(self.synced()["settings"]["voice_mode"], "ptt")
+        self.assertFalse(app.settings["notifications"])
+
+    def test_change_in_the_menu(self):
+        self.store(voice_mode="open", stream_fps=1)
+        app = self.start()
+        app.voice_devices, app.share_windows, app.monitor_count = lambda _direction: [], lambda: [], lambda: 1
+        with mock.patch.object(wire, "read_menu_key", side_effect=["right", "escape"]), mock.patch("builtins.print"):
+            app.settings_menu()
+        self.sign_in(app)
+        self.fetch(app)
+        self.check_merged(app)
+
+    def test_push_to_talk_key_and_volumes(self):
+        self.store(voice_mode="open", stream_fps=1, voice_volumes={"carol": 30, "bob": 10})
+        app = self.start()
+        app.voice_command("ptt f9", None)
+        app.voice_command("volume bob 50", None)
+        self.sign_in(app)
+        self.fetch(app)
+        settings = self.synced()["settings"]
+        self.assertEqual((settings["voice_ptt_key"], settings["voice_mode"], settings["stream_fps"]), ("f9", "ptt", 1))
+        self.assertEqual(settings["voice_volumes"], {"carol": 30, "bob": 50})
+
+    def test_nothing_changed_takes_the_synced_copy_and_sends_nothing(self):
+        before = self.store(do_not_disturb=True)
+        app = self.start()
+        self.sign_in(app)
+        self.fetch(app)
+        self.assertEqual(self.stored, before)
+        self.assertTrue(app.settings["do_not_disturb"])
+        self.assertEqual(app.settings["_sync_updated"], 500)
+        # Signing in told the directory the default; it needs the real choice.
+        self.assertEqual(app.sent, [{"type": "preferences", "dnd": True, "allow_group_invites": True}])
+
+    def test_this_machines_devices_stay_and_are_not_a_reason_to_send(self):
+        before = self.store(voice_mode="open", voice_input=7, voice_input_name="Other mic")
+        app = self.start()
+        sound = mock.Mock()
+        sound.query_devices.return_value = {"name": "My mic", "max_input_channels": 1}
+        with mock.patch.object(wire, "_sd", return_value=sound):
+            app.set_voice_device("input", "3")
+        self.sign_in(app)
+        self.fetch(app)
+        self.assertEqual((app.settings["voice_input"], app.settings["voice_input_name"]), (3, "My mic"))
+        self.assertEqual(app.settings["voice_mode"], "open")
+        self.assertEqual(self.stored, before)
+
+    def test_new_account_without_a_synced_copy_sends_its_settings(self):
+        app = self.start()
+        app.set_setting("notifications", "off")
+        self.sign_in(app)
+        self.fetch(app)
+        self.assertFalse(self.synced()["settings"]["notifications"])
+        self.assertNotIn("_sync_changed", self.synced()["settings"])
+        self.assertNotIn("_sync_changed", self.on_disk())
+        app.set_voice_mode("open")  # from now on every change goes out at once
+        self.assertEqual(self.synced()["settings"]["voice_mode"], "open")
+
+    def test_unreadable_synced_copy_is_not_replaced_by_defaults(self):
+        app = self.start()
+        app.set_setting("notifications", "off")
+        self.sign_in(app)
+        for blob in (Fernet(Fernet.generate_key()).encrypt(b"{}").decode(), self.store(stream_fps="fast")):
+            self.stored = blob
+            self.fetch(app)
+            app.set_voice_mode("open")
+            self.assertEqual(self.stored, blob)
+            self.assertFalse(app.settings["notifications"])
+
+    def test_synced_copy_from_a_clock_that_runs_ahead(self):
+        ahead = wire.time.time_ns() + 10 ** 15
+        self.store(ahead, voice_mode="open", stream_fps=1)
+        app = self.start()
+        app.set_setting("notifications", "off")
+        self.sign_in(app)
+        self.fetch(app)
+        self.check_merged(app)
+        self.assertGreater(self.synced()["updated"], ahead)
+        merged = self.synced()["updated"]
+        app.set_voice_mode("ptt")
+        self.assertGreater(self.synced()["updated"], merged)
+
+    def test_saved_list_of_changes_can_be_nonsense(self):
+        for value in (5, "notifications", [["x"], {}, "unknown", "_sync_updated"], None):
+            settings = wire.parse_settings({"notifications": False, "_sync_changed": value})
+            self.assertFalse(settings["notifications"])
+            self.assertNotIn("_sync_changed", settings)
 
 
 if __name__ == "__main__":

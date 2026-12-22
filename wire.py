@@ -439,9 +439,15 @@ def parse_settings(saved: object) -> dict:
     """Fill in and limit saved settings; {} gives the defaults, nonsense raises ValueError."""
     try:
         noise = saved.get("voice_noise", 2 if saved.get("voice_effects", True) else 0)
-        return {"notifications": bool(saved.get("notifications", True)), "do_not_disturb": bool(saved.get("do_not_disturb", False)), "allow_group_invites": bool(saved.get("allow_group_invites", True)), "voice_input": saved.get("voice_input"), "voice_output": saved.get("voice_output"), "voice_input_name": str(saved.get("voice_input_name") or "")[:256], "voice_output_name": str(saved.get("voice_output_name") or "")[:256], "voice_mode": saved.get("voice_mode", "ptt"), "voice_effects": bool(saved.get("voice_effects", True)), "voice_echo": bool(saved.get("voice_echo", saved.get("voice_effects", True))), "voice_noise": max(0, min(3, int(noise))), "voice_gain": bool(saved.get("voice_gain", True)), "stream_source": saved.get("stream_source", "monitor") if saved.get("stream_source", "monitor") in ("monitor", "window") else "monitor", "stream_window": str(saved.get("stream_window", ""))[:256], "stream_monitor": max(1, int(saved.get("stream_monitor", 1))), "stream_resolution": max(0, min(len(STREAM_RESOLUTIONS) - 1, int(saved.get("stream_resolution", 2)))), "stream_fps": max(0, min(len(STREAM_FPS) - 1, int(saved.get("stream_fps", 2)))), "stream_bitrate": max(0, min(len(STREAM_BITRATES) - 1, int(saved.get("stream_bitrate", 3)))), "stream_profile": saved.get("stream_profile", "auto") if saved.get("stream_profile", "auto") in STREAM_PROFILES else "auto", "stream_codec": saved.get("stream_codec", "auto"), "stream_hardware": bool(saved.get("stream_hardware", True)), "stream_system_audio": bool(saved.get("stream_system_audio", False)), "stream_latency": saved.get("stream_latency", "low"), "voice_ptt_key": str(saved.get("voice_ptt_key", "f12"))[:16], "voice_volumes": {str(k)[:64]: max(0, min(200, int(v))) for k, v in dict(saved.get("voice_volumes") or {}).items()}, "_sync_updated": max(0, int(saved.get("_sync_updated", 0)))}
+        settings = {"notifications": bool(saved.get("notifications", True)), "do_not_disturb": bool(saved.get("do_not_disturb", False)), "allow_group_invites": bool(saved.get("allow_group_invites", True)), "voice_input": saved.get("voice_input"), "voice_output": saved.get("voice_output"), "voice_input_name": str(saved.get("voice_input_name") or "")[:256], "voice_output_name": str(saved.get("voice_output_name") or "")[:256], "voice_mode": saved.get("voice_mode", "ptt"), "voice_effects": bool(saved.get("voice_effects", True)), "voice_echo": bool(saved.get("voice_echo", saved.get("voice_effects", True))), "voice_noise": max(0, min(3, int(noise))), "voice_gain": bool(saved.get("voice_gain", True)), "stream_source": saved.get("stream_source", "monitor") if saved.get("stream_source", "monitor") in ("monitor", "window") else "monitor", "stream_window": str(saved.get("stream_window", ""))[:256], "stream_monitor": max(1, int(saved.get("stream_monitor", 1))), "stream_resolution": max(0, min(len(STREAM_RESOLUTIONS) - 1, int(saved.get("stream_resolution", 2)))), "stream_fps": max(0, min(len(STREAM_FPS) - 1, int(saved.get("stream_fps", 2)))), "stream_bitrate": max(0, min(len(STREAM_BITRATES) - 1, int(saved.get("stream_bitrate", 3)))), "stream_profile": saved.get("stream_profile", "auto") if saved.get("stream_profile", "auto") in STREAM_PROFILES else "auto", "stream_codec": saved.get("stream_codec", "auto"), "stream_hardware": bool(saved.get("stream_hardware", True)), "stream_system_audio": bool(saved.get("stream_system_audio", False)), "stream_latency": saved.get("stream_latency", "low"), "voice_ptt_key": str(saved.get("voice_ptt_key", "f12"))[:16], "voice_volumes": {str(k)[:64]: max(0, min(200, int(v))) for k, v in dict(saved.get("voice_volumes") or {}).items()}, "_sync_updated": max(0, int(saved.get("_sync_updated", 0)))}
     except (AttributeError, TypeError, ValueError, OverflowError) as exc:
         raise ValueError("unexpected contents") from exc
+    changed = saved.get("_sync_changed")
+    if not settings["_sync_updated"] and isinstance(changed, list):
+        changed = [key for key in settings if key in changed and not key.startswith("_")]
+        if changed:
+            settings["_sync_changed"] = changed
+    return settings
 
 
 # Settings files this process could not open. What it has in memory started from
@@ -509,14 +515,40 @@ def write_settings(settings: dict) -> bool:
     return True
 
 
-def save_settings(settings: dict) -> bool:
-    # This marker is encrypted with the settings. It lets another device
-    # reject an older snapshot instead of rolling back newer local choices.
-    stamp = time.time_ns()
+def next_sync_stamp(previous: int) -> int:
+    """The time now, but always newer than `previous`, whose clock may run ahead."""
+    return max(time.time_ns(), previous + 1)
+
+
+def save_settings(settings: dict, *changed: str) -> bool:
+    """Save after the user changed the settings named in `changed`.
+
+    "_sync_updated" is encrypted with the settings. It lets another device
+    reject an older snapshot instead of rolling back newer local choices.
+    It stays 0 until these settings have met the account's synced copy: before
+    that most of them are only defaults, which must not look newer than that
+    copy. Meanwhile "_sync_changed" lists what the user really chose here."""
+    if not settings.get("_sync_updated"):
+        settings["_sync_changed"] = sorted({*settings.get("_sync_changed", ()), *changed})
+        return write_settings(settings)
+    stamp = next_sync_stamp(settings["_sync_updated"])
     if not write_settings({**settings, "_sync_updated": stamp}):
         return False
     settings["_sync_updated"] = stamp
     return True
+
+
+def merge_first_sync(local: dict, remote: dict) -> bool:
+    """Put what the user chose on this device into the synced copy it meets first.
+
+    Returns whether that changed anything other devices should get."""
+    changed = [key for key in local.get("_sync_changed", ()) if key not in DEVICE_LOCAL_SETTINGS]
+    for key in changed:
+        if key == "voice_volumes" and isinstance(remote.get(key), dict):
+            remote[key] = {**remote[key], **local[key]}  # one volume per person
+        else:
+            remote[key] = local[key]
+    return bool(changed)
 
 
 def report_background_failure(area: str, exc: BaseException) -> None:
@@ -1876,8 +1908,8 @@ class Wire:
     def sync_settings(self) -> None:
         if not self.server or not self.history_key:
             return
-        if not self.settings.get("_sync_updated") and not save_settings(self.settings):
-            return  # defaults standing in for a file we cannot read; other devices must not get them
+        if not self.settings.get("_sync_updated"):
+            return  # mostly defaults until apply_sync_state has seen the synced copy
         payload = json.dumps({"updated": self.settings["_sync_updated"], "settings": self.settings}, separators=(",", ":")).encode("utf-8")
         blob = Fernet(self.history_key).encrypt(payload).decode("ascii")
         try:
@@ -1896,7 +1928,9 @@ class Wire:
                 remote_updated = value.get("updated", 0) if isinstance(value, dict) else 0
                 local_updated = int(self.settings.get("_sync_updated", 0))
                 if isinstance(remote, dict) and isinstance(remote_updated, int) and remote_updated > local_updated:
-                    remote["_sync_updated"] = remote_updated
+                    merged = not local_updated and merge_first_sync(self.settings, remote)
+                    remote["_sync_updated"] = next_sync_stamp(remote_updated) if merged else remote_updated
+                    remote.pop("_sync_changed", None)
                     # Sound devices and displays belong to this machine; another
                     # device's numbers would pick the wrong microphone here.
                     for key in DEVICE_LOCAL_SETTINGS:
@@ -1907,9 +1941,19 @@ class Wire:
                     settings = parse_settings(remote)
                     write_settings(remote)
                     self.settings = settings
+                    if merged:
+                        self.sync_settings()
+                    self.sync_preferences()  # signing in sent the ones from before
             except (ValueError, InvalidTag, InvalidToken, json.JSONDecodeError):
                 pass
         elif packet.get("done") and not packet.get("messages"):
+            # The account has no synced copy yet, so this device's settings are it.
+            if not self.settings.get("_sync_updated"):
+                first = {**self.settings, "_sync_updated": next_sync_stamp(0)}
+                first.pop("_sync_changed", None)
+                if not write_settings(first):
+                    return  # defaults standing in for a file we cannot read; other devices must not get them
+                self.settings = first
             self.sync_settings()
         for item in packet.get("messages", []):
             try:
@@ -2061,6 +2105,7 @@ class Wire:
                 selected = (selected + 1) % len(rows)
             elif key in ("left", "right"):
                     direction = -1 if key == "left" else 1
+                    before = dict(self.settings)
                     if selected == 0:
                         self.settings["notifications"] = not self.settings["notifications"]
                     elif selected == 1:
@@ -2111,7 +2156,7 @@ class Wire:
                         self.settings["stream_system_audio"] = not self.settings["stream_system_audio"]
                     elif selected == 19:
                         self.settings["stream_latency"] = "balanced" if self.settings["stream_latency"] == "low" else "low"
-                    save_settings(self.settings)
+                    save_settings(self.settings, *(name for name in before if self.settings.get(name) != before[name]))
                     self.sync_settings()
                     self.apply_voice_settings()
                     self.sync_preferences()
@@ -2157,7 +2202,7 @@ class Wire:
             raise ValueError("that is not a valid voice device") from exc
         self.settings[f"voice_{direction}"] = index
         self.settings[f"voice_{direction}_name"] = str(device["name"])[:256]
-        save_settings(self.settings)
+        save_settings(self.settings, f"voice_{direction}", f"voice_{direction}_name")
         self.sync_settings()
         say(f"voice {direction} set to {index}: {device['name']}")
 
@@ -2165,7 +2210,7 @@ class Wire:
         if value not in ("open", "ptt"):
             raise ValueError("use: settings voice mode open|ptt")
         self.settings["voice_mode"] = value
-        save_settings(self.settings)
+        save_settings(self.settings, "voice_mode")
         self.sync_settings()
         self.apply_voice_settings()
         say("voice is always on" if value == "open" else f"voice is push-to-talk (hold {ptt_key_label(self.settings.get('voice_ptt_key'))})")
@@ -2176,7 +2221,7 @@ class Wire:
         self.settings["voice_effects"] = value == "on"
         self.settings["voice_echo"] = value == "on"
         self.settings["voice_noise"] = 2 if value == "on" else 0
-        save_settings(self.settings)
+        save_settings(self.settings, "voice_effects", "voice_echo", "voice_noise")
         self.sync_settings()
         self.apply_voice_settings()
         say(f"voice effects {value}")
@@ -2185,7 +2230,7 @@ class Wire:
         if name != "notifications" or value not in ("on", "off"):
             raise ValueError("use: settings notifications on|off")
         self.settings["notifications"] = value == "on"
-        save_settings(self.settings)
+        save_settings(self.settings, "notifications")
         self.sync_settings()
         say(f"notifications {value}")
 
@@ -3325,6 +3370,7 @@ class Wire:
                 return
             key = parse_ptt_key(pieces[1])
             self.settings["voice_ptt_key"] = pieces[1].lower()
+            save_settings(self.settings, "voice_ptt_key")
             if hub:
                 hub.ptt_key = key
             self.set_voice_mode("ptt")
@@ -3347,7 +3393,7 @@ class Wire:
                 raise ValueError("use: /voice volume <name> <0-200>") from exc
             name = pieces[1].lower()
             self.settings.setdefault("voice_volumes", {})[name] = percent
-            save_settings(self.settings)
+            save_settings(self.settings, "voice_volumes")
             if hub and name in hub.engine.remotes:
                 hub.engine.remotes[name].volume = percent / 100.0
             say(f"voice volume for {pieces[1]}: {percent}%")
