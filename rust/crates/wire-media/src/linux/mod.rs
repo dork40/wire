@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use wayland_client::EventQueue;
+use wayland_client::backend::WaylandError;
 
 /// Memory that can be shared with the compositor.
 fn memory_file(name: &str, size: usize) -> gpu::Result<File> {
@@ -41,7 +42,11 @@ fn wait_for_events<S: 'static>(
         match ready {
             Ok(0) => return Ok(false),
             Ok(_) => {
-                guard.read().map_err(|e| text(&e))?;
+                match guard.read() {
+                    // Another reader was faster, or it was a false alarm.
+                    Err(WaylandError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    result => drop(result.map_err(|e| text(&e))?),
+                }
             }
             Err(rustix::io::Errno::INTR) => {}
             Err(error) => return Err(text(&error)),

@@ -78,6 +78,11 @@ impl SendQueue {
         Some(packet)
     }
 
+    /// Wire: the packet that would be sent next.
+    pub fn first(&self) -> Option<&RtpPacket> {
+        self.queue.front()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
     }

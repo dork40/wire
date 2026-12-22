@@ -26,6 +26,15 @@ const KEYFRAME_RETRY: Duration = Duration::from_millis(50);
 const PYTHON_HISTORY: u64 = 128;
 /// Until it is measured.
 const FIRST_ROUND_TRIP: Duration = Duration::from_millis(60);
+/// The path has become much narrower when packets wait this long to be sent. What waits then is thrown away and
+/// the stream starts again with a keyframe: showing the present is worth more than completing the past.
+const LATE: Duration = Duration::from_millis(250);
+/// The same when the viewer waits for a keyframe anyway.
+const LATE_FOR_KEYFRAME: Duration = Duration::from_millis(50);
+/// How long to ask for a lost packet, on top of two round trips. Less when everything before the next keyframe
+/// is lost anyway.
+const PATIENCE: Duration = Duration::from_millis(300);
+const PATIENCE_FOR_KEYFRAME: Duration = Duration::from_millis(40);
 /// Timers wake us up to a millisecond late, but packets are paced in much smaller steps. What is due
 /// within this time is therefore done at once.
 const STEP: Duration = Duration::from_millis(1);
@@ -228,12 +237,17 @@ impl Driver {
         // Room to repeat packets and to send a keyframe quickly. str0m paces at the estimate, so the
         // estimate has to be allowed to grow well beyond what the pictures need.
         self.rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::bps(u64::from(rate.highest()) * 3));
+        // After packets were thrown away only a keyframe is of use.
+        let mut need_keyframe = false;
         loop {
             let deadline = loop {
                 match self.next().await? {
                     Err(deadline) => break deadline,
                     Ok(Event::Connected) => drop(requests.send(Request::Connected)),
-                    Ok(Event::KeyframeRequest(_)) => drop(requests.send(Request::Keyframe)),
+                    Ok(Event::KeyframeRequest(_)) => {
+                        need_keyframe |= self.drop_late(mid, LATE_FOR_KEYFRAME);
+                        let _ = requests.send(Request::Keyframe);
+                    }
                     Ok(Event::EgressBitrateEstimate(
                         BweKind::Twcc { estimate, .. } | BweKind::Remb { estimate, .. },
                     )) => {
@@ -247,10 +261,19 @@ impl Driver {
             if self.over() {
                 return Ok(());
             }
+            if self.drop_late(mid, LATE) {
+                need_keyframe = true;
+                // Also a request for a keyframe: the encoder starts again with the new bitrate.
+                let _ = requests.send(Request::Bitrate(rate.congested(Instant::now())));
+                let _ = requests.send(Request::Keyframe);
+            }
             tokio::select! {
                 datagram = self.network.receive() => self.arrived(datagram)?,
                 picture = pictures.recv() => match picture {
-                    Some(picture) if self.connected => self.write(mid, pt, picture)?,
+                    Some(picture) if self.connected && (picture.keyframe || !need_keyframe) => {
+                        need_keyframe = false;
+                        self.write(mid, pt, picture)?;
+                    }
                     Some(_) => {}
                     None => {
                         self.goodbye().await;
@@ -260,6 +283,19 @@ impl Driver {
                 () = sleep_until(deadline.into()) => self.tick()?,
             }
         }
+    }
+
+    /// Throws away what has waited for longer than `limit`. True when something was.
+    fn drop_late(&mut self, mid: Mid, limit: Duration) -> bool {
+        let now = Instant::now();
+        let mut api = self.rtc.direct_api();
+        let Some(stream) = api.stream_tx_by_mid(mid, None) else { return false };
+        let oldest = stream.queue_info().and_then(|queue| queue.first_unsent());
+        let late = oldest.is_some_and(|at| now.saturating_duration_since(at) > limit);
+        if late {
+            stream.drop_unsent();
+        }
+        late
     }
 
     fn write(&mut self, mid: Mid, pt: Pt, picture: Encoded) -> std::result::Result<(), RtcError> {
@@ -325,13 +361,20 @@ impl Driver {
             if self.over() {
                 return Ok(());
             }
+            let mut round_trip = FIRST_ROUND_TRIP;
+            if let Some(mid) = video
+                && let Some(stream) = self.rtc.direct_api().stream_rx_by_mid(mid, None)
+            {
+                round_trip = stream.round_trip().unwrap_or(FIRST_ROUND_TRIP);
+                let patience = if waiting { PATIENCE_FOR_KEYFRAME } else { PATIENCE };
+                stream.set_repeat_patience(Some(patience + round_trip * 2));
+            }
             if waiting
                 && self.connected
                 && let Some(mid) = video
             {
                 let now = Instant::now();
-                let round_trip = self.rtc.direct_api().stream_rx_by_mid(mid, None).and_then(|rx| rx.round_trip());
-                let retry = KEYFRAME_RETRY + round_trip.unwrap_or(FIRST_ROUND_TRIP) * 3 / 2;
+                let retry = KEYFRAME_RETRY + round_trip * 3 / 2;
                 if asked.is_none_or(|at| at + retry <= now) {
                     asked = Some(now);
                     if let Some(mut writer) = self.rtc.writer(mid)

@@ -26,6 +26,9 @@ pub struct NackRegister {
     /// Wire: packets the sender keeps for repeating. Older ones are not worth asking for.
     history: Option<u64>,
 
+    /// Wire: how long to keep asking for a packet.
+    patience: Option<Duration>,
+
     /// Wire: smoothed time from a request to its answer.
     round_trip: Option<Duration>,
 }
@@ -35,6 +38,8 @@ struct PacketStatus {
     received: bool,
     nack_count: u8,
     last_nack_at: Option<Instant>,
+    /// Wire: when it was asked for the first time.
+    first_nack_at: Option<Instant>,
 }
 
 impl PacketStatus {
@@ -52,6 +57,7 @@ impl PacketStatus {
     fn mark_nacked(&mut self, now: Instant) {
         self.nack_count += 1;
         self.last_nack_at = Some(now);
+        self.first_nack_at.get_or_insert(now);
     }
 
     fn mark_received(&mut self) -> bool {
@@ -59,6 +65,7 @@ impl PacketStatus {
         self.received = true;
         self.nack_count = 0;
         self.last_nack_at = None;
+        self.first_nack_at = None;
         new
     }
 
@@ -117,6 +124,7 @@ impl NackRegister {
             packets: vec![PacketStatus::default(); BUFFER_SIZE as usize],
             active: None,
             history: None,
+            patience: None,
             round_trip: None,
         };
 
@@ -129,6 +137,23 @@ impl NackRegister {
 
     pub fn set_history(&mut self, packets: Option<u64>) {
         self.history = packets;
+    }
+
+    pub fn set_patience(&mut self, patience: Option<Duration>) {
+        self.patience = patience;
+    }
+
+    /// Stops asking for packets that have been missing for too long.
+    fn give_up(&mut self, now: Instant) {
+        let (Some(patience), Some(active)) = (self.patience, self.active.clone()) else {
+            return;
+        };
+        for seq in *active.start..=*active.end {
+            let packet = self.packet_mut(seq.into());
+            if packet.first_nack_at.is_some_and(|at| now.saturating_duration_since(at) >= patience) {
+                packet.nack_count = MAX_NACKS;
+            }
+        }
     }
 
     /// The oldest packet the sender can still repeat.
@@ -248,6 +273,7 @@ impl NackRegister {
         rtt: Option<Duration>,
     ) -> Option<impl Iterator<Item = Nack>> {
         let retry_interval = rtt.unwrap_or(DEFAULT_RTT).saturating_add(NACK_RETRY_MARGIN);
+        self.give_up(now);
         let Range { start, end } = self.active.clone()?;
         let oldest = self.oldest(*end);
         let start =
@@ -306,7 +332,9 @@ impl NackRegister {
             if packet.needs_nack() {
                 return None;
             }
-            let at = packet.last_nack_at?.checked_add(grace)?;
+            // Wire: with a limit on the whole time, the last answer gets one round trip and no more.
+            let wait = if self.patience.is_some() { answer } else { grace };
+            let at = packet.last_nack_at?.checked_add(wait)?;
             deadline = Some(deadline.map_or(at, |previous: Instant| previous.max(at)));
         }
         // Gaps outside the bounded NACK window and missing tail markers have no final
@@ -1107,5 +1135,23 @@ mod wire_test {
         assert_eq!(asked(&mut reg, start + 100 * MS), 1);
         reg.repaired(13.into(), start + 101 * MS);
         assert_eq!(reg.round_trip(), Some(12 * MS));
+    }
+
+    #[test]
+    fn asking_ends_when_the_patience_does() {
+        let mut reg = NackRegister::new(None);
+        reg.set_patience(Some(100 * MS));
+        reg.update(10.into());
+        reg.update(12.into());
+        let start = Instant::now();
+        assert_eq!(asked(&mut reg, start), 1);
+        assert_eq!(asked(&mut reg, start + 60 * MS), 1);
+        assert_eq!(reg.recovery_deadline(10.into()..12.into(), start, None), None);
+        assert_eq!(asked(&mut reg, start + 110 * MS), 0);
+        let deadline = reg.recovery_deadline(10.into()..12.into(), start, Some(10 * MS));
+        assert_eq!(deadline, Some(start + 75 * MS));
+        // A later loss has its own time.
+        reg.update(14.into());
+        assert_eq!(asked(&mut reg, start + 120 * MS), 1);
     }
 }

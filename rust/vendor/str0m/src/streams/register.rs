@@ -118,6 +118,10 @@ impl ReceiverRegister {
         self.nack.set_history(packets);
     }
 
+    pub fn set_patience(&mut self, patience: Option<Duration>) {
+        self.nack.set_patience(patience);
+    }
+
     pub fn round_trip(&self) -> Option<Duration> {
         self.nack.round_trip()
     }

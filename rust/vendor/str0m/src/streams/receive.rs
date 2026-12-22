@@ -61,6 +61,9 @@ pub struct StreamRx {
     /// Wire: packets the sender keeps for repeating, when that is known to be few.
     repeat_history: Option<u64>,
 
+    /// Wire: how long to keep asking for a lost packet.
+    repeat_patience: Option<Duration>,
+
     /// Timestamp when we got some indication of remote using this stream.
     last_used: Instant,
 
@@ -173,6 +176,7 @@ impl StreamRx {
             cname: None,
             suppress_nack,
             repeat_history: None,
+            repeat_patience: None,
             last_used: already_happened(),
             last_clock_rate: None,
             sender_info: None,
@@ -265,6 +269,11 @@ impl StreamRx {
     /// that many newer ones have arrived, instead of after all requests.
     pub fn set_repeat_history(&mut self, packets: Option<u64>) {
         self.repeat_history = packets;
+    }
+
+    /// Wire: how long to keep asking for a lost packet. `None` leaves it to the number of requests.
+    pub fn set_repeat_patience(&mut self, patience: Option<Duration>) {
+        self.repeat_patience = patience;
     }
 
     /// Wire: the round trip time, from reports or else from answered repeat requests.
@@ -863,6 +872,7 @@ impl StreamRx {
         let rtt = self.round_trip();
         let nacks = self.register.as_mut().and_then(|r| {
             r.set_history(self.repeat_history);
+            r.set_patience(self.repeat_patience);
             r.nack_report(now, rtt)
         })?;
 

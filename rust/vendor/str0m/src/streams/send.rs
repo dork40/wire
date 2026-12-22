@@ -1333,6 +1333,18 @@ impl StreamTx {
         }
     }
 
+    /// Wire: forgets everything that has not been sent yet, also repeats. The numbers of the dropped
+    /// packets are used again, so the receiver sees no gap. They were never sent, so no SRTP
+    /// packet index is used twice.
+    pub fn drop_unsent(&mut self) {
+        if let Some(first) = self.send_queue.first() {
+            self.seq_no = first.seq_no;
+        }
+        self.send_queue.clear();
+        self.queue_info = None;
+        self.resends.clear();
+    }
+
     pub(crate) fn reset_buffers(&mut self) {
         self.send_queue.clear();
         self.queue_info = None;
@@ -1754,5 +1766,31 @@ mod test {
             [true, true],
             "reset must retire the previous packet's resend history"
         );
+    }
+}
+
+/// Changes for Wire, see WIRE.md.
+#[cfg(test)]
+mod wire_test {
+    use super::*;
+
+    #[test]
+    fn dropped_packets_leave_no_gap_in_the_numbers() {
+        let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("0"), None), false, 1200);
+        let now = Instant::now();
+        let mut numbers = Vec::new();
+        for _ in 0..3 {
+            let number = stream.next_seq_no();
+            numbers.push(number);
+            stream.write_rtp(RtpWrite::new(96.into(), number, 0, now, vec![1_u8; 100]).nackable(true));
+        }
+        stream.send_queue.handle_timeout(now);
+        assert_eq!(stream.send_queue.pop(now).unwrap().seq_no, numbers[0]);
+        stream.drop_unsent();
+        assert!(stream.send_queue.is_empty());
+        assert_eq!(stream.next_seq_no(), numbers[1]);
+        // Nothing waiting: nothing changes.
+        stream.drop_unsent();
+        assert_eq!(stream.next_seq_no(), numbers[2]);
     }
 }
