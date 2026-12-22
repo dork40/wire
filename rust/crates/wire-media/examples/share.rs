@@ -69,7 +69,7 @@ fn send(
         return Err("no connection".into());
     }
     let (started, cpu) = (now_us(), cpu_us());
-    let (mut pictures, mut bytes, mut keyframes, mut steps) = (0_u64, 0, 0, Vec::new());
+    let (mut pictures, mut bytes, mut keyframes, mut steps, mut taken) = (0_u64, 0, 0, Vec::new(), Vec::new());
     while now_us() - started < i64::from(seconds) * 1_000_000 {
         while let Ok(request) = link.requests.try_recv() {
             match request {
@@ -82,6 +82,7 @@ fn send(
         }
         let Some(picture) = source.next(Duration::from_millis(100))? else { continue };
         pictures += 1;
+        taken.push(picture.taken);
         bytes += picture.data.len();
         keyframes += u32::from(picture.keyframe);
         if link.pictures.blocking_send(picture).is_err() {
@@ -90,6 +91,14 @@ fn send(
         }
     }
     let time = (now_us() - started) as f64 / 1e6;
+    let first = taken.first().map_or(0, |first| (first - started) / 1000);
+    let mut gaps: Vec<f64> = taken.windows(2).map(|pair| (pair[1] - pair[0]) as f64 / 1000.0).collect();
+    gaps.sort_by(f64::total_cmp);
+    println!(
+        "sender: first picture after {first} ms, gaps p99 {:.0} ms, longest {:.0} ms",
+        percentile(&gaps, 99),
+        percentile(&gaps, 100)
+    );
     println!(
         "sender: {:.1} fps, {:.1} Mbit/s, {keyframes} keyframes, CPU {:.1} % of a core, high profile {}, bitrate steps {steps:.1?}",
         pictures as f64 / time,
@@ -127,19 +136,19 @@ fn view(runtime: &tokio::runtime::Runtime, folder: &Path) -> Result<()> {
     let mut started = None;
     let mut cpu = 0;
     while !viewer.closed() {
-        let next =
-            runtime.block_on(async { tokio::time::timeout(Duration::from_millis(5), link.pictures.recv()).await });
-        match next {
+        let wait = viewer.due().unwrap_or(Duration::MAX).min(Duration::from_millis(5));
+        match runtime.block_on(async { tokio::time::timeout(wait, link.pictures.recv()).await }) {
             Ok(Some(picture)) => {
                 started.get_or_insert_with(|| {
                     cpu = cpu_us();
                     now_us()
                 });
-                viewer.show(&picture)?;
+                viewer.add(&picture)?;
             }
             Ok(None) => break,
-            Err(_) => viewer.idle(Duration::ZERO)?,
+            Err(_) => {}
         }
+        viewer.idle(Duration::ZERO)?;
         shown.extend(viewer.shown());
     }
     let mut stats = transport::Stats::default();

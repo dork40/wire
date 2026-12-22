@@ -12,6 +12,8 @@ use wayland_client::protocol::{
     wl_registry::{self, WlRegistry},
     wl_shm::{self, WlShm},
     wl_shm_pool::WlShmPool,
+    wl_subcompositor::WlSubcompositor,
+    wl_subsurface::WlSubsurface,
     wl_surface::WlSurface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
@@ -35,6 +37,20 @@ use super::gpu::{Plane, Result};
 use super::screen::XRGB8888;
 use super::wait_for_events;
 
+pub struct Overlay {
+    surface: WlSurface,
+    _part: WlSubsurface,
+    _viewport: WpViewport,
+}
+
+impl Overlay {
+    pub fn set(&self, buffer: &WlBuffer) {
+        self.surface.attach(Some(buffer), 0, 0);
+        self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        self.surface.commit();
+    }
+}
+
 /// A picture reached the screen.
 #[derive(Clone, Copy, Debug)]
 pub struct Shown {
@@ -56,11 +72,15 @@ struct State {
     /// Pictures the compositor replaced before showing them.
     skipped: usize,
     gpu: Option<u64>,
+    refresh: i64,
 }
 
 pub struct Window {
     queue: EventQueue<State>,
     state: State,
+    compositor: WlCompositor,
+    subcompositor: WlSubcompositor,
+    viewporter: WpViewporter,
     surface: WlSurface,
     toplevel: XdgToplevel,
     viewport: WpViewport,
@@ -102,6 +122,9 @@ impl Window {
             presentation: globals.bind(&handle, 1..=1, ()).map_err(text)?,
             dmabuf,
             shm: globals.bind(&handle, 1..=1, ()).map_err(text)?,
+            subcompositor: globals.bind(&handle, 1..=1, ()).map_err(text)?,
+            compositor,
+            viewporter,
             queue,
             state,
             surface,
@@ -143,6 +166,24 @@ impl Window {
                 pool.create_buffer(bytes * slot as i32, size.0, size.1, size.0 * 4, format, &handle, slot)
             })
             .collect()
+    }
+
+    /// A small second picture on top of the main one, `size` buffer pixels, at the top left. `scale` turns
+    /// buffer pixels into window units. It changes together with the next `show`.
+    pub fn overlay(&self, size: (i32, i32), scale: f64) -> Overlay {
+        let handle = self.queue.handle();
+        let surface = self.compositor.create_surface(&handle, ());
+        let part = self.subcompositor.get_subsurface(&surface, &self.surface, &handle, ());
+        let viewport = self.viewporter.get_viewport(&surface, &handle, ());
+        let side = |side: i32| ((f64::from(side) * scale).round() as i32).max(1);
+        viewport.set_destination(side(size.0), side(size.1));
+        Overlay { surface, _part: part, _viewport: viewport }
+    }
+
+    /// Shows only a part of the picture: from `top` on, `height` rows.
+    pub fn show_rows(&mut self, buffer: &WlBuffer, width: u32, top: u32, height: u32, picture: u64) -> Result<()> {
+        self.viewport.set_source(0.0, f64::from(top), f64::from(width), f64::from(height));
+        self.show(buffer, (width, height), picture)
     }
 
     /// Puts a picture into the window, as large as fits without distortion.
@@ -194,6 +235,11 @@ impl Window {
 
     pub fn shown(&mut self) -> Vec<Shown> {
         std::mem::take(&mut self.state.shown)
+    }
+
+    /// Time between two refreshes of the monitor in microseconds, 0 until a picture was shown.
+    pub fn refresh(&self) -> i64 {
+        self.state.refresh
     }
 
     pub fn skipped(&self) -> usize {
@@ -302,8 +348,9 @@ impl Dispatch<WpPresentationFeedback, u64> for State {
     ) {
         use wp_presentation_feedback::Event;
         match event {
-            Event::Presented { tv_sec_hi, tv_sec_lo, tv_nsec, .. } => {
+            Event::Presented { tv_sec_hi, tv_sec_lo, tv_nsec, refresh, .. } => {
                 let seconds = (i64::from(tv_sec_hi) << 32) | i64::from(tv_sec_lo);
+                state.refresh = i64::from(refresh) / 1000;
                 state.shown.push(Shown { picture: *picture, at: seconds * 1_000_000 + i64::from(tv_nsec) / 1000 });
             }
             Event::Discarded => state.skipped += 1,
@@ -328,6 +375,8 @@ impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for State {
 }
 
 delegate_noop!(State: WlCompositor);
+delegate_noop!(State: WlSubcompositor);
+delegate_noop!(State: WlSubsurface);
 delegate_noop!(State: ignore WlSurface);
 delegate_noop!(State: ignore WlShm);
 delegate_noop!(State: WlShmPool);

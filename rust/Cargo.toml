@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/wire-core", "crates/wire-p2p", "crates/wire-media", "crates/wire-cli"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "2.0.0-alpha.1"
@@ -54,3 +55,7 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
+
+# Lost packets are given up too early for video; see vendor/str0m/WIRE.md.
+[patch.crates-io]
+str0m = { path = "vendor/str0m" }

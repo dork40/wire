@@ -39,9 +39,12 @@ pub trait Source {
 
 /// Decoder and window in one, for the same reason.
 pub trait Viewer {
-    fn show(&mut self, picture: &Encoded) -> Result<()>;
-    /// Handles window events for up to `limit`.
+    /// Takes the next picture of the stream. It appears when its time has come, during `idle`.
+    fn add(&mut self, picture: &Encoded) -> Result<()>;
+    /// Shows what is due and handles window events for up to `limit`.
     fn idle(&mut self, limit: Duration) -> Result<()>;
+    /// Time until `idle` has to be called again, if a picture is waiting.
+    fn due(&self) -> Option<Duration>;
     /// The user has closed the window.
     fn closed(&self) -> bool;
 }

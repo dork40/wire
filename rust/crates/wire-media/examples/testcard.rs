@@ -16,6 +16,7 @@ use wire_media::stamp;
 const WIDTH: usize = 1920;
 const HEIGHT: usize = 1080;
 const STRIDE: usize = WIDTH * 4;
+const STAMP_STRIDE: usize = stamp::WIDTH * 4;
 
 /// Three screens high: text-like speckle, gradients and hard edges.
 fn scenery() -> Vec<u8> {
@@ -46,13 +47,20 @@ fn main() -> Result<()> {
     let free: Option<i64> = arguments.get(1).map(|word| word.parse().expect("a number"));
     let interval = 1_000_000 / free.unwrap_or(60);
     let mut window = Window::open(title, "wire-rs-test", (1536, 864))?;
-    let scenery = scenery();
-    let flags = rustix::fs::MemfdFlags::CLOEXEC;
-    let file = File::from(rustix::fs::memfd_create("testcard", flags).map_err(|e| e.to_string())?);
-    let bytes = STRIDE * HEIGHT;
-    let mut unused: Vec<usize> = (0..4).collect();
-    file.set_len((bytes * unused.len()) as u64).map_err(|e| e.to_string())?;
-    let buffers = window.import_file(&file, (WIDTH as i32, HEIGHT as i32), unused.len());
+    // The scenery is handed over once and only moved, so the test does not slow down the desktop.
+    let file = |bytes: &[u8]| {
+        let flags = rustix::fs::MemfdFlags::CLOEXEC;
+        let file = File::from(rustix::fs::memfd_create("testcard", flags).map_err(|e| e.to_string())?);
+        file.write_all_at(bytes, 0).map_err(|e| e.to_string())?;
+        Ok::<_, String>(file)
+    };
+    let scenery = window.import_file(&file(&scenery())?, (WIDTH as i32, HEIGHT as i32 * 3), 1).remove(0);
+    const STAMPS: usize = 8;
+    let stamp_bytes = STAMP_STRIDE * stamp::ROWS;
+    let stamp_file = file(&vec![0; stamp_bytes * STAMPS])?;
+    let stamp_size = (stamp::WIDTH as i32, stamp::ROWS as i32);
+    let stamps = window.import_file(&stamp_file, stamp_size, STAMPS);
+    let overlay = window.overlay(stamp_size, 1536.0 / WIDTH as f64);
     let mut due = now_us();
     let mut count = 0;
     while !window.closed() {
@@ -65,17 +73,15 @@ fn main() -> Result<()> {
                 continue;
             }
         }
-        unused.extend(window.released());
+        window.released();
         window.shown();
-        let Some(slot) = unused.pop() else { continue };
-        let top = count * 6 % (HEIGHT * 2) * STRIDE;
-        let mut first = scenery[top..top + stamp::ROWS * STRIDE].to_vec();
-        stamp::draw(&mut first, STRIDE, (now_us() / 1000) as u32);
-        let start = (slot * bytes) as u64;
-        file.write_all_at(&first, start).map_err(|e| e.to_string())?;
-        let rest = &scenery[top + first.len()..top + bytes];
-        file.write_all_at(rest, start + first.len() as u64).map_err(|e| e.to_string())?;
-        window.show(&buffers[slot], (WIDTH as u32, HEIGHT as u32), count as u64)?;
+        let mut pixels = vec![0; stamp_bytes];
+        stamp::draw(&mut pixels, STAMP_STRIDE, (now_us() / 1000) as u32);
+        let slot = count % STAMPS;
+        stamp_file.write_all_at(&pixels, (slot * stamp_bytes) as u64).map_err(|e| e.to_string())?;
+        overlay.set(&stamps[slot]);
+        let top = count * 6 % (HEIGHT * 2);
+        window.show_rows(&scenery, WIDTH as u32, top as u32, HEIGHT as u32, count as u64)?;
         count += 1;
     }
     Ok(())

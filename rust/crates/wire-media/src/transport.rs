@@ -71,7 +71,12 @@ fn text(error: impl std::fmt::Display) -> String {
 }
 
 fn builder() -> str0m::RtcConfig {
-    Rtc::builder().clear_codecs().enable_h264(true).set_send_buffer_video(HISTORY)
+    Rtc::builder()
+        .clear_codecs()
+        .enable_h264(true)
+        .set_send_buffer_video(HISTORY)
+        // The first report also tells the receiver the round trip time, which its repeat requests wait for.
+        .set_rtcp_report_interval_video(Duration::from_millis(200))
 }
 
 /// `bitrate` is the highest one to use.

@@ -7,13 +7,15 @@ const BITS: usize = 8 + 32 + 8;
 const SQUARE: usize = 16;
 /// Rows a reader needs, at full size.
 pub const ROWS: usize = SQUARE;
+/// Columns it takes, at full size.
+pub const WIDTH: usize = BITS * SQUARE;
 
 fn word(value: u32) -> u64 {
     let check = value.to_be_bytes().iter().fold(0x5a_u8, |sum, byte| sum.rotate_left(1) ^ byte);
     SYNC << 40 | u64::from(value) << 8 | u64::from(check)
 }
 
-/// Draws into 4-byte pixels, 1920 or more per row.
+/// Draws into 4-byte pixels, WIDTH or more per row.
 pub fn draw(pixels: &mut [u8], stride: usize, value: u32) {
     let word = word(value);
     for row in pixels.chunks_mut(stride).take(SQUARE) {
