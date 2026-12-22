@@ -8,6 +8,8 @@ use crate::software::{Decoded, SoftDecoder};
 use crate::stamp;
 use crate::video::{Encoded, Result, Shown, Viewer};
 
+/// How often to ask whether a picture has reached the desktop.
+const LOOK: Duration = Duration::from_millis(1);
 const SIZE: (u32, u32) = (1280, 720);
 
 /// The best viewer this computer can run. `software` skips the GPU.
@@ -96,6 +98,9 @@ impl GpuViewer {
 
     fn show_due(&mut self) -> Result<()> {
         self.shown.extend(self.screen.shown());
+        if !self.screen.ready() {
+            return Ok(());
+        }
         let refresh = self.refresh.get(&self.window);
         let Some((number, picture)) = self.waiting.take(now_us(), refresh) else { return Ok(()) };
         self.screen.show(&self.gpu, &self.window, &picture, number)
@@ -119,7 +124,9 @@ impl Viewer for GpuViewer {
     }
 
     fn due(&self) -> Option<Duration> {
-        self.waiting.due(now_us()).map(|left| Duration::from_micros(left as u64))
+        let due = self.waiting.due(now_us()).map(|left| Duration::from_micros(left as u64));
+        // Often enough to notice when the desktop has taken the last one.
+        if self.screen.ready() { due } else { Some(LOOK) }
     }
 
     fn closed(&self) -> bool {
@@ -131,7 +138,7 @@ impl Viewer for GpuViewer {
     }
 
     fn skipped(&self) -> usize {
-        self.screen.skipped()
+        self.waiting.replaced()
     }
 
     fn engine(&self) -> &'static str {

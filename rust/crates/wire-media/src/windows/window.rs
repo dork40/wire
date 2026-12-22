@@ -3,20 +3,19 @@
 //! The window lives on a thread of its own. Windows stops the thread of a window while it is moved or resized, and the
 //! pictures have to go on meanwhile.
 #![allow(unsafe_code)]
-use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::JoinHandle;
 
-use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_FRAME_STATISTICS, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
-    IDXGISwapChain1,
+    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIFactory2, IDXGISwapChain2,
 };
 use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BLACKNESS, COLORONCOLOR, DEVMODEW, DIB_RGB_COLORS,
@@ -26,13 +25,15 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, WaitForSingleObject};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MSG,
     PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-    WM_APP, WM_CLOSE, WM_DESTROY, WM_NCCREATE, WM_SIZE, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_NCCREATE, WM_SIZE, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR, Result as Win, w};
 
@@ -41,6 +42,7 @@ use crate::software::Decoded;
 use crate::video::{Result, Shown};
 
 const END: u32 = WM_APP + 1;
+const FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
 /// Microseconds of the clock Windows marks pictures with.
 pub fn now_us() -> i64 {
@@ -102,8 +104,10 @@ unsafe extern "system" fn handle(window: HWND, message: u32, w: WPARAM, l: LPARA
 }
 
 /// Makes the window. Its size is that of the inside, in pixels of the monitor.
-fn create(title: &str, size: (u32, u32), state: &State) -> Win<HWND> {
+fn create(title: &str, size: (u32, u32), style: WINDOW_STYLE, state: &State) -> Win<HWND> {
     let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    // Windows only finds a place for windows with a title bar.
+    let place = if style == WS_POPUP { (240, 120) } else { (CW_USEDEFAULT, CW_USEDEFAULT) };
     let mut outside = RECT { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 };
     // SAFETY: strings end with 0 and outlive the calls; `state` outlives the window, see `open`.
     unsafe {
@@ -120,14 +124,14 @@ fn create(title: &str, size: (u32, u32), state: &State) -> Win<HWND> {
         };
         // Fails for the second window, because the class exists already.
         RegisterClassW(&class);
-        AdjustWindowRect(&mut outside, WS_OVERLAPPEDWINDOW, false)?;
+        AdjustWindowRect(&mut outside, style, false)?;
         let window = CreateWindowExW(
             WS_EX_APPWINDOW,
             w!("wire-share"),
             PCWSTR(title.as_ptr()),
-            WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            style,
+            place.0,
+            place.1,
             outside.right - outside.left,
             outside.bottom - outside.top,
             None,
@@ -143,11 +147,23 @@ fn create(title: &str, size: (u32, u32), state: &State) -> Win<HWND> {
 
 impl Window {
     pub fn open(title: &str, size: (u32, u32)) -> Result<Window> {
+        Window::with_style(title, size, WS_OVERLAPPEDWINDOW)
+    }
+
+    /// Without a title bar and borders. For test pictures.
+    pub fn open_bare(title: &str, size: (u32, u32)) -> Result<Window> {
+        Window::with_style(title, size, WS_POPUP)
+    }
+
+    fn with_style(title: &str, size: (u32, u32), style: WINDOW_STYLE) -> Result<Window> {
         let state = Arc::new(State::default());
         let (inside, title) = (state.clone(), title.to_owned());
         let (tell, answer) = mpsc::channel();
         let thread = std::thread::spawn(move || {
-            let window = create(&title, size, &inside);
+            // Nobody touches the keyboard while watching. Ends with this thread.
+            // SAFETY: plain call.
+            unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+            let window = create(&title, size, style, &inside);
             let opened = window.is_ok();
             // The handle travels as a number: it only names the window.
             let _ = tell.send(window.map(|window| window.0 as usize).map_err(text));
@@ -259,6 +275,12 @@ fn next_refresh() -> i64 {
     last + ((now - last).div_euclid(period) + 1) * period
 }
 
+/// Waits until the desktop has been put together once more. For measuring.
+pub fn wait_for_desktop() -> bool {
+    // SAFETY: plain call.
+    unsafe { DwmFlush() }.is_ok()
+}
+
 impl Drop for Window {
     fn drop(&mut self) {
         // SAFETY: plain call; the window is destroyed by its own thread.
@@ -269,24 +291,28 @@ impl Drop for Window {
     }
 }
 
-/// Shows pictures of the GPU in a window and learns from Windows when each was on the screen.
+/// Shows pictures of the GPU in a window and learns from Windows when the desktop has taken each of them.
 pub struct Screen {
-    chain: IDXGISwapChain1,
+    chain: IDXGISwapChain2,
+    /// Windows signals it once for every picture it has taken. Ours to close.
+    taken: HANDLE,
     size: (u32, u32),
     converter: Option<Converter>,
-    /// Number given by Windows, and ours.
-    presented: VecDeque<(u32, u64)>,
-    skipped: usize,
+    /// Handed over and not taken yet. Never more than one, so none is replaced without having been seen.
+    waiting: Option<(u64, i64)>,
 }
+
+/// Nobody composes a minimised window. A picture for it counts as gone after this time.
+const NEVER_TAKEN: i64 = 500_000;
 
 impl Screen {
     pub fn new(gpu: &Gpu, window: &Window) -> Result<Screen> {
         let size = window.size().unwrap_or((1280, 720));
-        let chain = Screen::create(gpu, window, size).map_err(text)?;
-        Ok(Screen { chain, size, converter: None, presented: VecDeque::new(), skipped: 0 })
+        let (chain, taken) = Screen::create(gpu, window, size).map_err(text)?;
+        Ok(Screen { chain, taken, size, converter: None, waiting: None })
     }
 
-    fn create(gpu: &Gpu, window: &Window, size: (u32, u32)) -> Win<IDXGISwapChain1> {
+    fn create(gpu: &Gpu, window: &Window, size: (u32, u32)) -> Win<(IDXGISwapChain2, HANDLE)> {
         let description = DXGI_SWAP_CHAIN_DESC1 {
             Width: size.0,
             Height: size.1,
@@ -295,9 +321,10 @@ impl Screen {
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 3,
             Scaling: DXGI_SCALING_STRETCH,
-            // The only way to have pictures shown without a further copy, and to be told when.
+            // The only way to have pictures shown without a further copy.
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: FLAGS.0 as u32,
             ..Default::default()
         };
         // SAFETY: the description is a local; the window lives as long as the viewer that owns both.
@@ -305,8 +332,18 @@ impl Screen {
             let factory: IDXGIFactory2 = gpu.device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
             let chain = factory.CreateSwapChainForHwnd(&gpu.device, window.handle, &description, None, None)?;
             factory.MakeWindowAssociation(window.handle, DXGI_MWA_NO_ALT_ENTER)?;
-            Ok(chain)
+            let chain: IDXGISwapChain2 = chain.cast()?;
+            chain.SetMaximumFrameLatency(1)?;
+            let taken = chain.GetFrameLatencyWaitableObject();
+            // It begins as if one had been taken.
+            WaitForSingleObject(taken, 0);
+            Ok((chain, taken))
         }
+    }
+
+    /// Whether the desktop has room for another picture.
+    pub fn ready(&self) -> bool {
+        self.waiting.is_none()
     }
 
     /// The picture to draw into next, of the size of the window. `None` while there is nothing to see of it.
@@ -317,25 +354,17 @@ impl Screen {
             if size != self.size {
                 self.size = size;
                 self.converter = None;
-                let (format, flags) = (DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0));
-                self.chain.ResizeBuffers(0, size.0, size.1, format, flags).map_err(text)?;
+                self.chain.ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_B8G8R8A8_UNORM, FLAGS).map_err(text)?;
             }
             self.chain.GetBuffer(0).map(|buffer| Some((buffer, size))).map_err(text)
         }
     }
 
-    /// Shows what was drawn. A picture that is still waiting is replaced, so this never blocks.
+    /// Shows what was drawn, with the next refresh of the monitor. Only when `ready`, otherwise this waits.
     pub fn present(&mut self, number: u64) -> Result<()> {
-        // SAFETY: plain calls.
-        unsafe {
-            self.chain.Present(0, DXGI_PRESENT(0)).ok().map_err(text)?;
-            self.presented.push_back((self.chain.GetLastPresentCount().map_err(text)?, number));
-        }
-        // Windows says nothing about a window nobody can see.
-        while self.presented.len() > 64 {
-            self.presented.pop_front();
-            self.skipped += 1;
-        }
+        // SAFETY: plain call.
+        unsafe { self.chain.Present(1, DXGI_PRESENT(0)) }.ok().map_err(text)?;
+        self.waiting = Some((number, now_us()));
         Ok(())
     }
 
@@ -351,27 +380,25 @@ impl Screen {
         self.present(number)
     }
 
-    /// The picture that is on the screen now, if it was not reported before. Windows only knows about the last one, so
-    /// ask at least once per refresh; what was missed counts as skipped.
+    /// The picture the desktop has taken since the last call. It is on the monitor with that refresh or the next one.
+    /// The time is that of this call, so call it often while a picture waits.
     pub fn shown(&mut self) -> Option<Shown> {
-        let mut statistics = DXGI_FRAME_STATISTICS::default();
-        // SAFETY: the pointer is to a local.
-        unsafe { self.chain.GetFrameStatistics(&mut statistics) }.ok()?;
-        let mut shown = None;
-        while let Some((present, number)) = self.presented.front().copied()
-            && present <= statistics.PresentCount
-        {
-            self.presented.pop_front();
-            if present == statistics.PresentCount {
-                shown = Some(Shown { picture: number, at: micros(statistics.SyncQPCTime) });
-            } else {
-                self.skipped += 1;
-            }
+        let (picture, presented) = self.waiting?;
+        // SAFETY: the handle is open as long as this value exists.
+        if unsafe { WaitForSingleObject(self.taken, 0) } == WAIT_OBJECT_0 {
+            self.waiting = None;
+            return Some(Shown { picture, at: now_us() });
         }
-        shown
+        if now_us() - presented > NEVER_TAKEN {
+            self.waiting = None;
+        }
+        None
     }
+}
 
-    pub fn skipped(&self) -> usize {
-        self.skipped
+impl Drop for Screen {
+    fn drop(&mut self) {
+        // SAFETY: the handle is ours and not used again.
+        let _ = unsafe { CloseHandle(self.taken) };
     }
 }

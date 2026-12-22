@@ -43,13 +43,20 @@ fn main() -> Result<()> {
     let mut source = open_source(&target, settings, false)?;
     let mut decoder = SoftDecoder::new()?;
     let (mut taken, mut bytes, mut colour, mut spare) = (Vec::new(), 0, [0; 3], None);
-    let (mut stamps, mut ages) = (Vec::new(), Vec::new());
+    let decode = std::env::var("DECODE").map_or(true, |word| word != "0");
+    let (mut stamps, mut ages, mut latencies) = (Vec::new(), Vec::new(), Vec::new());
     let start = Instant::now();
     let cpu = cpu_us();
     while start.elapsed() < limit {
         let Some(picture) = source.next(Duration::from_millis(100))? else { continue };
         taken.push(picture.taken);
         let ready = now_us();
+        latencies.push(ready - picture.taken);
+        // Decoding takes its time too; DECODE=0 measures the speed without it.
+        if !decode {
+            bytes += picture.data.len();
+            continue;
+        }
         bytes += picture.data.len();
         if let Some(decoded) = decoder.decode(&picture.data, spare.take())? {
             if let Some(stamp) = stamp::read_pixels(&decoded.data, decoded.width * 4, decoded.width) {
@@ -77,12 +84,17 @@ fn main() -> Result<()> {
         source.engine(),
         (cpu_us() - cpu) as f64 / 1e4 / seconds
     );
+    latencies.sort_unstable();
+    let latency = |share: usize| latencies.get(latencies.len() * share / 100).map_or(0.0, |us| *us as f64 / 1000.0);
+    println!("captured to encoded {:.1} ms (p95 {:.1})", latency(50), latency(95));
+    let read = stamps.len();
     stamps.dedup();
     ages.sort_unstable();
     if let (Some(typical), Some(late)) = (ages.get(ages.len() / 2), ages.get(ages.len() * 95 / 100)) {
         let gap = stamps.windows(2).map(|pair| pair[1].saturating_sub(pair[0])).max().unwrap_or(0);
         println!(
-            "{:.1} different test pictures per second, longest gap {gap} ms, drawn to encoded {typical} ms (p95 {late})",
+            "{read} of {} stamps read, {:.1} different test pictures per second, longest gap {gap} ms, drawn to encoded {typical} ms (p95 {late})",
+            taken.len(),
             stamps.len() as f64 / seconds
         );
     }

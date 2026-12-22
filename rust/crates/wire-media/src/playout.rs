@@ -38,11 +38,12 @@ pub struct Queue<T> {
     /// Not before this time, whatever is due.
     next_at: i64,
     count: u64,
+    replaced: usize,
 }
 
 impl<T> Default for Queue<T> {
     fn default() -> Queue<T> {
-        Queue { playout: Playout::default(), waiting: VecDeque::new(), next_at: 0, count: 0 }
+        Queue { playout: Playout::default(), waiting: VecDeque::new(), next_at: 0, count: 0, replaced: 0 }
     }
 }
 
@@ -64,12 +65,18 @@ impl<T> Queue<T> {
         // Of several that are due only the newest would be seen.
         while self.waiting.get(1).is_some_and(|(due, ..)| *due <= now) {
             self.waiting.pop_front();
+            self.replaced += 1;
         }
         if self.next_at.max(self.waiting.front()?.0) > now {
             return None;
         }
         self.next_at = now + refresh;
         self.waiting.pop_front().map(|(_, number, picture)| (number, picture))
+    }
+
+    /// Pictures that were left out because a newer one was due as well.
+    pub fn replaced(&self) -> usize {
+        self.replaced
     }
 
     /// Microseconds until `take` has something.
@@ -117,7 +124,7 @@ mod tests {
         assert_eq!((queue.take(0, 10), queue.due(0)), (None, None));
         queue.add(1000, 2000, "a");
         queue.add(1100, 2100, "b");
-        assert_eq!(queue.take(2100, 6000), Some((1, "b")));
+        assert_eq!((queue.take(2100, 6000), queue.replaced()), (Some((1, "b")), 1));
         queue.add(1200, 2200, "c");
         assert_eq!((queue.take(2200, 6000), queue.due(2200)), (None, Some(5900)));
         assert_eq!(queue.take(8100, 6000), Some((2, "c")));

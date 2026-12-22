@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use wire_media::clock::now_us;
@@ -5,14 +7,14 @@ use wire_media::software::Pixels;
 use wire_media::stamp;
 use wire_media::video::Result;
 use wire_media::windows::gpu::Gpu;
-use wire_media::windows::window::{Screen, Window};
+use wire_media::windows::window::{Screen, Window, wait_for_desktop};
 
 use super::{HEIGHT, STRIDE, WIDTH};
 
 /// Always draws by its own clock, 60 times a second when nothing else is asked for.
 pub fn run(title: &str, free: Option<i64>, scenery: &[u8]) -> Result<()> {
     let interval = 1_000_000 / free.unwrap_or(60);
-    let window = Window::open(title, (WIDTH as u32, HEIGHT as u32))?;
+    let window = Window::open_bare(title, (WIDTH as u32, HEIGHT as u32))?;
     let gpu = Gpu::open()?;
     let mut screen = Screen::new(&gpu, &window)?;
     // The scenery is handed over once and only moved, so the test does not slow down the desktop.
@@ -21,14 +23,30 @@ pub fn run(title: &str, free: Option<i64>, scenery: &[u8]) -> Result<()> {
     let small = gpu.picture((stamp::WIDTH as u32, stamp::ROWS as u32))?;
     let mut pixels = vec![0; stamp::WIDTH * 4 * stamp::ROWS];
     let (mut due, mut count) = (now_us(), 0);
-    let (mut shown, mut said) = (0, now_us());
+    let (mut shown, mut said, mut before) = (0, now_us(), 0);
+    let desktop = Arc::new(AtomicU32::new(0));
+    let counter = desktop.clone();
+    std::thread::spawn(move || {
+        while wait_for_desktop() {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    });
     while !window.closed() {
         due = (due + interval).max(now_us() - interval);
         std::thread::sleep(Duration::from_micros((due - now_us()).max(0) as u64));
         shown += usize::from(screen.shown().is_some());
         if now_us() - said > 5_000_000 {
-            println!("{:.1} per second on the screen", shown as f64 / 5.0);
-            (shown, said) = (0, now_us());
+            println!(
+                "{:.1} per second drawn, {:.1} seen on the screen; the desktop is put together {:.1} times per second, monitor {:.1} Hz",
+                (count - before) as f64 / 5.0,
+                shown as f64 / 5.0,
+                desktop.swap(0, Ordering::Relaxed) as f64 / 5.0,
+                1e6 / window.refresh() as f64
+            );
+            (shown, said, before) = (0, now_us(), count);
+        }
+        if !screen.ready() {
+            continue;
         }
         let Some((buffer, size)) = screen.buffer(&window)? else { continue };
         stamp::draw(&mut pixels, stamp::WIDTH * 4, (now_us() / 1000) as u32);

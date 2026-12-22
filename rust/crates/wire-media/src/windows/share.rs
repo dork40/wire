@@ -113,9 +113,10 @@ impl Source for ScreenSource {
         };
         self.gpu.copy(&captured.texture, &picture);
         self.picture = Some(picture);
-        let taken = captured.taken;
+        let coded = self.encode(captured.taken);
+        // Only now: the copy above is a job for the GPU, and Windows draws into the original as soon as it has it back.
         drop(captured);
-        self.encode(taken)
+        coded
     }
 
     fn want_keyframe(&mut self) {
