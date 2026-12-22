@@ -941,13 +941,16 @@ def enable_terminal_color() -> None:
         pass
 
 
-def ensure_local_directory() -> None:
-    """Start the bundled directory only when one is not already listening."""
+def ensure_local_directory() -> Optional[subprocess.Popen]:
+    """Start the bundled directory only when one is not already listening.
+
+    Returns the process we started, so main() can stop it again. It listens on
+    this machine only, unless WIRE_HOST asks for more."""
     probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     probe.settimeout(0.2)
     try:
-        probe.connect(("127.0.0.1", 47666))
-        return
+        probe.connect(("127.0.0.1", DEFAULT_DIRECTORY_PORT))
+        return None
     except OSError:
         pass
     finally:
@@ -958,15 +961,17 @@ def ensure_local_directory() -> None:
             if getattr(sys, "frozen", False)
             else [sys.executable, str(Path(__file__).with_name("wire-server.py"))]
         )
-        subprocess.Popen(
+        server = subprocess.Popen(
             server_command,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            env={"WIRE_HOST": "127.0.0.1", **os.environ, "WIRE_PORT": str(DEFAULT_DIRECTORY_PORT)},
         )
         time.sleep(0.2)
+        return server
     except OSError:
-        pass
+        return None
 
 
 def local_directory_requested() -> bool:
@@ -974,7 +979,10 @@ def local_directory_requested() -> bool:
     if os.environ.get("WIRE_LOCAL_DIRECTORY") == "1":
         return True
     try:
-        return load_directory_config()["host"].lower() in ("localhost", "127.0.0.1", "::1")
+        configured = load_directory_config()
+        # Any other port is a server the user runs; ours would not even be used.
+        return (configured["host"].lower() in ("localhost", "127.0.0.1", "::1")
+                and configured["port"] == DEFAULT_DIRECTORY_PORT)
     except (OSError, ValueError, KeyError, json.JSONDecodeError):
         return False
 
@@ -3594,20 +3602,33 @@ class Wire:
             return
         self.p2p_ready(name, sock)
 
-    def open_p2p_room(self, name: str, public_value: str, sign_public_value: str, identity_signature: str) -> None:
-        """Turn a directory "accepted" into a direct, encrypted room."""
-        public, _ = self.verify_directory_peer(name, public_value, sign_public_value, identity_signature)
+    def room_accepted(self, name: str, public_value: str, sign_public_value: str, identity_signature: str) -> None:
+        """Turn a directory "accepted" into a direct, encrypted room.
+
+        Runs on the directory reader thread up to p2p_expect: the friend's
+        offer can be the very next packet, and it is dropped unless we already
+        expect them. Only the slow part goes to a worker."""
+        try:
+            public, _ = self.verify_directory_peer(name, public_value, sign_public_value, identity_signature)
+        except Exception as exc:
+            reason = safe_terminal_text(exc) or "the directory sent a bad signature"
+            say(f"\nroom with {safe_terminal_text(name)} refused: {reason}")
+            return
         link = self.links.pop(name.lower(), None)
         if link and link.sock and not getattr(link.sock, "closed", False):
-            self.attach(link)
+            self.start_worker(self.attach, link)
             return
-        event = self.p2p_expect(name, public, "room")
+        self.start_worker(self.open_p2p_room, name, self.p2p_expect(name, public, "room"))
+
+    def open_p2p_room(self, name: str, event: threading.Event) -> None:
         if self.p2p and self.p2p.offers_to(name):
             self.p2p_dial(name)
         if event.wait(P2P_CONNECT_SECONDS) or self.closing.is_set():
             return
         with self.p2p_lock:
-            self.p2p_expected.pop(name.lower(), None)
+            entry = self.p2p_expected.get(name.lower())
+            if entry and entry["event"] is event:
+                self.p2p_expected.pop(name.lower(), None)
         say(f"connection refused: could not reach {safe_terminal_text(name)} peer-to-peer")
 
     def ensure_link(self, member: dict) -> Peer:
@@ -4030,7 +4051,7 @@ class Wire:
                     if blocked:
                         say(f"ignored room from blocked user {packet['name']}")
                         continue
-                    self.start_worker(self.open_p2p_room, packet["name"], packet["public"], packet["sign_public"], packet["identity_signature"])
+                    self.room_accepted(packet["name"], packet["public"], packet["sign_public"], packet["identity_signature"])
                 elif kind == "p2p_signal":
                     sender = packet.get("from")
                     if self.p2p and isinstance(sender, str) and not self.is_blocked(sender):
@@ -4435,8 +4456,15 @@ def main() -> None:
         print(render_help(" ".join(sys.argv[2:])))
         return
     enable_terminal_color()
-    if local_directory_requested():
-        ensure_local_directory()
+    local_server = ensure_local_directory() if local_directory_requested() else None
+    try:
+        run_client()
+    finally:
+        if local_server:
+            local_server.terminate()
+
+
+def run_client() -> None:
     app = Wire()
     print(f"wire  {wire_version()}\ntype /help")
     # Do not make startup depend on GitHub being reachable. The background
