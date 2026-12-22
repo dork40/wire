@@ -270,6 +270,9 @@ fn a_group_call_connects_everyone_with_everyone() {
     let mut people: Vec<Client> = Vec::new();
     for (n, name) in names.into_iter().enumerate() {
         devices(homes[n].path(), &name[..1]);
+        // Auto volume and noise removal change the loudness of made-up tones by themselves. This is about who hears whom.
+        let plain = r#"{"voice_mode": "open", "notifications": false, "voice_echo": false, "voice_noise": 0, "voice_gain": false}"#;
+        std::fs::write(homes[n].path().join("data/wire/settings.json"), plain).unwrap();
         people.push(Client::start(Program::Rust, name, homes[n].path(), &server));
         people[n].sign_up();
     }
