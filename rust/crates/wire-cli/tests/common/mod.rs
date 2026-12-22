@@ -15,6 +15,8 @@ use tempfile::TempDir;
 /// Not 127.0.0.1: for that address `wire.py` starts a second server of its own on port 47666,
 /// reachable from the network, and leaves it running.
 pub const HOST: &str = "127.0.0.2";
+/// Trusted by the programs when a test has made it. Only nat_lab.sh has a /run where that is possible.
+pub const TEST_ROOT: &str = "/run/wire-test-root.pem";
 pub const PASSWORD: &str = "correct horse battery 9";
 
 pub fn python() -> String {
@@ -116,6 +118,9 @@ pub fn prepare(command: &mut Command, home: &Path, server: &Server) {
     std::fs::write(programs.join("notify-send"), note).unwrap();
     std::fs::set_permissions(programs.join("notify-send"), PermissionsExt::from_mode(0o755)).unwrap();
     let path = format!("{}:{}", programs.display(), std::env::var("PATH").unwrap());
+    if Path::new(TEST_ROOT).exists() {
+        command.env("SSL_CERT_FILE", TEST_ROOT);
+    }
     command
         .env("HOME", home)
         .env("PATH", path)

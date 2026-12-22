@@ -92,7 +92,8 @@ need the portal with PipeWire, which is not written.
 
 - Tested against the Python client in network namespaces (`wire-cli/tests/nat_lab.sh`): two home routers with
   STUN only, and routers that let nothing through except to a coturn server, over UDP and over TCP.
-- `turns:` (TLS) is written, with the Mozilla root certificates, but **not tested**.
+- `turns:` (TLS) uses the Mozilla root certificates, plus those in the file `SSL_CERT_FILE` names, as OpenSSL and Python do. Tested between
+  two Rust clients and with Python (2026-12-22): TLS ended in front of coturn's TCP port. An unknown certificate is refused.
 - `WIRE_STUN=host:port` replaces Google's STUN server, empty turns it off.
 - str0m starts its checks only after a first `Input::Timeout`. Without it the answering side stays silent, which
   works on one network and fails between two routers.
@@ -333,3 +334,13 @@ tested.
   freeze stays at 1.2 to 1.6 s, and full bitrate takes up to 30 s to come back in some runs. Not good yet.
 - **Hostile input:** proptest for frames, a whole room with an authenticated but malicious peer, signals, sound packets and SDP.
   The third-party decoders (H.264, WebP, PNG) were not fuzzed.
+
+## 13. Limits (2026-12-22)
+
+- **A room never waits for its peer.** What cannot be sent yet is kept in a list, and the room goes on reading. Before, a peer who took
+  nothing stopped the room, then the connection (confirmations were no longer read either), and could stop the whole client.
+  After 1000 waiting answers nothing more is read from that peer. Closing sends what is left for at most 2 s.
+- **Four connections at a time** can be begun by one person. Each needs sockets; 20 offers at once were all answered before.
+- **Groups are confirmed after every login.** One we were removed from while offline is forgotten with the second list, about 1 s later.
+  Its members get no answers, and so no addresses, any more.
+- **A failed download tells the sender** with `file_relay_abort` or `image_abort`. Python knows these only from the sender and ignores them.

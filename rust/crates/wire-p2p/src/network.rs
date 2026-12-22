@@ -7,6 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rtc_turn::client::{Client as TurnClient, ClientConfig, Event as TurnEvent};
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject as _;
 use sansio::Protocol as _;
 use str0m::net::Transmit;
 use str0m::{Candidate, Rtc};
@@ -351,7 +353,12 @@ impl Transport {
             None => drop(tokio::spawn(run_stream(tcp, to_write, arrived))),
             Some(host) => {
                 let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-                let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+                let mut roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+                // For a relay with a certificate of one's own; OpenSSL, and so the Python client, reads it as well.
+                if let Some(file) = std::env::var_os("SSL_CERT_FILE") {
+                    let more = CertificateDer::pem_file_iter(file).into_iter().flatten().flatten();
+                    roots.add_parsable_certificates(more);
+                }
                 let config = rustls::ClientConfig::builder_with_provider(provider)
                     .with_safe_default_protocol_versions()
                     .map_err(|_| Error::Invalid("TLS is not available"))?
