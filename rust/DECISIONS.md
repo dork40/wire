@@ -109,3 +109,38 @@ Wire has to run well on old and weak machines, so nothing may depend on a GPU ex
   a software implementation is chosen by itself when no hardware encoder or decoder works, or when the GPU
   cannot take the compositor's images. It starts low (720p30 or 540p30) and steps by measured encoding time.
 - Chat, files and voice never load `wire-media`'s GPU code.
+
+## 8. Screen share transport (2026-12-21)
+
+One WebRTC connection per share, like Python. str0m packs, paces, estimates the bandwidth (transport-cc) and repeats
+lost packets; `transport.rs` asks for keyframes, `rate.rs` picks the bitrate, `playout.rs` decides when to show.
+
+1080p60 test window at 20 Mbit/s, 30 s each, two network namespaces with netem on both directions, 5 ms delay each
+way. The viewer reads a time stamp out of every decoded picture and the compositor reports when it was on the screen
+(`cargo run -p wire-media --example share`). Sender and viewer run on the same laptop and GPU.
+
+| loss | shown per second | gaps p99 / longest | drawn to shown, median (p95) |
+|---|---|---|---|
+| 0 % | 57.9 | 30 / 48 ms | 55 ms (64) |
+| 2 % | 57.0 | 36 / 48 ms | 75 ms (85) |
+| 5 % | 56.7 | 36 / 61 ms | 91 ms (112) |
+| 2 %, unchanged str0m | 14.7 | 1939 / 2982 ms | |
+| 5 %, unchanged str0m | 9.9 | 1388 / 5860 ms | |
+
+CPU 6 to 7 % of a core for the sender and 11 % for the viewer, which includes copying pictures out of the GPU to read
+the stamp. These are debug builds.
+
+What made the difference, each found by measuring:
+
+- **A changed copy of str0m** (`vendor/str0m/WIRE.md`): the original forgets a lost packet after 100 more packets,
+  50 ms at this bitrate, and the share then waits for keyframes that lose packets too.
+- **Work ahead by up to 1 ms.** Timers have millisecond steps, the pacer sends in smaller ones. Waiting for every
+  timer limited the share to about 7 Mbit/s, and str0m took that for the capacity of the network.
+- **Playout** holds pictures until 95 % of the recent ones would have arrived in time, at most 60 ms. Without it, up
+  to a third of the pictures fell into the same screen refresh as the next and were never seen.
+- Do not wait for the compositor's frame callback before showing: it comes after the GPU has finished, 12 to 18 ms
+  later, and cost 10 pictures per second.
+- Changing the bitrate restarts the VA-API encoder and costs a keyframe, so `rate.rs` ignores small changes.
+
+Still open: more than 60 fps, a real Wi-Fi link, two shares at once, H.264 above 1080p with old viewers, and all of
+section 7 for video.
