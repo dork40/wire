@@ -47,6 +47,7 @@ fn rooms(programs: [Program; 2], work: impl FnOnce(&mut Client, &mut Client, &Pa
     work(&mut a, &mut b, home_a.path());
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]
 fn both_share_at_once_and_stopping_one_leaves_the_other() {
@@ -101,6 +102,7 @@ fn a_share_can_be_declined_and_cancelled() {
 }
 
 /// The line Windows draws. Elsewhere there is none, and wire says so instead of pretending.
+#[cfg(unix)]
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]
 fn the_outline_can_be_asked_for_and_the_status_never_hides_a_share() {

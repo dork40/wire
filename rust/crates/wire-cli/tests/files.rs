@@ -75,15 +75,19 @@ fn small_things(from: &mut Client, to: &mut Client, from_home: &Path, to_home: &
     assert_eq!(all_files(to_home).len(), 2);
 
     // Names that mean something to other systems or to a careless receiver.
-    for name in ["..\\..\\up.txt", "con.txt", "a:b?.txt", ".hidden"] {
-        let file = folder.join(name);
-        fs::write(&file, name).unwrap();
-        from.send(&format!("/send {}", file.display()));
-        let odd = code(to, "file");
-        to.send(&format!("/file accept {odd}"));
-        to.wait("file received and verified");
+    // These include Windows-reserved names and invalid characters, so only run on Unix.
+    #[cfg(unix)]
+    {
+        for name in ["..\\..\\up.txt", "con.txt", "a:b?.txt", ".hidden"] {
+            let file = folder.join(name);
+            fs::write(&file, name).unwrap();
+            from.send(&format!("/send {}", file.display()));
+            let odd = code(to, "file");
+            to.send(&format!("/file accept {odd}"));
+            to.wait("file received and verified");
+        }
+        assert_eq!(all_files(to_home).len(), 6, "all in the folder for them");
     }
-    assert_eq!(all_files(to_home).len(), 6, "all in the folder for them");
 
     // An image. Python would make a WebP of a large one without --original.
     let image = folder.join("cat.png");
