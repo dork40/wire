@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- A contacts or history file that cannot be read is no longer treated as empty
+  and saved over. Wire tells you, saves a copy next to it
+  (`<file>.unreadable-...`), and leaves the bytes alone. Damaged history: new
+  messages start a new file. Damaged contacts: new rooms are refused, because
+  safety keys cannot be checked; put back a good copy or type `/contacts reset`.
+- The same goes for the saved server identities (`directory-keys.json`).
+- Two people connecting at the same moment could lose one saved safety key.
+- A room request from someone whose key changed no longer drops the directory
+  connection.
+
 ## 1.8.1
 
 Fixes from the laptop full test (live multi-client harness in `tests/harness.py`,

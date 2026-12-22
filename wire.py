@@ -323,6 +323,32 @@ def replace_private_bytes(target: Path, payload: bytes) -> None:
         temporary.unlink(missing_ok=True)
 
 
+class UnreadableFile(ValueError):
+    """A private file exists but cannot be read, decrypted or understood.
+
+    `copy` is where its bytes were saved aside, or None when even the raw
+    bytes could not be read or the copy could not be written."""
+    def __init__(self, message: str, path: Path, damaged: bool = False, copy: Optional[Path] = None) -> None:
+        super().__init__(message)
+        self.path, self.damaged, self.copy = path, damaged, copy
+
+
+def aside_path(path: Path, data: Optional[bytes]) -> Path:
+    """Name for the kept copy; the same bytes always get the same name."""
+    label = hashlib.sha256(data).hexdigest()[:16] if data is not None else uuid.uuid4().hex[:16]
+    return path.with_name(f"{path.name}.unreadable-{label}")
+
+
+def copy_unreadable(path: Path, data: bytes) -> Optional[Path]:
+    copy = aside_path(path, data)
+    try:
+        if not copy.exists() or copy.read_bytes() != data:
+            replace_private_bytes(copy, data)
+        return copy
+    except OSError:
+        return None
+
+
 def pin_directory_public(host: str, port: int, server_public: bytes) -> None:
     if len(server_public) != 32:
         raise ConnectionError("directory TLS identity is invalid")
@@ -338,9 +364,13 @@ def pin_directory_public(host: str, port: int, server_public: bytes) -> None:
     try:
         pins = json.loads(DIRECTORY_KEYS_FILE.read_text(encoding="utf-8"))
         if not isinstance(pins, dict):
-            pins = {}
-    except (OSError, json.JSONDecodeError):
+            raise ValueError("not a list of servers")
+    except FileNotFoundError:
         pins = {}
+    except (OSError, ValueError) as exc:
+        # Starting over here would trust whatever key the server shows now.
+        raise ConnectionError(f"cannot read the saved server identities in {DIRECTORY_KEYS_FILE}, so this server "
+                              "cannot be checked; put back a good copy, or move that file away to start over") from exc
     encoded = b64(server_public)
     if endpoint in pins and not hmac.compare_digest(str(pins[endpoint]), encoded):
         raise ConnectionError("SAFETY WARNING: directory identity changed; connection refused")
@@ -378,9 +408,10 @@ def open_directory_socket(host: str, port: int, timeout: float) -> tuple[ssl.SSL
 
 
 def load_users() -> dict:
-    if not USERS.exists():
+    try:
+        users = json.loads(USERS.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {}
-    users = json.loads(USERS.read_text(encoding="utf-8"))
     # Older releases stored the complete password-derived encryption key as a
     # password "check". Fernet authentication already verifies the password,
     # so delete that dangerous duplicate immediately, before login.
@@ -1249,6 +1280,7 @@ class Wire:
         self.directory_public: Optional[bytes] = None
         self.turn_configured = False
         self.history_lock = threading.Lock()
+        self.contacts_lock = threading.RLock()
         self.peers: dict[str, Peer] = {}
         self.room: Optional[str] = None
         self.listener: Optional[socket.socket] = None
@@ -1377,6 +1409,10 @@ class Wire:
         self.history_key = base64.urlsafe_b64encode(secret)
         self.account_secret = secret
         say(f"signed in as {self.name}")
+        try:
+            self.contacts()
+        except UnreadableFile:
+            pass  # contacts() has told the user; rooms are refused until it is fixed
         try:
             self.connect_server()
         except (OSError, ConnectionError, ValueError) as exc:
@@ -1600,37 +1636,96 @@ class Wire:
         self.require_login()
         return CONTACTS_DIR / f"{self.name.lower()}.wire"
 
-    def contacts(self) -> dict:
-        """Return the signed-in user's encrypted local friend and block lists."""
-        empty = {"friends": [], "blocked": [], "identities": {}}
-        if not self.history_key:
-            return empty
-        path = self.contacts_path()
-        if not path.exists():
-            return empty
+    def read_encrypted_json(self, path: Path, check: Callable[[object], bool], what: str,
+                            if_damaged: str, if_closed: str) -> object:
+        """Decrypt one private JSON file. None means there is no such file.
+
+        A file that is there but cannot be used raises UnreadableFile, so no
+        caller can mistake it for an empty one and save over it."""
+        data = None
         try:
-            payload = Fernet(self.history_key).decrypt(path.read_bytes())
-            contacts = json.loads(payload.decode("utf-8"))
-            if not isinstance(contacts, dict):
-                return empty
-            return {
-                "friends": [name for name in contacts.get("friends", []) if isinstance(name, str)],
-                "blocked": [name for name in contacts.get("blocked", []) if isinstance(name, str)],
-                "identities": contacts.get("identities", {}) if isinstance(contacts.get("identities"), dict) else {},
-            }
-        except Exception:
-            return empty
+            data = path.read_bytes()
+            value = json.loads(Fernet(self.history_key).decrypt(data).decode("utf-8"))
+            if not check(value):
+                raise ValueError("unexpected contents")
+            return value
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, InvalidToken) as exc:
+            error = UnreadableFile(f"cannot read {what}", path, damaged=data is not None,
+                                   copy=copy_unreadable(path, data) if data is not None else None)
+            self.warn_unreadable(error, exc, if_damaged if error.damaged else if_closed)
+            raise error from exc
+
+    def warn_unreadable(self, error: UnreadableFile, cause: Exception, advice: str) -> None:
+        """Say it once per file and damage, not on every message."""
+        warned = self.__dict__.setdefault("_unreadable_warned", set())
+        mark = (error.path, error.copy, error.damaged)
+        if mark in warned:
+            return
+        warned.add(mark)
+        reason = "it is damaged or was saved with another key" if error.damaged else str(cause)
+        kept = f"\nA copy was saved to {error.copy}" if error.copy else ""
+        say(f"\nWARNING: Wire {error}: {reason}.\nFile: {error.path}{kept}\n{advice}")
+
+    @staticmethod
+    def valid_contacts(value: object) -> bool:
+        return (isinstance(value, dict)
+                and all(isinstance(value.get(key, []), list) for key in ("friends", "blocked"))
+                and isinstance(value.get("identities", {}), dict)
+                and all(isinstance(item, dict) for item in value.get("identities", {}).values()))
+
+    def contacts(self) -> dict:
+        """Return the signed-in user's encrypted local friend and block lists.
+
+        Raises UnreadableFile when the file is there but cannot be read."""
+        contacts = None
+        if self.history_key:
+            advice = ("It holds your block list and your friends' safety keys, so new rooms are refused for now.\n"
+                      "Put back a good copy of the file, or type /contacts reset to start a new one (the old file is kept).")
+            contacts = self.read_encrypted_json(self.contacts_path(), self.valid_contacts, "your contacts file",
+                                                if_damaged=advice, if_closed=advice)
+        contacts = contacts or {}
+        return {
+            "friends": [name for name in contacts.get("friends", []) if isinstance(name, str)],
+            "blocked": [name for name in contacts.get("blocked", []) if isinstance(name, str)],
+            "identities": contacts.get("identities", {}),
+        }
 
     def save_contacts(self, contacts: dict) -> None:
         self.require_login()
         if not self.history_key:
             raise ValueError("sign in first")
         payload = json.dumps(contacts, separators=(",", ":")).encode("utf-8")
-        replace_private_bytes(self.contacts_path(), Fernet(self.history_key).encrypt(payload))
+        with self.contacts_lock:
+            self.contacts()  # raises instead of replacing a file we cannot read
+            replace_private_bytes(self.contacts_path(), Fernet(self.history_key).encrypt(payload))
+
+    def reset_contacts(self) -> None:
+        """Move an unreadable contacts file aside; only ever on the user's request."""
+        self.require_login()
+        with self.contacts_lock:
+            try:
+                self.contacts()
+            except UnreadableFile as exc:
+                kept = exc.copy or aside_path(exc.path, None)
+                exc.path.replace(kept)
+            else:
+                raise ValueError("your contacts file is fine; nothing to reset")
+        say(f"started a new contacts file; the old one is kept at {kept}")
+        say("your block list is empty and the next key each friend shows will be trusted;"
+            " compare /safety <name> with them, and /block people again")
 
     def verify_peer_identity(self, name: str, public: bytes, sign_public: bytes) -> None:
         """Trust a peer on first use and reject silent identity-key changes."""
-        contacts = self.contacts()
+        with self.contacts_lock:
+            self.check_peer_identity(name, public, sign_public)
+
+    def check_peer_identity(self, name: str, public: bytes, sign_public: bytes) -> None:
+        try:
+            contacts = self.contacts()
+        except UnreadableFile as exc:
+            raise ValueError(f"{exc}, so {name}'s safety key cannot be checked; connection refused") from exc
         identities = contacts.setdefault("identities", {})
         key = name.lower()
         current = identities.get(key)
@@ -1650,23 +1745,28 @@ class Wire:
             raise ValueError("username must be 3-24 letters/numbers")
         if username.lower() == self.name.lower():
             raise ValueError("you cannot add yourself")
-        contacts = self.contacts()
-        other_name = "blocked" if list_name == "friends" else "friends"
-        target = contacts[list_name]
-        if add:
-            contacts[other_name] = [item for item in contacts[other_name] if item.lower() != username.lower()]
-            if not any(item.lower() == username.lower() for item in target):
-                target.append(username)
-            if list_name == "blocked":
-                peer = self.peers.pop(username.lower(), None)
-                if peer and self.room == username.lower():
-                    self.room = None
-        else:
-            contacts[list_name] = [item for item in target if item.lower() != username.lower()]
-        self.save_contacts(contacts)
+        with self.contacts_lock:
+            contacts = self.contacts()
+            other_name = "blocked" if list_name == "friends" else "friends"
+            target = contacts[list_name]
+            if add:
+                contacts[other_name] = [item for item in contacts[other_name] if item.lower() != username.lower()]
+                if not any(item.lower() == username.lower() for item in target):
+                    target.append(username)
+                if list_name == "blocked":
+                    peer = self.peers.pop(username.lower(), None)
+                    if peer and self.room == username.lower():
+                        self.room = None
+            else:
+                contacts[list_name] = [item for item in target if item.lower() != username.lower()]
+            self.save_contacts(contacts)
 
     def is_blocked(self, username: str) -> bool:
-        return any(item.lower() == username.lower() for item in self.contacts()["blocked"])
+        try:
+            blocked = self.contacts()["blocked"]
+        except UnreadableFile:
+            return True  # the block list is unknown, so let nobody through
+        return any(item.lower() == username.lower() for item in blocked)
 
     def show_friends(self) -> None:
         self.server_send({"type": "friends_list"})
@@ -1748,7 +1848,7 @@ class Wire:
                         or len(record.get("text", "")) > MAX_MESSAGE_CHARS):
                     continue
                 with self.history_lock:
-                    records = self.read_history(peer_name)
+                    records = self.history_for_writing(peer_name)
                     existing = next((index for index, saved in enumerate(records) if saved.get("id") == message_id), None)
                     if existing is None:
                         records.append(record)
@@ -2027,24 +2127,54 @@ class Wire:
         save_users(users)
         for path in HISTORY_DIR.glob(f"{self.name.lower()}--*.wire"):
             path.unlink(missing_ok=True)
+        for path in HISTORY_DIR.glob(f"{self.name.lower()}--*.wire.unreadable-*"):
+            path.unlink(missing_ok=True)
+        for path in CONTACTS_DIR.glob(f"{self.name.lower()}.wire.unreadable-*"):
+            path.unlink(missing_ok=True)
         self.contacts_path().unlink(missing_ok=True)
         say(f"deleted local account {self.name}; the username remains reserved on Wire")
         self.close()
 
     def read_history(self, peer_name: str) -> list[dict]:
+        """Saved messages for display; an unreadable file is reported and shown as empty.
+
+        Anything that saves afterwards must use history_for_writing."""
+        try:
+            return self.load_history(peer_name)
+        except UnreadableFile:
+            return []
+
+    def load_history(self, peer_name: str) -> list[dict]:
         if not self.history_key:
             return []
         path = self.history_path(peer_name)
-        if not path.exists():
+        plaintext = self.cached_history_plaintext(path)
+        if plaintext is not None:
+            return json.loads(plaintext.decode("utf-8"))
+        records = self.read_encrypted_json(
+            path, lambda value: isinstance(value, list), f"your saved messages with {safe_terminal_text(peer_name)}",
+            if_damaged="Nothing was deleted. New messages go in a new file; the old one is kept next to it.",
+            if_closed="The file was left alone. Until it opens again, new messages are shown but not being saved.")
+        if records is None:
             return []
+        self.remember_history_plaintext(path, json.dumps(records, separators=(",", ":")).encode("utf-8"))
+        return records
+
+    def history_for_writing(self, peer_name: str) -> list[dict]:
+        """Records to build the next save on. Call with history_lock held.
+
+        A damaged file is moved aside first, so the save cannot replace it. A
+        file that merely cannot be opened (permissions, disk error) may be
+        fine, so it stays put and UnreadableFile stops the save."""
         try:
-            plaintext = self.cached_history_plaintext(path)
-            if plaintext is None:
-                plaintext = Fernet(self.history_key).decrypt(path.read_bytes())
-                self.remember_history_plaintext(path, plaintext)
-            records = json.loads(plaintext.decode("utf-8"))
-            return records if isinstance(records, list) else []
-        except Exception:
+            return self.load_history(peer_name)
+        except UnreadableFile as exc:
+            if not exc.damaged:
+                raise
+            try:
+                exc.path.replace(exc.copy or aside_path(exc.path, None))
+            except OSError:
+                raise exc from None
             return []
 
     def cached_history_plaintext(self, path: Path) -> bytes | None:
@@ -2090,7 +2220,11 @@ class Wire:
             # new line costs one record encode instead of a full parse+encode.
             parts = self.cached_history_parts(path)
             if parts is None:
-                parts = [json.dumps(saved, separators=(",", ":")).encode("utf-8") for saved in self.read_history(peer_name)]
+                try:
+                    saved_records = self.history_for_writing(peer_name)
+                except UnreadableFile:
+                    return message_id  # shown, but not saved; the user has been told
+                parts = [json.dumps(saved, separators=(",", ":")).encode("utf-8") for saved in saved_records]
             parts = parts[-499:] + [json.dumps(record, separators=(",", ":")).encode("utf-8")]
             plaintext = b"[" + b",".join(parts) + b"]"
             encrypted = Fernet(self.history_key).encrypt(plaintext)
@@ -2104,6 +2238,8 @@ class Wire:
             raise ValueError("sign in first")
         path = self.history_path(peer_name)
         with self.history_lock:
+            if self.cached_history_plaintext(path) is None:
+                self.history_for_writing(peer_name)  # moves a damaged file aside
             records = records[-500:]
             parts = self.replaced_history_parts(path, records, changed)
             if parts is None:
@@ -3769,7 +3905,12 @@ class Wire:
                     name, public, sign_public_value, identity_signature = packet["from"], packet["public"], packet.get("sign_public"), packet.get("identity_signature")
                     if not isinstance(sign_public_value, str) or not isinstance(identity_signature, str):
                         raise ValueError("directory sent an unsigned identity")
-                    self.verify_directory_peer(name, public, sign_public_value, identity_signature)
+                    try:
+                        self.verify_directory_peer(name, public, sign_public_value, identity_signature)
+                    except ValueError as exc:
+                        # One refused person must not cost us the directory connection.
+                        say(f"\nignored room request from {safe_terminal_text(name)}: {safe_terminal_text(exc)}")
+                        continue
                     if self.is_blocked(name):
                         say(f"\nignored room request from blocked user {name}")
                         continue
@@ -3881,7 +4022,12 @@ class Wire:
                     say(f"online {packet.get('online', 0)}; accounts {packet.get('accounts', 0)}; groups {packet.get('groups', 0)}")
                     say(f"queued packets {packet.get('queued_packets', 0)}; TURN {'enabled' if packet.get('turn') else 'disabled'}")
                 elif kind == "accepted":
-                    if self.is_blocked(packet["name"]):
+                    try:
+                        blocked = any(item.lower() == packet["name"].lower() for item in self.contacts()["blocked"])
+                    except UnreadableFile as exc:
+                        say(f"ignored room from {safe_terminal_text(packet['name'])}: {exc}")
+                        continue
+                    if blocked:
                         say(f"ignored room from blocked user {packet['name']}")
                         continue
                     self.start_worker(self.open_p2p_room, packet["name"], packet["public"], packet["sign_public"], packet["identity_signature"])
@@ -4146,6 +4292,7 @@ HELP_SECTIONS = [
         ("/friends", "Friends, who is online, pending requests."),
         ("/friend add|accept|decline|remove <name>", "Manage friends."),
         ("/block|unblock <name>", "Block someone; /blocked lists them."),
+        ("/contacts reset", "Start a new contacts file if the old one cannot be read."),
         ("/identity", "Your own safety fingerprint."),
         ("/fingerprint <name>", "Someone else's fingerprint."),
         ("/safety <name>", "Safety number shared with a connected friend."),
@@ -4421,6 +4568,10 @@ def main() -> None:
                 elif command == "unblock":
                     app.edit_contact("blocked", argument, add=False)
                     print(f"unblocked: {argument}")
+                elif command == "contacts":
+                    if argument.strip().lower() != "reset":
+                        raise ValueError("use: /contacts reset (starts a new contacts file when the old one cannot be read)")
+                    app.reset_contacts()
                 elif command == "blocked":
                     print("\n".join(app.contacts()["blocked"]) or "no blocked users")
                 elif command == "history":
@@ -4607,10 +4758,14 @@ def main() -> None:
                 elif command == "open":
                     if not argument:
                         raise ValueError("use: open <username>")
+                    if app.name:
+                        app.contacts()  # says so when the block list cannot be read
                     if app.is_blocked(argument):
                         raise ValueError("unblock that user before opening a room")
                     app.server_send({"type": "open", "to": argument})
                 elif command == "accept":
+                    if app.name:
+                        app.contacts()  # says so when the block list cannot be read
                     if app.is_blocked(argument):
                         raise ValueError("unblock that user before accepting")
                     public = app.requests.get(argument.lower())
