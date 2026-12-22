@@ -29,6 +29,7 @@
 - Several Wires on one machine can share that server: when the one that started it
   exits, another one starts it again and reconnects within a few seconds. It stops
   with the last one. A server you run yourself is never replaced.
+- A Wire that is killed or crashes no longer leaves that server running.
 
 ## 1.8.1
 
