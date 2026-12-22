@@ -38,7 +38,7 @@ struct Pair {
 
 async fn pair(open: OpenSource, wish: Wish) -> Pair {
     let servers = IceServers::default();
-    let (pending, offer) = transport::offer(&servers, 10_000_000).await.unwrap();
+    let (pending, offer) = transport::offer(&servers, 10_000_000, false).await.unwrap();
     let (incoming, answer) = transport::answer(&offer, &servers).await.unwrap();
     let outgoing = pending.accept(&answer).unwrap();
     let (tell_sender, sending) = events();
@@ -155,7 +155,7 @@ async fn a_source_that_fails_is_opened_again_and_released_at_the_end() {
 async fn nothing_is_captured_before_the_viewer_is_connected() {
     let (on, opened) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(0)));
     let servers = IceServers::default();
-    let (pending, offer) = transport::offer(&servers, 10_000_000).await.unwrap();
+    let (pending, offer) = transport::offer(&servers, 10_000_000, false).await.unwrap();
     let (incoming, answer) = transport::answer(&offer, &servers).await.unwrap();
     drop(incoming);
     let (tell, sending) = events();

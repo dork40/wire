@@ -20,6 +20,8 @@ pub struct ShareOffer {
     pub size: (u32, u32),
     pub fps: u32,
     pub bitrate: u32,
+    /// What the computer plays comes with it.
+    pub sound: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +50,7 @@ impl ShareOffer {
             size: (number(width, 240..=8192)?, number(height, 240..=8192)?),
             fps: number(&offer["fps"], 1..=240)?,
             bitrate: number(&offer["bitrate"], 0..=1_000_000_000).unwrap_or(0),
+            sound: offer["system_audio"] == true,
         })
     }
 }
@@ -80,7 +83,7 @@ impl ShareSignal {
                 let size = [offer.size.0.clamp(240, 8192), offer.size.1.clamp(240, 8192)];
                 json!({"kind": "webrtc_offer", "id": offer.id, "offer": {
                     "sdp": offer.sdp, "type": "offer", "resolution": size, "fps": offer.fps, "codec": "H264",
-                    "bitrate": offer.bitrate, "system_audio": false, "source": source, "id": offer.id,
+                    "bitrate": offer.bitrate, "system_audio": offer.sound, "source": source, "id": offer.id,
                 }})
             }
             ShareSignal::Answer { id, sdp } => {
@@ -98,7 +101,7 @@ mod tests {
 
     fn offer(kind: ShareKind) -> ShareOffer {
         let id = "a".repeat(32);
-        ShareOffer { id, sdp: "v=0".into(), kind, size: (1920, 1200), fps: 60, bitrate: 20_000_000 }
+        ShareOffer { id, sdp: "v=0".into(), kind, size: (1920, 1200), fps: 60, bitrate: 20_000_000, sound: true }
     }
 
     #[test]

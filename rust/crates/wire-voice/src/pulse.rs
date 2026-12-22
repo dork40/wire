@@ -27,7 +27,7 @@ const WAITING: usize = 8;
 const STALLED: Duration = Duration::from_secs(2);
 const CHECK: Duration = Duration::from_millis(500);
 
-fn connect() -> Result<Client> {
+pub(crate) fn connect() -> Result<Client> {
     let missing = "no sound: PipeWire or PulseAudio is not running";
     let path = pulseaudio::socket_path_from_env().ok_or(missing)?;
     let socket = UnixStream::connect(path).map_err(|error| format!("{missing} ({error})"))?;

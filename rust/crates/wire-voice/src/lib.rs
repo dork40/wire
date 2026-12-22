@@ -8,6 +8,11 @@ pub mod packet;
 #[cfg(target_os = "linux")]
 mod pulse;
 pub mod speech;
+#[cfg(target_os = "linux")]
+pub mod system;
+#[cfg(not(target_os = "linux"))]
+#[path = "system_missing.rs"]
+pub mod system;
 
 pub const RATE: usize = 48_000;
 /// 20 ms, mono.

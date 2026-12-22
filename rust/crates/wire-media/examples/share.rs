@@ -72,7 +72,7 @@ fn target(kind: &str, name: &str) -> Result<Target> {
 
 fn send(runtime: &tokio::runtime::Runtime, what: &Target, [fps, mbit, seconds]: [u32; 3], folder: &Path) -> Result<()> {
     let bitrate = mbit * 1_000_000;
-    let (pending, offer) = runtime.block_on(transport::offer(&IceServers::default(), bitrate))?;
+    let (pending, offer) = runtime.block_on(transport::offer(&IceServers::default(), bitrate, false))?;
     write(folder.join("offer"), &offer);
     let answer = read(folder.join("answer"));
     let mut link = runtime.block_on(async { pending.accept(&answer) })?;

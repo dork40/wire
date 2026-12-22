@@ -118,6 +118,7 @@ pub fn prepare(command: &mut Command, home: &Path, server: &Server) {
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("WIRE_TEST_MEDIA", home.join("camera")) // made-up pictures, no windows
+        .env("WIRE_OPENH264", checkout("rust/target/openh264")) // fetched once, not for every test
         .env_remove("WIRE_DIRECTORY_KEY")
         .env_remove("WIRE_TURN_URL")
         .env("WIRE_STUN", "")

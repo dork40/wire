@@ -1,5 +1,6 @@
 //! `/share`: what the user typed, and the shares that are going on.
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,9 +17,10 @@ use wire_media::synthetic::{Hidden, MadeUp, Seen};
 use wire_media::transport::{self, PendingShare};
 use wire_media::video::fit;
 use wire_p2p::client::Client;
+use wire_voice::system::{self, Listening, Playing};
 
 const USAGE: &str = "use: /share [--window <n|title>] [--monitor <n|name>] [--quality auto|manual] \
-[--res 720p|1080p|1440p|WxH] [--fps 15|24|30|60] | /share windows | /share accept|decline <code> | \
+[--res 720p|1080p|1440p|WxH] [--fps 15|24|30|60] [--audio|--no-audio] | /share windows | /share accept|decline <code> | \
 /share pause|resume|stop|leave|stats|status | /share outline on|off";
 const SIZES: [(u32, u32); 7] =
     [(640, 360), (854, 480), (1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)];
@@ -61,6 +63,7 @@ fn words(text: &str) -> Vec<String> {
 struct Options {
     wish: Wish,
     target: Option<Target>,
+    sound: bool,
 }
 
 /// Titles of windows and the number of displays, for the settings menu.
@@ -70,14 +73,12 @@ pub fn sources() -> (Vec<String>, usize) {
 }
 
 fn parse(words: &[String], targets: &Targets, settings: &Settings) -> Result<Options> {
-    let mut options = Options::default();
+    let mut options = Options { sound: settings.on("stream_system_audio"), ..Options::default() };
     let mut manual = settings.text("stream_profile") != "auto";
     let mut rest = words.iter();
     while let Some(word) = rest.next() {
-        if word == "--audio" {
-            return Err(invalid("system sound is not part of this version yet"));
-        }
-        if word == "--no-audio" {
+        if word == "--audio" || word == "--no-audio" {
+            options.sound = word == "--audio";
             continue;
         }
         let value = rest.next().ok_or_else(|| invalid(USAGE))?;
@@ -196,12 +197,53 @@ struct Ours {
     offered: Instant,
     waiting: Option<(PendingShare, OpenSource)>,
     running: Option<Running>,
+    /// With sound: where its packets go, and what records them.
+    sound: Option<mpsc::Sender<Vec<u8>>>,
+    wants_sound: bool,
+    paused: Arc<AtomicBool>,
+    listening: Option<Listening>,
 }
 
 struct Watching {
     peer: String,
     kind: ShareKind,
     running: Option<Running>,
+}
+
+impl Ours {
+    /// Records what the speakers play, from the moment somebody sees the picture.
+    async fn listen(&mut self) {
+        let Some(sound) = self.sound.take() else { return };
+        let paused = self.paused.clone();
+        let send = move |packet| {
+            if !paused.load(Ordering::Relaxed) {
+                let _ = sound.try_send(packet);
+            }
+        };
+        match tokio::task::spawn_blocking(move || system::listen(send)).await {
+            Ok(Ok(listening)) => self.listening = Some(listening),
+            Ok(Err(problem)) => say!("sharing without sound: {problem}"),
+            Err(_) => {}
+        }
+    }
+}
+
+/// Plays the sound of a share until it ends. The speaker is opened when there is something to hear.
+fn hear(mut sound: mpsc::Receiver<Vec<u8>>) {
+    std::thread::spawn(move || {
+        let Some(first) = sound.blocking_recv() else { return };
+        let local = DataDir::default_path().and_then(|path| DataDir::new(path).local()).unwrap_or_default();
+        let speaker = (!local.speaker.is_empty()).then_some(local.speaker.as_str());
+        match Playing::open(speaker) {
+            Ok(mut playing) => {
+                playing.add(&first);
+                while let Some(packet) = sound.blocking_recv() {
+                    playing.add(&packet);
+                }
+            }
+            Err(problem) => say!("the share has sound, but it cannot be played: {problem}"),
+        }
+    });
 }
 
 /// Something that happened to a share, by its id.
@@ -344,7 +386,7 @@ impl Shares {
             Box::new(move |settings, software| desktop::open_camera(&id, settings, software))
         };
         let wish = Wish { bitrate: Some(CAMERA_BITRATE), ..Wish::default() };
-        self.offer(client, peer, ShareKind::Camera, CAMERA_SIZE, wish, open).await?;
+        self.offer(client, peer, ShareKind::Camera, CAMERA_SIZE, (wish, false), open).await?;
         say!("camera offered to {peer}; it goes on when they accept");
         Ok(())
     }
@@ -363,7 +405,7 @@ impl Shares {
         self.use_saved_outline().await;
         let targets = targets()?;
         let settings = DataDir::new(DataDir::default_path()?).checked_settings()?;
-        let Options { wish, target } = parse(words, &targets, &settings)?;
+        let Options { wish, target, sound } = parse(words, &targets, &settings)?;
         let target = target.ok_or(Error::Invalid("no display found"))?;
         let processor = !settings.on("stream_hardware");
         let size = if made_up() { MADE_UP } else { desktop::size(&target).map_err(Error::Media)? };
@@ -373,8 +415,9 @@ impl Shares {
         } else {
             Box::new(move |settings, software| desktop::open_source(&target, settings, software || processor))
         };
-        self.offer(client, peer, kind, size, wish, open).await?;
-        say!("screen share offered to {peer}; waiting for them to accept");
+        self.offer(client, peer, kind, size, (wish, sound), open).await?;
+        let with = if sound { " with the sound of this computer" } else { "" };
+        say!("screen share{with} offered to {peer}; waiting for them to accept");
         Ok(())
     }
 
@@ -384,20 +427,33 @@ impl Shares {
         peer: &str,
         kind: ShareKind,
         size: (u32, u32),
-        wish: Wish,
+        (wish, sound): (Wish, bool),
         open: OpenSource,
     ) -> Result<()> {
         let route = client.share_route(peer).await?;
         let bitrate = wish.highest_bitrate(size);
-        let (pending, sdp) = transport::offer(&route.servers, bitrate).await.map_err(Error::Media)?;
+        let (pending, sdp) = transport::offer(&route.servers, bitrate, sound).await.map_err(Error::Media)?;
         let id = new_id()?;
         let announced = wish.size.map_or(size, |limit| fit(size, limit));
         let fps = wish.fps.unwrap_or(if kind == ShareKind::Camera { 30 } else { 60 });
-        let offer = ShareOffer { id: id.clone(), sdp, kind, size: announced, fps, bitrate };
+        let offer = ShareOffer { id: id.clone(), sdp, kind, size: announced, fps, bitrate, sound };
         client.share_signal(peer, &ShareSignal::Offer(offer)).await?;
         let waiting = Some((pending, open));
         let offered = Instant::now();
-        self.ours.push(Ours { id, peer: peer.to_owned(), kind, size, wish, offered, waiting, running: None });
+        self.ours.push(Ours {
+            id,
+            peer: peer.to_owned(),
+            kind,
+            size,
+            wish,
+            offered,
+            waiting,
+            running: None,
+            sound: None,
+            wants_sound: sound,
+            paused: Arc::default(),
+            listening: None,
+        });
         Ok(())
     }
 
@@ -425,6 +481,10 @@ impl Shares {
         } else {
             Box::new(move |software| desktop::open_viewer(&title, software || processor))
         };
+        let (link, sound) = link.split_sound();
+        if offer.sound {
+            hear(sound);
+        }
         let running = session::watch(link, open, self.events(&offer.id));
         self.watching.insert(offer.id, Watching { peer, kind: offer.kind, running: Some(running) });
         Ok(())
@@ -472,6 +532,7 @@ impl Shares {
             return Err(Error::Invalid("you are not sharing"));
         }
         running.for_each(|running| running.pause(paused));
+        self.ours.iter().for_each(|ours| ours.paused.store(paused, Ordering::Relaxed));
         say!("{}", if paused { "screen share paused" } else { "screen share resumed" });
         Ok(())
     }
@@ -525,7 +586,10 @@ impl Shares {
                     return;
                 }
                 match pending.accept(&sdp) {
-                    Ok(link) => ours.running = Some(session::send(link, open, ours.wish, ours.size, events)),
+                    Ok(link) => {
+                        ours.sound = ours.wants_sound.then(|| link.sound.clone());
+                        ours.running = Some(session::send(link, open, ours.wish, ours.size, events));
+                    }
                     Err(problem) => {
                         say!("{} failed: {problem}", title(ours.kind));
                         self.ours.retain(|ours| ours.id != id);
@@ -566,7 +630,8 @@ impl Shares {
     /// We are leaving: everything ends, without a word to those who will notice anyway.
     pub async fn stop_all(&mut self) {
         self.offers.clear();
-        for ours in std::mem::take(&mut self.ours) {
+        for mut ours in std::mem::take(&mut self.ours) {
+            ours.listening = None;
             finish(ours.running).await;
         }
         for (_, watching) in std::mem::take(&mut self.watching) {
@@ -597,7 +662,8 @@ impl Shares {
                 {
                     say!("{problem}, so the processor does the video work and the quality is lower");
                 }
-                if let Some(ours) = self.ours.iter().find(|ours| ours.id == id) {
+                if let Some(ours) = self.ours.iter_mut().find(|ours| ours.id == id) {
+                    ours.listen().await;
                     say!("{}: {} sees your {} ({engine})", title(ours.kind), ours.peer, what(ours.kind));
                     if ours.kind != ShareKind::Camera && !desktop::outline() {
                         say!("the outline around it is off; /share status shows what you share, /share stop ends it");
@@ -752,7 +818,8 @@ mod tests {
             "stream_bitrate": 5, "stream_source": "window", "stream_window": "Notes"}));
         let gaming = Wish { size: Some((1920, 1080)), fps: Some(60), bitrate: Some(20_000_000) };
         let parsed = |line: &str| parse(&words(line), &targets(), &game).unwrap();
-        assert_eq!(parsed(""), Options { wish: gaming, target: Some(Target::Window("a".into())) });
+        assert_eq!(parsed(""), Options { wish: gaming, target: Some(Target::Window("a".into())), sound: false });
+        assert!(parsed("--audio").sound && !parsed("--audio --no-audio").sound);
         assert_eq!(parsed("--quality auto").wish, Wish::default());
         assert_eq!(parsed("--fps 30 --monitor 2").target, Some(Target::Monitor("DP-2".into())));
         let gone = saved(serde_json::json!({"stream_source": "window", "stream_window": "Closed"}));
@@ -797,9 +864,7 @@ mod tests {
         assert_eq!(parsed("--res 2560x1440").unwrap().wish, wish((2560, 1440), 60));
         assert_eq!(parsed("--monitor 2").unwrap().target, Some(Target::Monitor("DP-2".into())));
         assert_eq!(parsed("--monitor edp-1").unwrap().target, Some(Target::Monitor("eDP-1".into())));
-        for bad in
-            ["--fps 61", "--fps", "--res 5p", "--quality best", "--monitor 3", "--monitor 0", "--what 1", "--audio"]
-        {
+        for bad in ["--fps 61", "--fps", "--res 5p", "--quality best", "--monitor 3", "--monitor 0", "--what 1"] {
             assert!(parsed(bad).is_err(), "{bad}");
         }
     }

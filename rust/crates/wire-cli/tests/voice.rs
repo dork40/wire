@@ -315,3 +315,155 @@ fn a_group_call_connects_everyone_with_everyone() {
     assert!(left[0] < 0.03 && left[2] > 0.4, "the others go on: {left:?}");
     assert_eq!(microphones_in_use(), 2);
 }
+
+/// Something plays on the sharer's computer; the viewer has to hear it. Made-up pictures, no windows.
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON and PipeWire"]
+fn a_share_brings_its_sound() {
+    if !in_lab("a_share_brings_its_sound") {
+        return;
+    }
+    let server = Server::start();
+    let homes = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    devices(homes[0].path(), "a");
+    devices(homes[1].path(), "b");
+    let mut a = Client::start(Program::Rust, "avoice1", homes[0].path(), &server);
+    let mut b = Client::start(Program::Rust, "bvoice2", homes[1].path(), &server);
+    a.sign_up();
+    b.sign_up();
+    open_room(&mut a, &mut b);
+    let _music = Speech::into("far", 440.0);
+    let share = |a: &mut Client, b: &mut Client, options: &str| {
+        a.send(&format!("/share {options}"));
+        b.wait("Type /share accept ");
+        let code = b.next_word();
+        b.send(&format!("/share accept {code}"));
+        a.wait("sees your screen");
+        std::thread::sleep(Duration::from_secs(3));
+    };
+    share(&mut a, &mut b, "--audio");
+    let at_b = heard("bout", &[440.0, 230.0]);
+    println!("at the viewer: {at_b:?}");
+    assert!(at_b[0] > 0.4 && at_b[1] < 0.05);
+    a.send("/share pause");
+    a.wait("paused");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(heard("bout", &[440.0]), [0.0], "paused");
+    a.send("/share stop");
+    b.wait("screen share");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(microphones_in_use(), 0, "nothing is recorded any more");
+    a.skip();
+    b.skip();
+    share(&mut a, &mut b, "--no-audio");
+    assert_eq!(heard("bout", &[440.0]), [0.0], "not asked for");
+}
+
+/// Python's share engine without its window, which needs a display.
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON and PipeWire"]
+fn python_plays_the_sound_of_our_share() {
+    if !in_lab("python_plays_the_sound_of_our_share") {
+        return;
+    }
+    devices(tempfile::tempdir().unwrap().path(), "b");
+    let folder = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _music = Speech::into("far", 440.0);
+    let servers = wire_p2p::network::IceServers::default();
+    let (pending, offer) = runtime.block_on(wire_media::transport::offer(&servers, 1_000_000, true)).unwrap();
+    // We record the speaker "far"; Python plays on the default one, which is another one from here on.
+    let (packets, mut recorded) = tokio::sync::mpsc::channel(16);
+    let listening = wire_voice::system::listen(move |packet| drop(packets.try_send(packet))).unwrap();
+    pactl(&["set-default-sink", "bout"]);
+    std::fs::write(folder.path().join("offer"), offer).unwrap();
+    let mut python = Command::new(python())
+        .arg(checkout("rust/scripts/share_peer.py"))
+        .args(["receive", folder.path().to_str().unwrap()])
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while !folder.path().join("answer").exists() {
+        assert!(start.elapsed() < Duration::from_secs(40), "no answer");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let answer = std::fs::read_to_string(folder.path().join("answer")).unwrap();
+    let at_python = runtime.block_on(async {
+        let link = pending.accept(&answer).unwrap();
+        let sound = link.sound.clone();
+        tokio::spawn(async move {
+            while let Some(packet) = recorded.recv().await {
+                let _ = sound.send(packet).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let heard = tokio::task::spawn_blocking(|| heard("bout", &[440.0])).await.unwrap();
+        drop(link);
+        heard
+    });
+    drop(listening);
+    let _ = python.kill();
+    let _ = python.wait();
+    println!("at Python: {at_python:?}");
+    assert!(at_python[0] > 0.4);
+}
+
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON and PipeWire"]
+fn the_sound_of_a_python_share_arrives() {
+    if !in_lab("the_sound_of_a_python_share_arrives") {
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let mut python = Command::new(python())
+        .arg(checkout("rust/scripts/share_peer.py"))
+        .args(["send-with-sound", folder.path().to_str().unwrap(), "12"])
+        .spawn()
+        .unwrap();
+    let _music = Speech::into("far", 440.0);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let packets = runtime.block_on(async {
+        let offer = loop {
+            match std::fs::read_to_string(folder.path().join("offer")) {
+                Ok(offer) => break offer,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        };
+        let servers = wire_p2p::network::IceServers::default();
+        let (mut link, answer) = wire_media::transport::answer(&offer, &servers).await.unwrap();
+        std::fs::write(folder.path().join("part"), answer).unwrap();
+        std::fs::rename(folder.path().join("part"), folder.path().join("answer")).unwrap();
+        let mut playing =
+            tokio::task::spawn_blocking(|| wire_voice::system::Playing::open(Some("room")).unwrap()).await.unwrap();
+        let mut packets = 0;
+        let end = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            tokio::select! {
+                Some(packet) = link.sound.recv() => {
+                    playing.add(&packet);
+                    packets += 1;
+                }
+                Some(_) = link.pictures.recv() => {}
+                () = tokio::time::sleep_until(end) => break,
+            }
+            if packets == 100 {
+                let at_us = tokio::task::spawn_blocking(|| heard("room", &[440.0]));
+                while !at_us.is_finished() {
+                    tokio::select! {
+                        Some(packet) = link.sound.recv() => playing.add(&packet),
+                        Some(_) = link.pictures.recv() => {}
+                        () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    }
+                }
+                let at_us = at_us.await.unwrap();
+                println!("from Python: {at_us:?}");
+                assert!(at_us[0] > 0.4);
+                return packets;
+            }
+        }
+        packets
+    });
+    let _ = python.kill();
+    let _ = python.wait();
+    assert!(packets >= 100, "{packets}");
+}

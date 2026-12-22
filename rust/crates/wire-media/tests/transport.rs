@@ -23,7 +23,7 @@ fn picture(number: u32, keyframe: bool, size: usize) -> Encoded {
 
 async fn pair() -> (Outgoing, Incoming) {
     let servers = IceServers::default();
-    let (pending, offer) = transport::offer(&servers, 20_000_000).await.unwrap();
+    let (pending, offer) = transport::offer(&servers, 20_000_000, false).await.unwrap();
     let (incoming, answer) = transport::answer(&offer, &servers).await.unwrap();
     let mut outgoing = pending.accept(&answer).unwrap();
     assert_eq!(timeout(LIMIT, outgoing.requests.recv()).await.unwrap(), Some(Request::Connected));

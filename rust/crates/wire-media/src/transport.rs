@@ -44,6 +44,9 @@ const PATIENCE_FOR_KEYFRAME: Duration = Duration::from_millis(40);
 /// Timers wake us up to a millisecond late, but packets are paced in much smaller steps. What is due
 /// within this time is therefore done at once.
 const STEP: Duration = Duration::from_millis(1);
+/// Packets of sound that wait at most, 20 ms each.
+const SOUNDS: usize = 16;
+const SOUND_SAMPLES: u64 = 960;
 /// Packets kept for repeating: over a second at 50 Mbit/s.
 const HISTORY: usize = 6000;
 
@@ -59,6 +62,8 @@ pub enum Request {
 /// The sharing side. Dropping `pictures` ends the share.
 pub struct Outgoing {
     pub pictures: mpsc::Sender<Encoded>,
+    /// Opus, stereo, 20 ms each. Nothing comes out when the share was offered without sound.
+    pub sound: mpsc::Sender<Vec<u8>>,
     pub requests: mpsc::UnboundedReceiver<Request>,
     pub high_profile: bool,
 }
@@ -66,9 +71,19 @@ pub struct Outgoing {
 /// The watching side. `None` from `pictures` means the share is over.
 pub struct Incoming {
     pub pictures: mpsc::Receiver<Encoded>,
+    /// Opus packets of the sound, if there is any.
+    pub sound: mpsc::Receiver<Vec<u8>>,
     /// The decoder could not use what it got: skip to a new keyframe.
     pub damaged: Arc<Notify>,
     pub stats: mpsc::UnboundedReceiver<Stats>,
+}
+
+impl Incoming {
+    /// The sound is played by somebody else than the pictures.
+    pub fn split_sound(mut self) -> (Incoming, mpsc::Receiver<Vec<u8>>) {
+        let sound = std::mem::replace(&mut self.sound, mpsc::channel(1).1);
+        (self, sound)
+    }
 }
 
 /// Counted since the share began.
@@ -86,6 +101,7 @@ pub struct PendingShare {
     network: Network,
     pending: SdpPendingOffer,
     mid: Mid,
+    sound: Option<Mid>,
     bitrate: u32,
 }
 
@@ -97,13 +113,14 @@ fn builder() -> str0m::RtcConfig {
     Rtc::builder()
         .clear_codecs()
         .enable_h264(true)
+        .enable_opus(true, false)
         .set_send_buffer_video(HISTORY)
         // The first report also tells the receiver the round trip time, which its repeat requests wait for.
         .set_rtcp_report_interval_video(Duration::from_millis(200))
 }
 
-/// `bitrate` is the highest one to use.
-pub async fn offer(servers: &IceServers, bitrate: u32) -> Result<(PendingShare, String)> {
+/// `bitrate` is the highest one to use. `sound` adds a track for what the computer plays.
+pub async fn offer(servers: &IceServers, bitrate: u32, sound: bool) -> Result<(PendingShare, String)> {
     let network = Network::open(servers).await.map_err(text)?;
     // Rate keeps a reserve below the estimate; this makes the first estimate just good enough.
     let start = Bitrate::bps(u64::from(bitrate) * 13 / 10);
@@ -111,8 +128,9 @@ pub async fn offer(servers: &IceServers, bitrate: u32) -> Result<(PendingShare, 
     network.add_candidates(&mut rtc);
     let mut change = rtc.sdp_api();
     let mid = change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+    let sound = sound.then(|| change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None));
     let (offer, pending) = change.apply().ok_or("could not create an offer")?;
-    Ok((PendingShare { rtc, network, pending, mid, bitrate }, offer.to_sdp_string()))
+    Ok((PendingShare { rtc, network, pending, mid, sound, bitrate }, offer.to_sdp_string()))
 }
 
 impl PendingShare {
@@ -136,10 +154,17 @@ impl PendingShare {
         let (pt, high_profile) = (format.pt(), is_high(format));
         let (pictures, from_encoder) = mpsc::channel(2);
         let (to_encoder, requests) = mpsc::unbounded_channel();
+        let (sound, from_speakers) = mpsc::channel(SOUNDS);
+        let opus = self.sound.and_then(|mid| {
+            let remote = self.rtc.media(mid)?.remote_pts();
+            let params = self.rtc.codec_config().params().iter();
+            let mut opus = params.filter(|p| p.spec().codec == Codec::Opus && remote.contains(&p.pt()));
+            Some((mid, opus.next()?.pt()))
+        });
         let rate = Rate::new(self.bitrate);
         let driver = Driver::new(self.rtc, self.network);
-        tokio::spawn(driver.send((self.mid, pt), from_encoder, to_encoder, rate));
-        Ok(Outgoing { pictures, requests, high_profile })
+        tokio::spawn(driver.send((self.mid, pt), from_encoder, (opus, from_speakers), to_encoder, rate));
+        Ok(Outgoing { pictures, sound, requests, high_profile })
     }
 }
 
@@ -155,8 +180,10 @@ pub async fn answer(offer: &str, servers: &IceServers) -> Result<(Incoming, Stri
     let (to_decoder, pictures) = mpsc::channel(32);
     let (stats_out, stats) = mpsc::unbounded_channel();
     let damaged = Arc::new(Notify::new());
-    tokio::spawn(Driver::new(rtc, network).receive(to_decoder, stats_out, damaged.clone(), repeats_apart));
-    Ok((Incoming { pictures, damaged, stats }, answer.to_sdp_string()))
+    let (to_speakers, sound) = mpsc::channel(SOUNDS);
+    let driver = Driver::new(rtc, network);
+    tokio::spawn(driver.receive(to_decoder, to_speakers, stats_out, damaged.clone(), repeats_apart));
+    Ok((Incoming { pictures, sound, damaged, stats }, answer.to_sdp_string()))
 }
 
 /// Whether the sender repeats packets in a stream of their own.
@@ -250,6 +277,7 @@ impl Driver {
         mut self,
         (mid, pt): (Mid, Pt),
         mut pictures: mpsc::Receiver<Encoded>,
+        (opus, mut sound): (Option<(Mid, Pt)>, mpsc::Receiver<Vec<u8>>),
         requests: mpsc::UnboundedSender<Request>,
         mut rate: Rate,
     ) -> std::result::Result<(), RtcError> {
@@ -260,6 +288,7 @@ impl Driver {
         self.rtc.bwe().set_bitrate(Bitrate::ZERO, desired);
         // After packets were thrown away only a keyframe is of use.
         let mut need_keyframe = false;
+        let mut sounds: u64 = 0;
         loop {
             let deadline = loop {
                 match self.next().await? {
@@ -315,6 +344,16 @@ impl Driver {
                         return Ok(());
                     }
                 },
+                Some(packet) = sound.recv() => {
+                    sounds += 1;
+                    if let Some((mid, pt)) = opus.filter(|_| self.connected) {
+                        let now = self.now();
+                        let time = MediaTime::new(sounds * SOUND_SAMPLES, Frequency::FORTY_EIGHT_KHZ);
+                        if let Some(writer) = self.rtc.writer(mid) {
+                            writer.write(pt, now, time, packet)?;
+                        }
+                    }
+                }
                 () = sleep_until(deadline.into()) => self.tick()?,
             }
         }
@@ -343,6 +382,7 @@ impl Driver {
     async fn receive(
         mut self,
         pictures: mpsc::Sender<Encoded>,
+        sound: mpsc::Sender<Vec<u8>>,
         out: mpsc::UnboundedSender<Stats>,
         damaged: Arc<Notify>,
         repeats_apart: bool,
@@ -357,6 +397,9 @@ impl Driver {
             let mut deadline = loop {
                 match self.next().await? {
                     Err(deadline) => break deadline,
+                    Ok(Event::MediaAdded(added)) if added.kind == MediaKind::Audio => {}
+                    // Nobody listens, or not fast enough: late sound is of no use.
+                    Ok(Event::MediaData(data)) if Some(data.mid) != video => drop(sound.try_send(data.data.to_vec())),
                     Ok(Event::MediaAdded(added)) => {
                         video = Some(added.mid);
                         // Without a separate stream for repeats (RTX) str0m does not ask for any. The Python
@@ -444,7 +487,7 @@ mod tests {
 
     #[tokio::test]
     async fn our_own_offer_has_a_stream_for_repeats_and_the_python_one_does_not() {
-        let (_, ours) = offer(&IceServers::default(), 1_000_000).await.unwrap();
+        let (_, ours) = offer(&IceServers::default(), 1_000_000, false).await.unwrap();
         assert!(has_rtx(&ours));
         assert!(!has_rtx("v=0\r\na=rtpmap:99 H264/90000\r\na=fmtp:99 packetization-mode=1\r\n"));
     }
