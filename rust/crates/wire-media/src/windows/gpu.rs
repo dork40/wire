@@ -7,6 +7,7 @@
 //! - pointers handed to Windows point to locals that outlive the call.
 #![allow(unsafe_code)]
 use std::mem::ManuallyDrop;
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -30,8 +31,6 @@ use crate::video::{Encoded, Result, Settings};
 const RING: usize = 4;
 /// A video engine that needs longer for one picture is stuck, or wants more pictures first.
 const ENCODE_LIMIT: Duration = Duration::from_millis(100);
-/// Pictures that may wait for their time in the viewer, on top of what the decoder keeps for itself.
-const HELD: u32 = 10;
 
 pub fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
@@ -137,7 +136,7 @@ impl Gpu {
     pub fn picture(&self, size: (u32, u32)) -> Result<Picture> {
         let bind = D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0;
         let texture = self.texture(size, DXGI_FORMAT_B8G8R8A8_UNORM, bind, D3D11_USAGE_DEFAULT).map_err(text)?;
-        Ok(Picture { texture, index: 0, size, yuv: false, _sample: None })
+        Ok(Picture { texture, index: 0, size, yuv: false, _used: None })
     }
 
     /// Copies the top left part, as much as fits into `to`.
@@ -200,7 +199,7 @@ impl Gpu {
     /// Reads the stamp of a decoded picture. For measuring.
     pub fn stamp(&self, picture: &Picture) -> Result<Option<u32>> {
         // NV12 has to be copied as a whole.
-        let copy = self.texture(picture.whole(), DXGI_FORMAT_NV12, 0, D3D11_USAGE_STAGING).map_err(text)?;
+        let copy = self.texture(whole(&picture.texture), DXGI_FORMAT_NV12, 0, D3D11_USAGE_STAGING).map_err(text)?;
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: as in `read`; the brightness comes first and has more rows than are used.
         unsafe {
@@ -222,18 +221,16 @@ pub struct Picture {
     index: u32,
     pub size: (u32, u32),
     yuv: bool,
-    /// Gives the picture back to the decoder when it is dropped.
-    _sample: Option<IMFSample>,
+    /// While this exists the decoder does not write into the texture again.
+    _used: Option<Rc<()>>,
 }
 
-impl Picture {
-    /// With the invisible rows that fill the last blocks.
-    fn whole(&self) -> (u32, u32) {
-        let mut description = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: the pointer is to a local.
-        unsafe { self.texture.GetDesc(&mut description) };
-        (description.Width, description.Height)
-    }
+/// The size with the invisible rows that fill the last blocks.
+fn whole(texture: &ID3D11Texture2D) -> (u32, u32) {
+    let mut description = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: the pointer is to a local.
+    unsafe { texture.GetDesc(&mut description) };
+    (description.Width, description.Height)
 }
 
 /// Scales pictures and converts their colours.
@@ -374,7 +371,7 @@ impl Encoder {
         let ring = (0..RING).map(|_| {
             let size = (settings.width, settings.height);
             let texture = gpu.texture(size, DXGI_FORMAT_NV12, bind, D3D11_USAGE_DEFAULT).map_err(text)?;
-            Ok(Picture { texture, index: 0, size, yuv: true, _sample: None })
+            Ok(Picture { texture, index: 0, size, yuv: true, _used: None })
         });
         let ring = ring.collect::<Result<Vec<Picture>>>()?;
         let mut problem = "this GPU has no H.264 encoder".to_owned();
@@ -626,7 +623,11 @@ fn bytes(sample: &IMFSample) -> Win<Vec<u8>> {
 
 /// Decodes with the video engine, through the decoder that comes with Windows.
 pub struct Decoder {
+    gpu: Gpu,
     transform: IMFTransform,
+    /// Copies of decoded pictures. Windows' decoder has about six of its own, and waits forever inside of a call when
+    /// all of them are held by a viewer. So it gets them back at once.
+    copies: Vec<(ID3D11Texture2D, Rc<()>)>,
     size: (u32, u32),
     clock: i64,
 }
@@ -647,9 +648,6 @@ impl Decoder {
                 }
                 transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, gpu.manager()?.as_raw() as usize)?;
                 transform.SetInputType(0, &kind(&MFVideoFormat_H264)?, 0)?;
-                if let Ok(attributes) = transform.GetOutputStreamAttributes(0) {
-                    let _ = attributes.SetUINT32(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, HELD);
-                }
                 choose_nv12(&transform)?;
                 transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
                 transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
@@ -659,7 +657,7 @@ impl Decoder {
         // A GPU that cannot convert pictures could not show them either.
         Converter::new(gpu, (1920, 1080), (1920, 1080))?;
         let transform = create().map_err(|error| format!("no decoder in hardware: {error}"))?;
-        Ok(Decoder { transform, size: (0, 0), clock: 0 })
+        Ok(Decoder { gpu: gpu.clone(), transform, copies: Vec::new(), size: (0, 0), clock: 0 })
     }
 
     /// Decodes one picture. `None` when the decoder needs more data first.
@@ -706,8 +704,29 @@ impl Decoder {
                 buffer.GetSubresourceIndex()?
             };
             let texture = texture.ok_or_else(nothing)?;
-            newest = Some(Picture { texture, index, size: self.size, yuv: true, _sample: Some(sample) });
+            newest = Some(self.copy(&texture, index)?);
         }
+    }
+}
+
+impl Decoder {
+    fn copy(&mut self, from: &ID3D11Texture2D, index: u32) -> Win<Picture> {
+        let whole = whole(from);
+        self.copies.retain(|(texture, _)| self::whole(texture) == whole);
+        let free = self.copies.iter().position(|(_, used)| Rc::strong_count(used) == 1);
+        let free = match free {
+            Some(free) => free,
+            None => {
+                let bind = D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0;
+                let texture = self.gpu.texture(whole, DXGI_FORMAT_NV12, bind, D3D11_USAGE_DEFAULT)?;
+                self.copies.push((texture, Rc::new(())));
+                self.copies.len() - 1
+            }
+        };
+        let (texture, used) = self.copies[free].clone();
+        // SAFETY: both textures have the same size and format.
+        unsafe { self.gpu.context.CopySubresourceRegion(&texture, 0, 0, 0, 0, from, index, None) };
+        Ok(Picture { texture, index: 0, size: self.size, yuv: true, _used: Some(used) })
     }
 }
 
@@ -806,7 +825,7 @@ mod tests {
             let converter = Converter::new(&gpu, (width, height), (1920, 1080)).unwrap();
             let screen = gpu.picture((1920, 1080)).unwrap();
             let mut held = Vec::new();
-            for number in 0..12 {
+            for number in 0..40 {
                 let data = picture(number);
                 let pixels = Pixels { data: &data, stride: SIZE.0 * 4, width: SIZE.0, height: SIZE.1 };
                 let coded = encoder.encode(pixels, false, i64::from(number) * 16_667).unwrap().expect("not left out");
@@ -815,7 +834,8 @@ mod tests {
                 converter.run(&decoded, &screen).unwrap();
                 gpu.read(&screen, |pixels| check(pixels, number)).unwrap();
                 held.push(decoded);
-                if held.len() > 6 {
+                // More than the decoder has itself.
+                if held.len() > 20 {
                     held.remove(0);
                 }
             }
