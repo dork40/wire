@@ -137,6 +137,39 @@ impl DataDir {
         Ok(History { path, vault: vault.clone(), records })
     }
 
+    /// Everything this account has saved: with whom, and what. Groups are called `group-<name>`.
+    pub fn histories(&self, me: &str, vault: &Vault) -> Result<Vec<(String, Result<History>)>> {
+        let folder = match fs::read_dir(self.0.join("history")) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            folder => folder?,
+        };
+        let mine = format!("{}--", me.to_lowercase());
+        let with = |entry: std::io::Result<fs::DirEntry>| {
+            Some(entry.ok()?.file_name().to_str()?.strip_prefix(&mine)?.strip_suffix(".wire")?.to_owned())
+        };
+        let mut names: Vec<String> = folder.filter_map(with).collect();
+        names.sort();
+        Ok(names.into_iter().map(|name| (name.clone(), self.history(me, &name, vault))).collect())
+    }
+
+    /// Takes the account with its history and contacts off this computer. The name stays taken on the server.
+    pub fn delete_account(&self, me: &str) -> Result<()> {
+        let mut users: Map<String, Value> = self.read_json("users.json")?.unwrap_or_default();
+        users.shift_remove(&me.to_lowercase());
+        write_private(&self.0.join("users.json"), &serde_json::to_vec_pretty(&users)?)?;
+        let mine = format!("{}--", me.to_lowercase());
+        for entry in fs::read_dir(self.0.join("history")).into_iter().flatten() {
+            let entry = entry?;
+            if entry.file_name().to_str().is_some_and(|name| name.starts_with(&mine) && name.ends_with(".wire")) {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        match fs::remove_file(self.contacts_path(me)) {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+
     fn contacts_path(&self, me: &str) -> PathBuf {
         self.0.join("contacts").join(format!("{}.wire", me.to_lowercase()))
     }
@@ -245,6 +278,19 @@ impl Contacts {
         self.blocked.iter().any(|blocked| blocked.to_lowercase() == name.to_lowercase())
     }
 
+    pub fn blocked(&self) -> &[String] {
+        &self.blocked
+    }
+
+    pub fn set_blocked(&mut self, name: &str, blocked: bool) {
+        let other = |known: &String| known.to_lowercase() != name.to_lowercase();
+        self.blocked.retain(other);
+        if blocked {
+            self.friends.retain(other);
+            self.blocked.push(name.to_owned());
+        }
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("contacts always serialize")
     }
@@ -297,6 +343,18 @@ impl Record {
             read: false,
             other: Map::new(),
         }
+    }
+}
+
+/// The one message whose id begins with `code`, or an error when there are none or several.
+pub fn find_message<'a>(records: &'a [Record], code: &str, from: Option<&str>) -> Result<&'a Record> {
+    let code = code.to_lowercase();
+    let mut found = records.iter().filter(|record| {
+        !code.is_empty() && record.id.starts_with(&code) && from.is_none_or(|from| record.from == from)
+    });
+    match (found.next(), found.next()) {
+        (Some(record), None) => Ok(record),
+        _ => Err(Error::Invalid("message code did not match exactly one saved message")),
     }
 }
 
@@ -382,6 +440,45 @@ mod tests {
         assert_eq!(again.records().len(), 500);
         assert_eq!(again.records()[0].id, format!("{:032}", 2));
         assert!(encode_records(again.records()).starts_with(br#"[{"id":""#));
+    }
+
+    #[test]
+    fn a_message_is_found_by_the_beginning_of_its_id() {
+        let record = |id: &str, from: &str| Record::new(id.repeat(16), from, "x", None);
+        let records = [record("a1", "me"), record("a2", "bob"), record("b1", "bob")];
+        assert_eq!(find_message(&records, "A1", None).unwrap().id, "a1".repeat(16));
+        assert_eq!(find_message(&records, "a", Some("bob")).unwrap().id, "a2".repeat(16));
+        for (code, from) in [("a", None), ("c", None), ("", Some("me")), ("b1", Some("me"))] {
+            assert!(find_message(&records, code, from).is_err(), "{code:?} {from:?}");
+        }
+    }
+
+    #[test]
+    fn a_deleted_account_takes_its_files_with_it_and_leaves_the_others() {
+        let (folder, data, vault) = setup();
+        for me in ["Ann", "ann2"] {
+            let (account, _) = Account::create(me, "pw").unwrap();
+            data.save_account(&account).unwrap();
+            data.history(me, "bob", &vault).unwrap().add(Record::new("1".repeat(32), me, "x", None)).unwrap();
+            data.save_contacts(me, &vault, &Contacts::default()).unwrap();
+        }
+        assert_eq!(data.histories("ANN", &vault).unwrap().iter().map(|(name, _)| name).collect::<Vec<_>>(), ["bob"]);
+        data.delete_account("ANN").unwrap();
+        assert!(data.histories("ann", &vault).unwrap().is_empty());
+        assert_eq!(data.accounts().unwrap().keys().collect::<Vec<_>>(), ["ann2"]);
+        assert_eq!(fs::read_dir(folder.path().join("wire/history")).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(folder.path().join("wire/contacts")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn blocking_ends_a_friendship_and_can_be_undone() {
+        let mut contacts: Contacts = serde_json::from_value(json!({"friends": ["Bob"], "blocked": ["carl"]})).unwrap();
+        contacts.set_blocked("bob", true);
+        contacts.set_blocked("BOB", true);
+        assert!(contacts.is_blocked("Bob") && contacts.friends.is_empty());
+        assert_eq!(contacts.blocked(), ["carl", "BOB"]);
+        contacts.set_blocked("bob", false);
+        assert_eq!(contacts.blocked(), ["carl"]);
     }
 
     #[test]

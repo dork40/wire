@@ -6,10 +6,10 @@ use serde_json::{Value, json};
 use crate::frame::Frame;
 use crate::session::{Kind, Opened, Session};
 use crate::share::ShareSignal;
-use crate::store::{History, Record};
+use crate::store::{History, Record, find_message};
 use crate::transfer::{Outcome, Prepared, TransferEvent, Transfers, What};
 use crate::voice::VoiceSignal;
-use crate::{MAX_MESSAGE_CHARS, Result, new_id, valid_id};
+use crate::{Error, MAX_MESSAGE_CHARS, Result, new_id, valid_id};
 
 #[derive(Debug, PartialEq)]
 pub enum RoomEvent {
@@ -65,6 +65,16 @@ pub enum TransferOrder {
     Offer(Prepared),
     Answer { code: String, what: What, accept: bool },
     Resume { code: String },
+}
+
+/// What the user wants with messages. A `code` is the beginning of an id.
+#[derive(Clone, Debug)]
+pub enum MessageOrder {
+    Send { text: String, reply_to: Option<String> },
+    Edit { code: String, text: String },
+    Delete { code: String },
+    React { code: String, reaction: String },
+    Typing,
 }
 
 /// Shared with the next room with the same person, so that interrupted files can go on.
@@ -133,6 +143,56 @@ impl Room {
         let wire = self.session.seal_message(text, &id, reply_to)?;
         self.history.add(Record::new(id.clone(), &self.me, text, reply_to.map(str::to_owned)))?;
         Ok((id, wire))
+    }
+
+    /// Returns the bytes to send, and what to tell the user about it.
+    pub fn order(&mut self, order: MessageOrder) -> Result<(Vec<u8>, Option<String>)> {
+        let find = |room: &Room, code: &str, own: bool| {
+            let from = own.then_some(room.me.as_str());
+            find_message(room.history.records(), code, from).map(|record| (record.id.clone(), record.deleted))
+        };
+        let (control, done) = match order {
+            MessageOrder::Typing => (json!({"kind": "typing"}), None),
+            MessageOrder::Send { text, reply_to } => {
+                let reply_to = reply_to.map(|code| find(self, &code, false)).transpose()?.map(|(id, _)| id);
+                return Ok((self.send(&text, reply_to.as_deref())?.1, None));
+            }
+            MessageOrder::Edit { code, text } => {
+                check_text(&text)?;
+                let (id, deleted) = find(self, &code, true)?;
+                if deleted {
+                    return Err(Error::Invalid("cannot edit a deleted message"));
+                }
+                self.history.update(&id, |record| {
+                    (record.text, record.edited) = (text.clone(), true);
+                    true
+                })?;
+                let done = format!("edited message {}", &id[..6]);
+                (json!({"kind": "message_edit", "id": id, "text": text}), Some(done))
+            }
+            MessageOrder::Delete { code } => {
+                let (id, _) = find(self, &code, true)?;
+                self.history.update(&id, |record| {
+                    record.text.clear();
+                    record.deleted = true;
+                    true
+                })?;
+                let done = format!("deleted message {}", &id[..6]);
+                (json!({"kind": "message_delete", "id": id}), Some(done))
+            }
+            MessageOrder::React { code, reaction } => {
+                if !valid_reaction(&reaction) {
+                    return Err(Error::Invalid("reaction must be 1-24 characters"));
+                }
+                let (id, _) = find(self, &code, false)?;
+                self.history.update(&id, |record| {
+                    react(record, &self.me, &reaction);
+                    true
+                })?;
+                (json!({"kind": "message_react", "id": id, "reaction": reaction}), None)
+            }
+        };
+        Ok((self.control_frame(&control)?, done))
     }
 
     /// Encrypts something that is not part of this conversation's history.
@@ -248,11 +308,9 @@ impl Room {
             }
             "message_react" => {
                 let reaction = text("reaction");
-                let changed = (1..=24).contains(&reaction.chars().count())
+                let changed = valid_reaction(&reaction)
                     && self.history.update(&id, |record| {
-                        let mine = format!("{peer}:");
-                        record.reactions.retain(|old| !old.as_str().is_some_and(|old| old.starts_with(&mine)));
-                        record.reactions.push(format!("{mine}{reaction}").into());
+                        react(record, &peer, &reaction);
                         true
                     })?;
                 changed.then_some(RoomEvent::Reacted { id, reaction })
@@ -286,6 +344,27 @@ impl Room {
         let reply = self.session.seal_json(channel, &answer)?;
         Ok(Received { event: Some(RoomEvent::Declined(what)), reply: Some(reply) })
     }
+}
+
+fn check_text(text: &str) -> Result<()> {
+    if text.is_empty() {
+        return Err(Error::Invalid("message cannot be empty"));
+    }
+    if text.chars().count() > MAX_MESSAGE_CHARS {
+        return Err(Error::Invalid("message is too long (32000 character maximum)"));
+    }
+    Ok(())
+}
+
+fn valid_reaction(reaction: &str) -> bool {
+    (1..=24).contains(&reaction.chars().count())
+}
+
+/// One reaction per person.
+fn react(record: &mut Record, from: &str, reaction: &str) {
+    let mine = format!("{from}:");
+    record.reactions.retain(|old| !old.as_str().is_some_and(|old| old.starts_with(&mine)));
+    record.reactions.push(format!("{mine}{reaction}").into());
 }
 
 #[cfg(test)]
@@ -385,6 +464,38 @@ mod tests {
         let delete = control(&mut a, json!({"kind": "message_delete", "id": id}));
         deliver(&mut b, &delete);
         assert!(b.history()[0].deleted && b.history()[0].text.is_empty());
+    }
+
+    #[test]
+    fn messages_are_answered_changed_and_taken_back_by_their_code() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut a, mut b) = rooms(folder.path());
+        let text = |text: &str| text.to_owned();
+        let (id, wire) = a.send("first", None).unwrap();
+        deliver(&mut b, &wire);
+        let code = id[..6].to_uppercase();
+        let (wire, _) = b.order(MessageOrder::Send { text: text("answer"), reply_to: Some(code.clone()) }).unwrap();
+        let Some(RoomEvent::Message { reply_to, .. }) = deliver(&mut a, &wire).event else { panic!() };
+        assert_eq!(reply_to, Some(id.clone()));
+        let (wire, _) = b.order(MessageOrder::React { code: code.clone(), reaction: text("👍") }).unwrap();
+        assert!(matches!(deliver(&mut a, &wire).event, Some(RoomEvent::Reacted { .. })));
+        assert_eq!(
+            (&a.history()[0].reactions, &b.history()[0].reactions),
+            (&vec![json!("bob:👍")], &vec![json!("bob:👍")])
+        );
+        // Only the author can change it.
+        assert!(b.order(MessageOrder::Edit { code: code.clone(), text: text("forged") }).is_err());
+        assert!(b.order(MessageOrder::Delete { code: code.clone() }).is_err());
+        let (wire, done) = a.order(MessageOrder::Edit { code: code.clone(), text: text("better") }).unwrap();
+        assert_eq!(done, Some(format!("edited message {}", &id[..6])));
+        deliver(&mut b, &wire);
+        assert_eq!((a.history()[0].text.as_str(), b.history()[0].text.as_str()), ("better", "better"));
+        let (wire, _) = a.order(MessageOrder::Delete { code: code.clone() }).unwrap();
+        deliver(&mut b, &wire);
+        assert!(a.history()[0].deleted && b.history()[0].deleted && b.history()[0].text.is_empty());
+        assert!(a.order(MessageOrder::Edit { code, text: text("again") }).is_err(), "it is gone");
+        let (wire, _) = a.order(MessageOrder::Typing).unwrap();
+        assert_eq!(deliver(&mut b, &wire).event, Some(RoomEvent::Typing));
     }
 
     #[test]

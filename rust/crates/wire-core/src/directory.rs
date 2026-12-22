@@ -41,6 +41,9 @@ pub struct PeerIdentity {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Group {
     pub name: String,
+    /// Ids of messages, newest last.
+    #[serde(default)]
+    pub pins: Vec<String>,
     pub members: Vec<Member>,
 }
 
@@ -131,6 +134,12 @@ pub enum ServerPacket {
         group: String,
     },
     IdentityBackupSaved,
+    /// Our settings as another of our computers has left them, encrypted.
+    SyncState {
+        #[serde(default)]
+        settings: Option<String>,
+    },
+    ServerStats(ServerStats),
     Pong {
         id: String,
     },
@@ -140,6 +149,19 @@ pub enum ServerPacket {
     /// Something this version does not use.
     #[serde(other)]
     Other,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ServerStats {
+    pub version: String,
+    /// Seconds.
+    pub uptime: u64,
+    pub online: u64,
+    pub accounts: u64,
+    pub groups: u64,
+    pub queued_packets: u64,
+    pub turn: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]

@@ -282,6 +282,11 @@ impl Driver {
                 Step::Speak(None) => self.voice_from_owner = None,
                 Step::Deliver => {}
                 Step::Tick => self.rtc.handle_input(Input::Timeout(Instant::now()))?,
+                // The peer is too slow to take the rest. Say goodbye, or it waits for the connection to time out.
+                Step::GiveUp if self.close_by.is_some() && !self.said_goodbye => {
+                    self.said_goodbye = true;
+                    self.rtc.close()?;
+                }
                 Step::GiveUp => return Ok(()),
             }
         }

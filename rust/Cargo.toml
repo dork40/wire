@@ -62,6 +62,13 @@ debug = false
 [profile.dev.package.wire-media]
 opt-level = 2
 
+# Large files in tests.
+[profile.dev.package.wire-core]
+opt-level = 1
+
+[profile.dev.package.wire-p2p]
+opt-level = 1
+
 # Lost packets are given up too early for video; see vendor/str0m/WIRE.md.
 [patch.crates-io]
 str0m = { path = "vendor/str0m" }

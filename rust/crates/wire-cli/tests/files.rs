@@ -175,7 +175,11 @@ fn large(first: Program, second: Program, megabytes: u64) {
     a.send(&format!("/send {}", film.display()));
     let first_code = code(&mut b, "file");
     b.send(&format!("/file accept {first_code}"));
-    b.wait("downloading film.bin");
+    let mut before = 0.0;
+    while before < 1.0 {
+        b.wait("downloading film.bin: ");
+        before = b.next_word().trim_end_matches('%').parse().unwrap();
+    }
     a.send("a message in between");
     b.wait("atest1 > a message in between");
     a.send("/exit");
@@ -190,7 +194,7 @@ fn large(first: Program, second: Program, megabytes: u64) {
     b.send(&format!("/file resume {paused}"));
     b.wait("downloading film.bin: ");
     let percent: f64 = b.next_word().trim_end_matches('%').parse().unwrap();
-    assert!(percent > 0.5, "it began again: {percent}");
+    assert!(percent >= before, "it began again: {percent}");
     b.wait_long("file received and verified", 600);
     a.wait("file sent and verified");
     eprintln!("{megabytes} MB, from {percent}% in {:.1} s", start.elapsed().as_secs_f64());
