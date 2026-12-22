@@ -1,4 +1,4 @@
-"""A contacts or history file Wire cannot read must never be overwritten."""
+"""A contacts, history or settings file Wire cannot read must never be overwritten."""
 import json
 import os
 import sys
@@ -209,6 +209,102 @@ class UnreadableDataTests(unittest.TestCase):
             self.assertTrue(app.record_history("bob", "bob", "new"))
         self.assertEqual(self.history_on_disk(), ["old"])
         self.assertIn("not being saved", self.output())
+
+    # -- settings -----------------------------------------------------------
+    def settings_on_disk(self):
+        return json.loads(wire.SETTINGS_FILE.read_bytes())
+
+    def remote_settings(self, **changes):
+        settings = {**self.app.settings, **changes}
+        payload = json.dumps({"updated": wire.time.time_ns(), "settings": settings}).encode()
+        return {"settings": wire.Fernet(self.key).encrypt(payload).decode()}
+
+    def test_missing_settings_are_normal(self):
+        app = self.client()
+        app.set_setting("notifications", "off")
+        self.assertFalse(self.client().settings["notifications"])
+        self.assertEqual(self.copies(wire.SETTINGS_FILE), [])
+        self.assertNotIn("cannot read", self.output())
+
+    def test_changing_a_setting_keeps_the_damaged_file(self):
+        self.app.set_setting("notifications", "off")
+        whole = wire.SETTINGS_FILE.read_bytes()
+        for data in (whole[:-20], GARBAGE, b"", b"[]", b'{"stream_fps": "fast"}'):
+            with self.subTest(data=data[:20]):
+                for old in self.root.glob("settings.json.unreadable-*"):
+                    old.unlink()
+                self.said.clear()
+                self.damage(wire.SETTINGS_FILE, data)
+                app = self.client()
+                self.assertEqual(wire.SETTINGS_FILE.read_bytes(), data)
+                self.assertIn("cannot read your settings", self.output())
+                self.assertIn(str(wire.SETTINGS_FILE), self.output())
+                app.set_voice_mode("open")
+                self.assertEqual(self.copies(wire.SETTINGS_FILE), [data])
+                self.assertEqual(self.settings_on_disk()["voice_mode"], "open")
+                self.assertEqual(self.output().count("cannot read your settings"), 1)
+
+    def test_settings_damaged_while_wire_runs_are_kept(self):
+        self.app.set_setting("notifications", "off")
+        damaged = self.damage(wire.SETTINGS_FILE)
+        self.app.set_voice_mode("open")
+        self.assertEqual(self.copies(wire.SETTINGS_FILE), [damaged])
+        self.assertFalse(self.settings_on_disk()["notifications"])
+
+    def test_signing_in_keeps_the_damaged_settings(self):
+        damaged = self.damage(wire.SETTINGS_FILE)
+        app = self.client()
+        app.server, app.server_send = object(), lambda packet: None
+        app.apply_sync_state({"done": True, "messages": []})
+        self.assertEqual(self.copies(wire.SETTINGS_FILE), [damaged])
+
+    def test_synced_settings_keep_the_damaged_file(self):
+        damaged = self.damage(wire.SETTINGS_FILE)
+        self.app.apply_sync_state(self.remote_settings(voice_mode="open"))
+        self.assertEqual(self.copies(wire.SETTINGS_FILE), [damaged])
+        self.assertEqual(self.app.settings["voice_mode"], "open")
+        self.assertEqual(self.settings_on_disk()["voice_mode"], "open")
+
+    def test_malformed_synced_settings_do_not_replace_good_ones(self):
+        self.app.set_setting("notifications", "off")
+        before = wire.SETTINGS_FILE.read_bytes()
+        self.app.apply_sync_state(self.remote_settings(stream_fps="fast"))
+        self.assertEqual(wire.SETTINGS_FILE.read_bytes(), before)
+        self.assertFalse(self.app.settings["notifications"])
+
+    def test_settings_without_permission_are_left_in_place(self):
+        self.app.set_setting("notifications", "off")
+        before = wire.SETTINGS_FILE.read_bytes()
+        denied = PermissionError(13, "Permission denied")
+        sent = []
+        with mock.patch.object(Path, "read_bytes", side_effect=denied), \
+                mock.patch.object(Path, "read_text", side_effect=denied):
+            app = self.client()
+            app.server, app.server_send = object(), sent.append
+            app.set_voice_mode("open")
+        self.assertEqual(wire.SETTINGS_FILE.read_bytes(), before)
+        self.assertEqual(app.settings["voice_mode"], "open")
+        self.assertIn("not being saved", self.output())
+        # Defaults must not reach the user's other devices either.
+        self.assertEqual([packet for packet in sent if packet["type"] == "sync_put_settings"], [])
+        # It opens again: these settings started from defaults, so keep the real ones.
+        app.set_voice_mode("open")
+        self.assertEqual(self.copies(wire.SETTINGS_FILE), [before])
+
+    def test_settings_are_not_replaced_when_no_copy_can_be_kept(self):
+        damaged = self.damage(wire.SETTINGS_FILE)
+        app = self.client()
+        for old in self.root.glob("settings.json.unreadable-*"):
+            old.unlink()
+        with mock.patch.object(wire, "copy_unreadable", return_value=None):
+            app.set_voice_mode("open")
+        self.assertEqual(wire.SETTINGS_FILE.read_bytes(), damaged)
+        self.assertIn("not being saved", self.output())
+
+    def test_settings_saved_by_notepad_are_read(self):
+        self.damage(wire.SETTINGS_FILE, b"\xef\xbb\xbf" + b'{"voice_mode": "open"}')
+        self.assertEqual(self.client().settings["voice_mode"], "open")
+        self.assertNotIn("cannot read", self.output())
 
     # -- pinned servers -----------------------------------------------------
     def test_damaged_server_pins_are_not_forgotten(self):
