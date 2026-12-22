@@ -49,7 +49,9 @@ def wait_until(predicate, timeout=60.0, message="condition"):
     raise AssertionError(f"timed out waiting for {message}")
 
 
-class P2PEndToEndTests(unittest.TestCase):
+class TwoClients(unittest.TestCase):
+    """The directory and two clients with an open room; tests are in the subclasses."""
+
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()
@@ -136,6 +138,8 @@ class P2PEndToEndTests(unittest.TestCase):
             item.stop()
         cls.temp.cleanup()
 
+
+class P2PEndToEndTests(TwoClients):
     def offer_file(self, size, tamper=None):
         source = Path(self.temp.name) / f"payload-{size}.bin"
         source.write_bytes(os.urandom(size))

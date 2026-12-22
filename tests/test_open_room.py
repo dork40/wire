@@ -1,0 +1,183 @@
+"""Who you write to after /accept and /open, and rooms next to a group connection the other side has lost."""
+import os
+import re
+import socket
+import sys
+import tempfile
+import threading
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.dirname(__file__))
+import harness  # noqa: E402
+import test_p2p  # noqa: E402
+import wire  # noqa: E402
+
+
+class LostLinkTests(test_p2p.TwoClients):
+    """Two people in one group have a connection for it. One restarts Wire, the other has not noticed yet."""
+
+    def group_link(self):
+        """Leaves the two with a group connection and no room."""
+        for app in (self.alice, self.bob):
+            app.room = None
+            for peer in [*app.peers.values(), *app.links.values()]:
+                peer.sock.close()
+        test_p2p.wait_until(lambda: not any((self.alice.peers, self.bob.peers, self.alice.links, self.bob.links)), message="no room")
+        members = [{"name": app.name, **self.identity(app)} for app in (self.alice, self.bob)]
+        for app in (self.alice, self.bob):
+            app.groups = {"band": {"name": "band", "members": members}}
+        self.alice.ensure_link(members[1])
+        test_p2p.wait_until(lambda: "alice" in self.bob.links, message="group connection")
+
+    def identity(self, app):
+        signed = self.server.signed_identity(app.name, wire.b64(app.public), wire.b64(app.sign_public))
+        return {key: signed[key] for key in ("public", "sign_public", "identity_signature")}
+
+    def restart(self, name):
+        """The same account in a new Wire. The old connection stays open, as after a crash or a network change."""
+        old = getattr(self, name)
+        new = self.make_app(name)
+        for key in ("private", "sign_private", "public", "sign_public", "account_secret", "history_key", "groups"):
+            setattr(new, key, getattr(old, key))
+        old.closing.set()
+        old.server.shutdown(socket.SHUT_RDWR)
+        test_p2p.wait_until(lambda: name not in self.server.ONLINE, 10, "the directory to notice")
+        new.connect_server("127.0.0.1", self.port)
+        setattr(type(self), name, new)
+        self.addCleanup(old.close)
+
+    def open_between(self, asks, answers):
+        answers.requests.clear()
+        asks.server_send({"type": "open", "to": answers.name})
+        test_p2p.wait_until(lambda: asks.name in answers.requests, message="room request")
+        answers.server_send({"type": "accept", "from": asks.name})
+        test_p2p.wait_until(lambda: answers.name in asks.peers and asks.name in answers.peers, 40, "room")
+
+    def check_room(self, one, other):
+        """Both ends use the same connection: what one sends reaches the other's room."""
+        got = threading.Event()
+        room = other.peers[one.name]
+        original = other.handle_message
+        with mock.patch.object(other, "handle_message", lambda peer, packet: (peer is room and got.set(), original(peer, packet))):
+            one.send_message(one.peers[other.name], "hello")
+            self.assertTrue(got.wait(10), "the message did not arrive in the open room")
+        self.assertFalse(other.links)
+
+    def test_the_one_who_calls_was_restarted(self):
+        self.group_link()
+        self.restart("alice")  # alice, the lower name, always starts the connection
+        self.open_between(self.alice, self.bob)
+        test_p2p.wait_until(lambda: not self.bob.links, 5, "the new connection to become the room")
+        self.check_room(self.alice, self.bob)
+        self.check_room(self.bob, self.alice)
+
+    def test_the_one_who_is_called_was_restarted(self):
+        self.group_link()
+        self.restart("bob")  # alice thinks she is connected and does not call
+        self.open_between(self.bob, self.alice)
+        test_p2p.wait_until(lambda: not self.alice.links, 5, "the new connection to become the room")
+        self.check_room(self.bob, self.alice)
+        self.check_room(self.alice, self.bob)
+
+    def test_a_working_group_connection_becomes_the_room(self):
+        self.group_link()
+        link = self.bob.links["alice"]
+        self.open_between(self.alice, self.bob)
+        self.assertIs(self.bob.peers["alice"], link)
+        self.check_room(self.alice, self.bob)
+
+
+class GroupChatTests(unittest.TestCase):
+    def test_accepting_someone_leaves_the_group_chat(self):
+        app, said = wire.Wire(), []
+        app.show_history = lambda _name: None
+        with mock.patch.object(wire, "say", said.append), mock.patch.object(wire, "redraw_prompt"), \
+                mock.patch.object(wire, "restart_blank_prompt_after_background_output"):
+            app.group_room = "band"
+            app.attach(wire.Peer("Cat", None, b"k" * 32, b"k" * 32))
+            self.assertEqual(app.group_room, "band")  # nobody asked for cat
+            self.assertTrue(any("room ready: Cat" in line for line in said))
+            app.room_wanted = "ann"
+            app.attach(wire.Peer("Ann", None, b"k" * 32, b"k" * 32))
+        self.assertEqual((app.room, app.group_room, app.room_wanted), ("ann", None, ""))
+        self.assertTrue(any("room open: Ann" in line for line in said))
+
+
+class ShareOfferTests(unittest.TestCase):
+    def test_an_offer_without_a_room_can_still_be_accepted_later(self):
+        app = wire.Wire()
+        code = "a" * 32
+        app.pending_shares[code] = {"from": "Ann", "offer": {"id": code}}
+        started = []
+        app.start_worker = lambda *args: started.append(args)
+        with mock.patch.object(wire, "say"), mock.patch.object(wire, "screen_viewer_backend", lambda: "sdl"):
+            with self.assertRaisesRegex(ValueError, "open a room"):
+                app.answer_share_offer("aaaaaa", True)
+            app.peers["ann"] = types.SimpleNamespace(name="Ann")
+            app.answer_share_offer("aaaaaa", True)
+        self.assertEqual((len(started), app.pending_shares), (1, {}))
+
+
+@unittest.skipIf(os.name == "nt", "passwords cannot be typed through a pipe on Windows")
+class RealRoomsTests(unittest.TestCase):
+    """A real server and three real clients."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        server = harness.Server(state_dir=tmp.name).start()
+        self.addCleanup(server.stop)
+        self.people = []
+        for name in ("roomann", "roombob", "roomcat"):
+            home = Path(tmp.name) / name
+            home.mkdir()
+            client = harness.Client(name, server, home=home)
+            self.addCleanup(client.stop)
+            client.start().signup()
+            self.people.append(client)
+
+    def ask(self, one, other):
+        mark = other.mark()
+        one.send(f"/open {other.name}")
+        other.wait(f"{one.name} wants to open a room", 60, mark)
+
+    def answer(self, one, other):
+        marks = one.mark(), other.mark()
+        one.send(f"/accept {other.name}")
+        one.wait(f"connected: {other.name}", 60, marks[0])
+        other.wait(f"connected: {one.name}", 60, marks[1])
+        return one.wait(re.compile(rf"room (open|ready): {other.name}").search, 10, marks[0])
+
+    def arrives(self, sender, text, to, not_to):
+        marks = to.mark(), not_to.mark()
+        sender.send(text)
+        to.wait(text, 20, marks[0])
+        self.assertNotIn(text, "\n".join(not_to.lines[marks[1]:]))
+
+    def test_messages_go_to_the_person_just_accepted_or_opened(self):
+        ann, bob, cat = self.people
+        self.ask(ann, bob)
+        self.answer(bob, ann)
+        self.arrives(bob, "first for ann", ann, cat)
+        self.ask(cat, bob)
+        self.assertIn("room open: roomcat", self.answer(bob, cat))
+        self.arrives(bob, "only for cat", cat, ann)
+        bob.cmd("/room roomann", "room open: roomann")
+
+        # Cat asks ann, but goes on writing to bob: nothing changes under her fingers.
+        self.ask(cat, ann)
+        self.arrives(cat, "still for bob", bob, ann)
+        mark = cat.mark()
+        self.answer(ann, cat)
+        self.assertIn("/room roomann", cat.wait("room ready: roomann", 10, mark))
+        self.arrives(cat, "this too for bob", bob, ann)
+        cat.cmd("/room roomann", "room open: roomann")
+        self.arrives(cat, "now for ann", ann, bob)
+
+
+if __name__ == "__main__":
+    unittest.main()
