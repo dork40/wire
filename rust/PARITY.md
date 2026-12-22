@@ -1,7 +1,7 @@
 # Compared with the Python client
 
 Everything in Python's `/help`, menus and command table (compared by script on 2026-12-22: no command is missing). *done* means a test runs it; *written* means the code exists and nobody has run it.
-Test files are in `crates/wire-cli/tests/`. All of this is Linux; Windows is not covered here.
+Test files are in `crates/wire-cli/tests/`. This table is about Linux; other systems are at the end.
 
 | Command | Status | Test or note |
 |---|---|---|
@@ -41,3 +41,18 @@ Test files are in `crates/wire-cli/tests/`. All of this is Linux; Windows is not
 | /update | different | tells people to run the installer again |
 | /listen, /connect | not done | not in Python's /help; a direct TCP link without the directory |
 | installer | done | install-wire-rs.sh, scripts/test-installer.sh in nine distributions; the download itself waits for a release |
+
+## Systems (2026-12-22)
+
+*real* = used on a real computer. *CI* = tests on GitHub's Windows, which has no screen for it, camera or sound device. *Wine* and *container* =
+run there, without real devices. *compiled* = nobody has run it.
+
+| | Hyprland | GNOME | KDE | X11 | Windows |
+|---|---|---|---|---|---|
+| chat, rooms, groups, files between two Rust clients | real | same code | same code | same code | CI; the tests with Python are left out there |
+| share a screen or window | real | pictures: container; the dialog opens and cancels, choosing in it: never | container, with its dialog | container | real on 2026-12-21; the code since then only compiled and in CI |
+| choose what to share | list in wire | dialog of the desktop | dialog of the desktop | list in wire | list in wire |
+| watch a share | real | not tried | not tried | **not possible yet** | real on 2026-12-21; the code since then only compiled and in CI |
+| camera | real | same code | same code | same code | compiled |
+| voice | virtual devices | same code | same code | same code | Wine, virtual devices |
+| installer | nine distributions in containers | | | | CI: install-wire-rs.ps1 under PowerShell 5 and 7 |

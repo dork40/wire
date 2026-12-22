@@ -274,7 +274,7 @@ the colours of a real picture are therefore not checked.** The colour conversion
   no FFmpeg.
 - **Capture: `windows-capture` 2 (MIT)**, a wrapper around Windows Graphics Capture, so there is no `unsafe` of our own for it. Monitor
   or one window; a new window size is followed without a new capture. Windows draws its coloured border around what is shared.
-- Encoding is on the CPU for now. **Missing on Windows:** the video engine (Media Foundation or NVENC), a viewer window, the camera.
+- Encoding is on the CPU for now. (Later: video engine, viewer window and camera are written, see PARITY.md.)
   The client does not announce `camera` there.
 
 Measured on the PC (i9-12900K) with a test window of 962x572: 30.2 pictures per second at 30 fps wanted, longest gap 50 ms,
@@ -300,7 +300,7 @@ tested.
 | codec | libopus through `opus` 0.4, built in | the same packets as Python; nothing to install; needs `cmake` and a C compiler to build |
 | echo, noise, volume | `sonora` 0.3 (BSD-3), WebRTC's audio processing in Rust | what Python uses, without C++ |
 | sound on Linux | the PulseAudio protocol directly (`pulseaudio` 0.3) | PipeWire and PulseAudio both speak it, no library to link. `cpal` always links ALSA, and then the program does not start without it. **ALSA alone is not supported** |
-| sound on Windows | not written | the commands say so |
+| sound on Windows | written | WASAPI, run under Wine only |
 
 - Sound goes through the unordered `wire-voice` channel, straight from the sound thread to the room, not through the client's command queue.
 - The microphone goes on when a call is accepted and off when it ends: after `/hangup`, a closed room and `/quit`, checked with the sound
