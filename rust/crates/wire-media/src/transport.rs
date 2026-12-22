@@ -32,7 +32,9 @@ const PYTHON_HISTORY: u64 = 128;
 const FIRST_ROUND_TRIP: Duration = Duration::from_millis(60);
 /// The path has become much narrower when packets wait this long to be sent. What waits then is thrown away and
 /// the stream starts again with a keyframe: showing the present is worth more than completing the past.
-const LATE: Duration = Duration::from_millis(250);
+const LATE: Duration = Duration::from_millis(180);
+/// With little bandwidth a single keyframe takes this long, and that is no congestion.
+const LATE_AT_LOW_RATE: Duration = Duration::from_millis(400);
 /// The same when the viewer waits for a keyframe anyway.
 const LATE_FOR_KEYFRAME: Duration = Duration::from_millis(50);
 /// How long to ask for a lost packet, on top of two round trips. Less when everything before the next keyframe
@@ -105,7 +107,7 @@ pub async fn offer(servers: &IceServers, bitrate: u32) -> Result<(PendingShare, 
     let network = Network::open(servers).await.map_err(text)?;
     // Rate keeps a reserve below the estimate; this makes the first estimate just good enough.
     let start = Bitrate::bps(u64::from(bitrate) * 13 / 10);
-    let mut rtc = builder().enable_bwe(Some(start)).build(Instant::now());
+    let mut rtc = builder().enable_bwe(Some(start)).set_bwe_smoothing(false).build(Instant::now());
     network.add_candidates(&mut rtc);
     let mut change = rtc.sdp_api();
     let mid = change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
@@ -254,7 +256,8 @@ impl Driver {
         self.tick()?;
         // Room to repeat packets and to send a keyframe quickly. str0m paces at the estimate, so the
         // estimate has to be allowed to grow well beyond what the pictures need.
-        self.rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::bps(u64::from(rate.highest()) * 3));
+        let desired = Bitrate::bps(u64::from(rate.highest()) * 3);
+        self.rtc.bwe().set_bitrate(Bitrate::ZERO, desired);
         // After packets were thrown away only a keyframe is of use.
         let mut need_keyframe = false;
         loop {
@@ -281,7 +284,18 @@ impl Driver {
             if self.over() || self.connected && self.heard.elapsed() > SILENCE {
                 return Ok(());
             }
-            if self.drop_late(mid, LATE) {
+            if let Some(bitrate) = rate.decide(Instant::now()) {
+                crate::note(&format!("{} bitrate {bitrate}", now_us() / 1000));
+                let _ = requests.send(Request::Bitrate(bitrate));
+            }
+            if self.connected && rate.ask_for_more(Instant::now()) {
+                // str0m sends a short burst at up to twice its estimate whenever more is desired than before.
+                self.rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::kbps(1));
+                self.tick()?;
+                self.rtc.bwe().set_bitrate(Bitrate::ZERO, desired);
+                self.tick()?;
+            }
+            if self.drop_late(mid, if rate.low() { LATE_AT_LOW_RATE } else { LATE }) {
                 crate::note(&format!("{} packets wait too long", now_us() / 1000));
                 need_keyframe = true;
                 // Also a request for a keyframe: the encoder starts again with the new bitrate.

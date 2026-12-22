@@ -1,58 +1,130 @@
 //! Chooses the encoder's bitrate from the network's estimate. Every change costs a keyframe with today's
-//! encoders, so small ones are ignored, going down is quick and going up takes its time.
+//! encoders, so small ones are ignored. Down goes at once, up only with what the network has carried for a while.
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 const LOWEST: u32 = 400_000;
+const LOW: u32 = 1_500_000;
 /// The rest is for repeated packets, headers and keyframes.
 const SHARE_OF_ESTIMATE: f64 = 0.8;
 const DOWN: f64 = 0.85;
 const UP: f64 = 1.25;
-const CEILING_STEP: f64 = 1.5;
-/// Of the bitrate that turned out to be too much.
-const CONGESTED: f64 = 0.5;
+/// Of the bitrate that turned out to be too much. Deep, because a keyframe that is too large again costs another third of a
+/// second of standing still, while the way back up takes only a few seconds.
+const CONGESTED: f64 = 0.25;
+/// Of the estimate, which is still falling at that moment.
+const SHARE_WHILE_FALLING: f64 = 0.4;
 const PAUSE_DOWN: Duration = Duration::from_millis(500);
-const PAUSE_UP: Duration = Duration::from_secs(4);
+const PAUSE_UP: Duration = Duration::from_secs(2);
+/// After going up was a mistake the pause doubles, up to this.
+const LONGEST_PAUSE_UP: Duration = Duration::from_secs(16);
+/// Going up was a mistake when it has to be taken back within this time.
+const MISTAKE: Duration = Duration::from_secs(5);
+/// Going up needs an estimate that held for this long.
+const STEADY: Duration = Duration::from_millis(1000);
+/// After congestion the estimate still falls for a while. What it says then is no reason to go up.
+const STILL_FALLING: Duration = Duration::from_millis(2500);
+const ASK_EVERY: Duration = Duration::from_millis(1500);
 
 pub struct Rate {
     highest: u32,
     current: u32,
     changed: Option<Instant>,
-    /// After congestion the estimate is not believed at once. This limit rises step by step.
-    ceiling: u32,
+    went_up: Option<Instant>,
+    pause_up: Duration,
+    recent: VecDeque<(Instant, u64)>,
+    congested: Option<Instant>,
+    asked: Option<Instant>,
 }
 
 impl Rate {
     pub fn new(highest: u32) -> Rate {
-        Rate { highest, current: highest, changed: None, ceiling: highest }
+        Rate {
+            highest,
+            current: highest,
+            changed: None,
+            went_up: None,
+            pause_up: PAUSE_UP,
+            recent: VecDeque::new(),
+            congested: None,
+            asked: None,
+        }
     }
 
     pub fn highest(&self) -> u32 {
         self.highest
     }
 
-    /// The new bitrate, if it is worth a change.
+    pub fn low(&self) -> bool {
+        self.current <= LOW
+    }
+
+    /// The new bitrate, if it is worth a change. Wants every estimate as it is, not averaged.
     pub fn estimate(&mut self, estimate: u64, now: Instant) -> Option<u32> {
-        let since = self.changed.map_or(Duration::MAX, |at| now.saturating_duration_since(at));
-        if since >= PAUSE_UP && self.ceiling <= self.current {
-            self.ceiling = ((f64::from(self.ceiling) * CEILING_STEP) as u32).min(self.highest);
+        self.recent.push_back((now, estimate));
+        self.decide(now)
+    }
+
+    /// The same without a new estimate: the last one may have held for long enough now.
+    pub fn decide(&mut self, now: Instant) -> Option<u32> {
+        let latest = self.recent.back()?.1;
+        // The last one before the window still held when it began.
+        while self.recent.get(1).is_some_and(|(at, _)| now.saturating_duration_since(*at) >= STEADY) {
+            self.recent.pop_front();
         }
-        let wanted = (estimate as f64 * SHARE_OF_ESTIMATE).min(self.ceiling.into()).max(LOWEST.into());
-        let ratio = wanted / f64::from(self.current);
-        let to_the_top = wanted >= f64::from(self.highest) && self.current < self.highest;
-        let change = (ratio < DOWN && since >= PAUSE_DOWN) || ((ratio > UP || to_the_top) && since >= PAUSE_UP);
-        change.then(|| {
-            self.changed = Some(now);
-            self.current = wanted as u32;
-            self.current
-        })
+        let held = now.saturating_duration_since(self.recent.front()?.0) >= STEADY;
+        let steady = self.recent.iter().map(|(_, estimate)| *estimate).min()?;
+        let believe = self.congested.is_none_or(|at| now.saturating_duration_since(at) >= STILL_FALLING);
+
+        let wanted = |estimate: u64| {
+            (estimate as f64 * SHARE_OF_ESTIMATE).min(self.highest.into()).max(LOWEST.min(self.highest).into())
+        };
+        let since = self.changed.map_or(Duration::MAX, |at| now.saturating_duration_since(at));
+        let current = f64::from(self.current);
+        if wanted(latest) < current * DOWN && since >= PAUSE_DOWN {
+            let bitrate = wanted(latest) as u32;
+            self.down(bitrate, now);
+            return Some(bitrate);
+        }
+        let better = wanted(steady);
+        let worth_it = better > current * UP || better >= f64::from(self.highest) && self.current < self.highest;
+        if !(worth_it && held && believe && since >= self.pause_up) {
+            return None;
+        }
+        self.current = better as u32;
+        (self.changed, self.went_up) = (Some(now), Some(now));
+        Some(self.current)
+    }
+
+    fn down(&mut self, bitrate: u32, now: Instant) {
+        self.pause_up = match self.went_up.take() {
+            Some(at) if now.saturating_duration_since(at) < MISTAKE => (self.pause_up * 2).min(LONGEST_PAUSE_UP),
+            Some(_) => PAUSE_UP,
+            None => self.pause_up,
+        };
+        self.current = bitrate;
+        self.changed = Some(now);
     }
 
     /// Packets wait too long, whatever the estimate says. Returns the bitrate to go on with.
     pub fn congested(&mut self, now: Instant) -> u32 {
-        self.current = ((f64::from(self.current) * CONGESTED) as u32).max(LOWEST.min(self.highest));
-        self.ceiling = self.current;
-        self.changed = Some(now);
+        let less = f64::from(self.current) * CONGESTED;
+        let carried = self.recent.back().map_or(f64::MAX, |(_, estimate)| *estimate as f64 * SHARE_WHILE_FALLING);
+        self.down((less.min(carried) as u32).max(LOWEST.min(self.highest)), now);
+        self.congested = Some(now);
         self.current
+    }
+
+    /// Whether to find out now if the network carries more. Without that the estimate stays where it is, because it only
+    /// grows with what is sent.
+    pub fn ask_for_more(&mut self, now: Instant) -> bool {
+        let pause = ASK_EVERY.max(self.pause_up / 2);
+        let recently = |at: Option<Instant>, pause| at.is_some_and(|at| now.saturating_duration_since(at) < pause);
+        if self.current >= self.highest || recently(self.changed, ASK_EVERY) || recently(self.asked, pause) {
+            return false;
+        }
+        self.asked = Some(now);
+        true
     }
 }
 
@@ -60,39 +132,65 @@ impl Rate {
 mod tests {
     use super::*;
 
+    const M: u64 = 1_000_000;
+
     #[test]
-    fn follows_the_network_down_quickly_and_up_slowly() {
+    fn follows_the_network_down_at_once_and_up_when_it_holds() {
         let start = Instant::now();
         let after = |ms| start + Duration::from_millis(ms);
         let mut rate = Rate::new(20_000_000);
-        assert_eq!(rate.estimate(60_000_000, after(0)), None, "never above the chosen maximum");
-        assert_eq!(rate.estimate(23_000_000, after(0)), None, "small changes are not worth a keyframe");
-        assert_eq!(rate.estimate(10_000_000, after(10)), Some(8_000_000));
-        assert_eq!(rate.estimate(5_000_000, after(100)), None, "one change at a time");
-        assert_eq!(rate.estimate(5_000_000, after(600)), Some(4_000_000));
-        assert_eq!(rate.estimate(50_000_000, after(2000)), None);
-        assert_eq!(rate.estimate(50_000_000, after(5000)), Some(20_000_000));
+        assert_eq!(rate.estimate(60 * M, after(0)), None, "never above the chosen maximum");
+        assert_eq!(rate.estimate(23 * M, after(0)), None, "small changes are not worth a keyframe");
+        assert_eq!(rate.estimate(10 * M, after(10)), Some(8_000_000));
+        assert_eq!(rate.estimate(5 * M, after(100)), None, "one change at a time");
+        assert_eq!(rate.estimate(5 * M, after(600)), Some(4_000_000));
+        assert_eq!(rate.estimate(50 * M, after(2500)), None, "not held yet");
+        assert_eq!(rate.decide(after(3400)), None);
+        assert_eq!(rate.decide(after(3500)), Some(20_000_000), "held, without another estimate");
         assert_eq!(rate.estimate(0, after(9000)), Some(400_000));
     }
 
     #[test]
-    fn congestion_halves_the_bitrate_and_the_way_back_is_careful() {
+    fn congestion_cuts_deep_and_an_estimate_that_still_falls_is_no_reason_to_go_up() {
         let start = Instant::now();
-        let after = |seconds| start + Duration::from_secs(seconds);
+        let after = |ms| start + Duration::from_millis(ms);
         let mut rate = Rate::new(20_000_000);
-        assert_eq!(rate.congested(start), 10_000_000);
+        rate.estimate(30 * M, start);
         assert_eq!(rate.congested(start), 5_000_000);
-        assert_eq!(rate.estimate(50_000_000, after(1)), None, "an estimate from before");
-        assert_eq!(rate.estimate(50_000_000, after(4)), Some(7_500_000));
-        assert_eq!(rate.estimate(50_000_000, after(8)), Some(11_250_000));
-        assert_eq!(rate.estimate(2_000_000, after(9)), Some(1_600_000));
+        assert_eq!(rate.decide(after(2100)), None, "an estimate from before");
+        rate.estimate(3 * M, after(2200));
+        assert_eq!(rate.congested(after(2300)), 600_000);
+        assert_eq!(rate.decide(after(4700)), None);
+        assert_eq!(rate.decide(after(4800)), Some(2_400_000), "far above what is sent, but it has held");
     }
 
     #[test]
-    fn returns_all_the_way_to_the_maximum() {
+    fn going_up_in_vain_is_tried_less_and_less_often() {
         let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let mut rate = Rate::new(20_000_000);
+        rate.estimate(5 * M, start);
+        rate.estimate(10 * M, after(100));
+        assert_eq!(rate.decide(after(2000)), Some(8_000_000));
+        assert_eq!(rate.estimate(5 * M, after(3000)), Some(4_000_000));
+        rate.estimate(10 * M, after(3100));
+        assert_eq!(rate.decide(after(6900)), None);
+        assert_eq!(rate.decide(after(7000)), Some(8_000_000));
+    }
+
+    #[test]
+    fn asks_for_more_only_while_held_back() {
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
         let mut rate = Rate::new(10_000_000);
-        assert_eq!(rate.estimate(10_000_000, start), Some(8_000_000));
-        assert_eq!(rate.estimate(13_000_000, start + PAUSE_UP), Some(10_000_000));
+        assert!(!rate.ask_for_more(start), "nothing to gain");
+        rate.estimate(5 * M, start);
+        assert!(!rate.ask_for_more(after(1000)));
+        assert!(rate.ask_for_more(after(1500)));
+        assert!(!rate.ask_for_more(after(2900)));
+        assert!(rate.ask_for_more(after(3000)));
+        assert_eq!(rate.estimate(13 * M, after(3100)), None);
+        assert_eq!(rate.decide(after(4100)), Some(10_000_000), "all the way to the maximum");
+        assert!(!rate.ask_for_more(after(9000)));
     }
 }
