@@ -18,7 +18,11 @@ sleep 0.5
 wireplumber >"$home/wireplumber.log" 2>&1 &
 pipewire-pulse >"$home/pulse.log" 2>&1 &
 for _ in $(seq 50); do pactl info >/dev/null 2>&1 && break; sleep 0.1; done
-for name in far room; do pactl load-module module-null-sink sink_name=$name >/dev/null; done
+# Right after the start the server sometimes answers "Not supported".
+for name in far room; do
+    for _ in $(seq 50); do pactl load-module module-null-sink sink_name=$name >/dev/null 2>&1 && break; sleep 0.1; done
+done
+pactl list short sinks | grep -q room
 pactl set-default-sink far
 pactl set-default-source room.monitor
 sleep 0.3
