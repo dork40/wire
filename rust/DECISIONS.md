@@ -34,10 +34,10 @@ requests, packet bursts) are all about timing and recovery. str0m's receiver giv
 trips, keyframe requests are plain events, and since every datagram passes through our loop we can pace it
 even against peers without transport-cc.
 
-**What it costs.** We gather addresses ourselves and need a TURN client. Plan: `rtc-turn` (the socket-free
-TURN client of the webrtc-rs project) next to str0m, for STUN and TURN.
+**What it costs.** We gather addresses ourselves and need a TURN client: `rtc-turn` (the socket-free
+TURN client of the webrtc-rs project) next to str0m, for STUN and TURN (`wire-p2p/src/network.rs`).
 
-**Not tested yet:** media against aiortc, loss, TURN. If the media test in phase 2 fails for a reason in
+**Not tested yet:** media against aiortc, loss. If the media test in phase 2 fails for a reason in
 str0m, `rtc` 0.21 is the alternative; only `wire-p2p/src/link.rs` depends on the choice.
 
 ## 2. Crypto crates
@@ -87,3 +87,25 @@ need the portal with PipeWire, which is not written.
 - Encoding uses `h264_vaapi` through FFmpeg's C API: real keyframes on demand, no other keyframes, one picture in,
   one out. `unsafe` lives in `wire-media/src/linux/gpu.rs` only.
 - Hyprland takes no NV12 images from programs, so the viewer converts to RGB on the GPU before showing them.
+
+## 6. Finding a path (2026-12-21)
+
+- Tested against the Python client in network namespaces (`wire-cli/tests/nat_lab.sh`): two home routers with
+  STUN only, and routers that let nothing through except to a coturn server, over UDP and over TCP.
+- `turns:` (TLS) is written, with the Mozilla root certificates, but **not tested**.
+- `WIRE_STUN=host:port` replaces Google's STUN server, empty turns it off.
+- str0m starts its checks only after a first `Input::Timeout`. Without it the answering side stays silent, which
+  works on one network and fails between two routers.
+- The search for addresses may take 2 s (STUN) to 4 s (TURN) when a server does not answer. It runs in the
+  background, so the client stays responsive.
+- Group messages wait up to 45 s for a link, then are kept in memory and tried again every 20 s, like Python.
+
+## 7. Older computers
+
+Wire has to run well on old and weak machines, so nothing may depend on a GPU except fast video.
+
+- Release builds target baseline x86-64. Libraries that use AVX2 or AES instructions must detect them while running.
+- Encoder, decoder and viewer sit behind interfaces in `wire-media` (`video.rs`). VA-API is one implementation;
+  a software implementation is chosen by itself when no hardware encoder or decoder works, or when the GPU
+  cannot take the compositor's images. It starts low (720p30 or 540p30) and steps by measured encoding time.
+- Chat, files and voice never load `wire-media`'s GPU code.

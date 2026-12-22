@@ -17,7 +17,10 @@ login <name>                           sign in
 /friend add|accept|decline|remove <n>  manage friends
 /open <name>                           ask someone to open a room
 /accept <name>                         accept a room request
-/exit                                  close the room
+/exit                                  close the room or group
+/group list | create <group> <people>  your groups, start one
+/group open|accept|leave <group>
+/group invite|kick|admin|member <group> <person>
 /quit                                  leave Wire
 Inside a room, everything without / is sent as a message.";
 
@@ -62,13 +65,20 @@ impl Lines {
 struct App {
     lines: Lines,
     client: Option<(Client, mpsc::Receiver<ClientEvent>)>,
-    room: Option<String>,
+    room: Option<Place>,
+    show_groups: bool,
+}
+
+/// Where a line without a command goes.
+enum Place {
+    Person(String),
+    Group(String),
 }
 
 #[tokio::main]
 async fn main() {
     println!("wire-rs {}\ntype /help", env!("CARGO_PKG_VERSION"));
-    let mut app = App { lines: Lines::new(), client: None, room: None };
+    let mut app = App { lines: Lines::new(), client: None, room: None, show_groups: false };
     while let Some(input) = app.next().await {
         match input {
             Input::Event(event) => app.show(event),
@@ -107,9 +117,15 @@ impl App {
             return Ok(());
         }
         if let (Some(room), Some((client, _)), false) = (&self.room, &self.client, line.starts_with('/')) {
-            return client.say(room, line).await;
+            return match room {
+                Place::Person(name) => client.say(name, line).await,
+                Place::Group(name) => client.say_group(name, line).await,
+            };
         }
         let mut words = line.trim_start_matches('/').split_whitespace();
+        if line.starts_with("/group") {
+            return self.group_command(&words.skip(1).collect::<Vec<_>>()).await;
+        }
         let words = (words.next().unwrap_or_default(), words.next(), words.next());
         match words {
             ("help", ..) => println!("{HELP}"),
@@ -131,10 +147,32 @@ impl App {
             ("open", Some(name), None) => client.open(name).await,
             ("accept", Some(name), None) => client.accept(name).await,
             ("exit", None, None) => match self.room.take() {
-                Some(room) => client.close(&room).await,
+                Some(Place::Person(name)) => client.close(&name).await,
+                Some(Place::Group(_)) => {
+                    println!("group closed");
+                    Ok(())
+                }
                 None => Err(Error::Invalid("no chat is open")),
             },
             _ => Err(Error::Invalid("unknown command; type /help")),
+        }
+    }
+
+    async fn group_command(&mut self, words: &[&str]) -> Result<()> {
+        let (client, _) = self.client.as_ref().ok_or(Error::Invalid("sign in first; /help shows the commands"))?;
+        match words {
+            ["list"] => {
+                self.show_groups = true;
+                client.groups().await
+            }
+            ["create", name, members @ ..] => client.create_group(name, members).await,
+            ["open", name] => client.open_group(name).await,
+            ["accept", name] => client.accept_group(name).await,
+            ["leave", name] => client.leave_group(name).await,
+            ["invite", name, member] => client.invite_to_group(name, member).await,
+            ["kick", name, member] => client.kick_from_group(name, member).await,
+            [role @ ("admin" | "member"), name, member] => client.set_group_admin(name, member, *role == "admin").await,
+            _ => Err(Error::Invalid("unknown group command; type /help")),
         }
     }
 
@@ -211,11 +249,12 @@ impl App {
                     println!("{}", render(record));
                 }
                 println!("room open: {peer} (type normally; /help for commands)");
-                self.room = Some(peer);
+                self.room = Some(Place::Person(peer));
             }
             ClientEvent::RoomClosed { peer } => {
                 println!("{peer} disconnected");
-                self.room.take_if(|room| room.to_lowercase() == peer.to_lowercase());
+                self.room
+                    .take_if(|room| matches!(room, Place::Person(name) if name.to_lowercase() == peer.to_lowercase()));
             }
             ClientEvent::Room { peer, event } => match event {
                 RoomEvent::Message { text, .. } => println!("{peer} > {}", printable(&text)),
@@ -226,8 +265,40 @@ impl App {
                 RoomEvent::Declined(what) => {
                     println!("{peer} offered a {what}; this version cannot do that yet, declined")
                 }
-                RoomEvent::Typing => {}
+                RoomEvent::Typing | RoomEvent::GroupMessage { .. } => {}
             },
+            ClientEvent::Groups(groups) => {
+                // The list also comes after every change somebody makes.
+                if std::mem::take(&mut self.show_groups) {
+                    println!("GROUPS");
+                    for group in groups {
+                        let online = group.members.iter().filter(|member| member.online).count();
+                        println!("  {}  [{online}/{} online]", printable(&group.name), group.members.len());
+                    }
+                }
+            }
+            ClientEvent::GroupInvite { group, from } => {
+                println!("{from} invited you to group {}: /group accept {}", printable(&group), printable(&group));
+            }
+            ClientEvent::GroupLeft { group, kicked } => {
+                println!("{} {}", if kicked { "you were removed from group" } else { "left group" }, printable(&group));
+                self.room
+                    .take_if(|room| matches!(room, Place::Group(name) if name.to_lowercase() == group.to_lowercase()));
+            }
+            ClientEvent::GroupOpen { group, history } => {
+                for member in &group.members {
+                    let state = if member.online { "online" } else { "offline" };
+                    println!("  {} [{state} {}]", printable(member.identity.name()), printable(&member.role));
+                }
+                for record in &history[history.len().saturating_sub(30)..] {
+                    println!("{}", render(record));
+                }
+                println!("group open: {} (type normally; /exit closes it)", printable(&group.name));
+                self.room = Some(Place::Group(group.name));
+            }
+            ClientEvent::GroupMessage { group, from, text } => {
+                println!("[{}] {from} > {}", printable(&group), printable(&text));
+            }
             ClientEvent::Notice(text) => println!("{}", printable(&text)),
         }
     }

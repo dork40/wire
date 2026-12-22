@@ -29,6 +29,12 @@ pub enum RoomEvent {
         id: String,
     },
     Typing,
+    /// Not checked here: whether we share this group, and whether the message is new.
+    GroupMessage {
+        group: String,
+        id: String,
+        text: String,
+    },
     /// The peer tried something this client cannot do yet; it was declined.
     Declined(&'static str),
 }
@@ -70,6 +76,11 @@ impl Room {
         let wire = self.session.seal_message(text, &id, reply_to)?;
         self.history.add(Record::new(id.clone(), &self.me, text, reply_to.map(str::to_owned)))?;
         Ok((id, wire))
+    }
+
+    /// Encrypts something that is not part of this conversation's history.
+    pub fn control_frame(&mut self, control: &Value) -> Result<Vec<u8>> {
+        self.session.seal_json(Kind::Control, control)
     }
 
     /// An error means the frame was dropped (or the history could not be saved); the room stays usable.
@@ -115,6 +126,9 @@ impl Room {
         let id = text("id");
         let event = match control["kind"].as_str().unwrap_or_default() {
             "typing" => Some(RoomEvent::Typing),
+            "group_message" if valid_id(&id) && text("text").chars().count() <= MAX_MESSAGE_CHARS => {
+                Some(RoomEvent::GroupMessage { group: text("group"), id, text: text("text") })
+            }
             kind @ ("message_read" | "message_delivered") => {
                 let read = kind == "message_read";
                 let changed = self.history.update(&id, |record| {

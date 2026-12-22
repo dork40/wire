@@ -1,6 +1,6 @@
 //! A signed-in user: the directory connection, rooms and the rules for opening them.
 //! Knows nothing about terminals or windows; a front end sends commands and shows events.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -8,21 +8,28 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use wire_core::crypto::{fingerprint, safety_number};
-use wire_core::directory::{Directory, DirectoryWriter, PeerIdentity, Presence, ServerPacket};
+use wire_core::directory::{
+    Directory, DirectoryWriter, Group, PeerIdentity, Presence, ServerPacket, SignedIdentity, Turn,
+};
 use wire_core::frame::{Decoder, Frame, encode_json};
 use wire_core::identity::{Account, Unlocked};
-use wire_core::room::{Room, RoomEvent};
+use wire_core::room::{Received, Room, RoomEvent};
 use wire_core::session::{Handshake, Hello, Session};
-use wire_core::store::{DataDir, Record};
-use wire_core::{Error, Result, new_id};
+use wire_core::store::{DataDir, History, Record};
+use wire_core::{Error, MAX_MESSAGE_CHARS, Result, new_id};
 
 use crate::link::{self, Connecting, Link, PendingOffer};
+use crate::network::IceServers;
 
 const CONNECT_LIMIT: Duration = Duration::from_secs(45);
 const HELLO_LIMIT: Duration = Duration::from_secs(20);
 const FIRST_REPEAT: Duration = Duration::from_millis(1500);
 const PING_EVERY: Duration = Duration::from_secs(30);
 const SILENCE_LIMIT: Duration = Duration::from_secs(75);
+/// Between attempts to reach a group member who has messages waiting.
+const GROUP_RETRY: Duration = Duration::from_secs(20);
+/// Group messages kept for one member who cannot be reached. Nobody else keeps a copy.
+const GROUP_WAITING: usize = 500;
 const RETRY_DELAYS: [u64; 6] = [1, 2, 4, 8, 15, 30];
 
 #[derive(Debug)]
@@ -59,6 +66,24 @@ pub enum ClientEvent {
         peer: String,
         event: RoomEvent,
     },
+    Groups(Vec<Group>),
+    GroupInvite {
+        group: String,
+        from: String,
+    },
+    GroupLeft {
+        group: String,
+        kicked: bool,
+    },
+    GroupOpen {
+        group: Group,
+        history: Vec<Record>,
+    },
+    GroupMessage {
+        group: String,
+        from: String,
+        text: String,
+    },
     /// Something the user should read, already in plain words.
     Notice(String),
 }
@@ -69,6 +94,8 @@ enum Command {
     Accept(String),
     Say { peer: String, text: String },
     Close(String),
+    OpenGroup(String),
+    SayGroup { group: String, text: String },
 }
 
 /// Handle for a front end. Dropping it signs out.
@@ -102,6 +129,9 @@ impl Client {
             offers: HashMap::new(),
             rooms: HashMap::new(),
             rooms_opened: 0,
+            turn: None,
+            groups: HashMap::new(),
+            outboxes: HashMap::new(),
         };
         tokio::spawn(state.run(directory, from_user, from_tasks));
         Ok((Client(commands), to_user))
@@ -141,6 +171,45 @@ impl Client {
         self.command(Command::Say { peer: peer.to_owned(), text: text.to_owned() }).await
     }
 
+    pub async fn groups(&self) -> Result<()> {
+        self.command(Command::Directory(json!({"type": "group_list"}))).await
+    }
+
+    pub async fn create_group(&self, name: &str, members: &[&str]) -> Result<()> {
+        self.command(Command::Directory(json!({"type": "group_create", "name": name, "members": members}))).await
+    }
+
+    pub async fn accept_group(&self, group: &str) -> Result<()> {
+        self.command(Command::Directory(json!({"type": "group_accept_invite", "group": group}))).await
+    }
+
+    pub async fn leave_group(&self, group: &str) -> Result<()> {
+        self.command(Command::Directory(json!({"type": "group_leave", "group": group}))).await
+    }
+
+    pub async fn invite_to_group(&self, group: &str, member: &str) -> Result<()> {
+        self.command(Command::Directory(json!({"type": "group_invite", "group": group, "member": member}))).await
+    }
+
+    pub async fn kick_from_group(&self, group: &str, member: &str) -> Result<()> {
+        self.command(Command::Directory(json!({"type": "group_kick", "group": group, "member": member}))).await
+    }
+
+    pub async fn set_group_admin(&self, group: &str, member: &str, admin: bool) -> Result<()> {
+        let packet = json!({"type": "group_admin", "group": group, "member": member, "enabled": admin});
+        self.command(Command::Directory(packet)).await
+    }
+
+    /// Asks for a `GroupOpen` event with the members and the earlier messages.
+    pub async fn open_group(&self, group: &str) -> Result<()> {
+        self.command(Command::OpenGroup(group.to_owned())).await
+    }
+
+    /// Sends one copy to every member who is online, each over the direct link with that member.
+    pub async fn say_group(&self, group: &str, text: &str) -> Result<()> {
+        self.command(Command::SayGroup { group: group.to_owned(), text: text.to_owned() }).await
+    }
+
     pub async fn close(&self, peer: &str) -> Result<()> {
         self.command(Command::Close(peer.to_owned())).await
     }
@@ -167,10 +236,21 @@ struct Online {
     heard: Instant,
 }
 
-/// Someone whose room was accepted and who may connect now.
+/// Someone who may connect now: their room was accepted, or we share a group.
 struct Expected {
     identity: PeerIdentity,
     until: Instant,
+    /// Show it as a room. A link for group messages stays in the background.
+    room: bool,
+    /// The offer that is being answered. The same offer can arrive several times.
+    answering: Option<String>,
+}
+
+/// Group messages for a member we have no link with yet.
+#[derive(Default)]
+struct Outbox {
+    frames: VecDeque<Value>,
+    retry_at: Option<Instant>,
 }
 
 /// An offer nobody has answered yet.
@@ -184,7 +264,15 @@ struct Offer {
 
 struct OpenRoom {
     number: u64,
-    say: mpsc::Sender<String>,
+    say: mpsc::Sender<ToPeer>,
+    /// False for a link that only carries group messages.
+    shown: bool,
+    peer: PeerIdentity,
+}
+
+enum ToPeer {
+    Message(String),
+    Control(Value),
 }
 
 /// Results of background tasks.
@@ -193,6 +281,9 @@ enum Internal {
     DirectoryLost(u64, Error),
     LoggedIn(Box<Directory>),
     LoginStopped(Error),
+    Offered(PeerIdentity, Result<(String, Box<PendingOffer>, String)>),
+    Answered(PeerIdentity, String, Result<(Connecting, String)>),
+    GroupMessage { peer: String, group: String, id: String, text: String },
     Connected(PeerIdentity, Result<Box<(Session, Link)>>),
     RoomEnded(String, u64),
 }
@@ -209,6 +300,9 @@ struct State {
     offers: HashMap<String, Offer>,
     rooms: HashMap<String, OpenRoom>,
     rooms_opened: u64,
+    turn: Option<Turn>,
+    groups: HashMap<String, Group>,
+    outboxes: HashMap<String, Outbox>,
 }
 
 impl State {
@@ -253,8 +347,8 @@ impl State {
             },
             Command::Say { peer, text } => {
                 let sent = match self.rooms.get(&peer.to_lowercase()) {
-                    Some(room) => room.say.send(text).await.is_ok(),
-                    None => false,
+                    Some(room) if room.shown => room.say.send(ToPeer::Message(text)).await.is_ok(),
+                    _ => false,
                 };
                 if !sent {
                     self.notice(format!("not sent: no open room with {peer}")).await;
@@ -262,6 +356,18 @@ impl State {
             }
             Command::Close(peer) => {
                 self.rooms.remove(&peer.to_lowercase());
+            }
+            Command::OpenGroup(name) => match self.group_history(&name) {
+                Ok((group, history)) => {
+                    let event = ClientEvent::GroupOpen { group: group.clone(), history: history.records().to_vec() };
+                    self.emit(event).await;
+                }
+                Err(error) => self.notice(error.to_string()).await,
+            },
+            Command::SayGroup { group, text } => {
+                if let Err(error) = self.say_group(&group, &text).await {
+                    self.notice(format!("not sent: {error}")).await;
+                }
             }
         }
     }
@@ -294,9 +400,12 @@ impl State {
                 }
             }
         });
+        self.turn = directory.turn;
         self.online = Some(Online { writer: directory.writer, key: directory.key, login, heard: Instant::now() });
         self.emit(ClientEvent::Online { version: directory.version }).await;
         self.send(self.backup.clone()).await;
+        // Without the list, links from members of our groups would be refused.
+        self.send(json!({"type": "group_list"})).await;
     }
 
     async fn directory_lost(&mut self, login: u64, error: Error) {
@@ -330,10 +439,29 @@ impl State {
             }
             ServerPacket::Accepted(identity) => {
                 if let Some(peer) = self.trusted(&identity).await {
-                    self.connect(peer).await;
+                    let key = peer.name.to_lowercase();
+                    match self.rooms.get_mut(&key) {
+                        // The group link becomes the room. The other side does the same.
+                        Some(room) if !room.shown && !room.say.is_closed() => {
+                            room.shown = true;
+                            self.show_room(&key).await;
+                        }
+                        _ => self.connect(peer, true).await,
+                    }
                 }
             }
             ServerPacket::P2pSignal { from, id, kind, sdp } => self.signal(from, id, &kind, &sdp).await,
+            ServerPacket::GroupList { groups } => {
+                for group in groups {
+                    self.groups.insert(group.name.to_lowercase(), group);
+                }
+                let mut groups: Vec<Group> = self.groups.values().cloned().collect();
+                groups.sort_by_key(|group| group.name.to_lowercase());
+                self.emit(ClientEvent::Groups(groups)).await;
+            }
+            ServerPacket::GroupInvite { group, from } => self.emit(ClientEvent::GroupInvite { group, from }).await,
+            ServerPacket::GroupLeft { group } => self.group_left(group, false).await,
+            ServerPacket::GroupKicked { group } => self.group_left(group, true).await,
             ServerPacket::Waiting { to } => self.notice(format!("waiting for {to} to accept")).await,
             ServerPacket::Friends { users, requests } => self.emit(ClientEvent::Friends { users, requests }).await,
             ServerPacket::FriendRequest { from } => self.emit(ClientEvent::FriendRequest { from }).await,
@@ -348,7 +476,7 @@ impl State {
     }
 
     /// The identity, if the directory signed it, it matches what we know, and it is not blocked.
-    async fn trusted(&mut self, identity: &wire_core::directory::SignedIdentity) -> Option<PeerIdentity> {
+    async fn trusted(&mut self, identity: &SignedIdentity) -> Option<PeerIdentity> {
         let key = self.online.as_ref()?.key;
         let result = identity.verify(&key).and_then(|peer| {
             let (me, vault) = (self.server.my_name(), &self.server.me.vault);
@@ -372,29 +500,49 @@ impl State {
 
     // -- opening rooms -----------------------------------------------------------------------
 
-    async fn connect(&mut self, peer: PeerIdentity) {
+    async fn connect(&mut self, peer: PeerIdentity, room: bool) {
         let key = peer.name.to_lowercase();
-        self.expected.insert(key.clone(), Expected { identity: peer.clone(), until: Instant::now() + CONNECT_LIMIT });
-        // The lower name offers, so two offers never cross. The other side waits.
-        if self.server.my_name().to_lowercase() >= key {
+        let until = Instant::now() + CONNECT_LIMIT;
+        if let Some(expected) = self.expected.get_mut(&key).filter(|expected| expected.identity == peer) {
+            // Already being connected, perhaps for a group.
+            expected.until = until;
+            expected.room |= room;
             return;
         }
-        let offer = async { Ok::<_, Error>((new_id()?, link::offer().await?)) };
-        match offer.await {
-            Ok((id, (pending, sdp))) => {
-                let signal = json!({"type": "p2p_signal", "to": peer.name, "id": id, "kind": "offer", "sdp": sdp});
-                let offer = Offer {
-                    peer,
-                    pending,
-                    signal: signal.clone(),
-                    repeat_at: Instant::now() + FIRST_REPEAT,
-                    pause: FIRST_REPEAT,
-                };
-                self.offers.insert(id, offer);
-                self.send(signal).await;
-            }
-            Err(error) => self.notice(format!("could not connect to {}: {error}", peer.name)).await,
+        self.expected.insert(key.clone(), Expected { identity: peer.clone(), until, room, answering: None });
+        // The lower name offers, so two offers never cross. The other side waits, but for a group link
+        // nobody else has told the lower one that it should offer.
+        if self.server.my_name().to_lowercase() < key {
+            self.offer(peer);
+        } else if !room && let Ok(id) = new_id() {
+            self.send(json!({"type": "p2p_signal", "to": peer.name, "id": id, "kind": "ring", "sdp": ""})).await;
         }
+    }
+
+    fn ice_servers(&self) -> IceServers {
+        IceServers::from_environment(self.turn.clone())
+    }
+
+    /// Finding our addresses takes up to a few seconds, so it happens in the background.
+    fn offer(&self, peer: PeerIdentity) {
+        let (servers, internal) = (self.ice_servers(), self.internal.clone());
+        tokio::spawn(async move {
+            let offer = async {
+                let (pending, sdp) = link::offer(&servers).await?;
+                Ok((new_id()?, Box::new(pending), sdp))
+            };
+            let _ = internal.send(Internal::Offered(peer, offer.await)).await;
+        });
+    }
+
+    async fn offered(&mut self, peer: PeerIdentity, id: String, pending: PendingOffer, sdp: String) {
+        if !self.expected.contains_key(&peer.name.to_lowercase()) {
+            return;
+        }
+        let signal = json!({"type": "p2p_signal", "to": peer.name, "id": id, "kind": "offer", "sdp": sdp});
+        let repeat_at = Instant::now() + FIRST_REPEAT;
+        self.offers.insert(id, Offer { peer, pending, signal: signal.clone(), repeat_at, pause: FIRST_REPEAT });
+        self.send(signal).await;
     }
 
     async fn signal(&mut self, from: String, id: String, kind: &str, sdp: &str) {
@@ -407,17 +555,29 @@ impl State {
                     Err(error) => self.notice(format!("could not connect to {from}: {error}")).await,
                 }
             }
-            // Only people whose room was accepted a moment ago get an answer, which contains our addresses.
-            "offer" if self.expected.contains_key(&key) => {
-                let peer = self.expected[&key].identity.clone();
-                match link::answer(sdp).await {
-                    Ok((connecting, answer)) => {
-                        self.send(json!({"type": "p2p_signal", "to": from, "id": id, "kind": "answer", "sdp": answer}))
-                            .await;
-                        self.shake_hands(peer, connecting);
+            // An answer contains our addresses. Only people whose room was accepted a moment ago and
+            // members of our groups get one.
+            "offer" | "ring" => {
+                if !self.expected.contains_key(&key) {
+                    let Some(member) = self.group_member(&key).cloned() else { return };
+                    let Some(peer) = self.trusted(&member).await else { return };
+                    if kind == "ring" {
+                        return self.connect(peer, false).await;
                     }
-                    Err(error) => self.notice(format!("could not connect to {from}: {error}")).await,
+                    let until = Instant::now() + CONNECT_LIMIT;
+                    self.expected.insert(key.clone(), Expected { identity: peer, until, room: false, answering: None });
                 }
+                let servers = self.ice_servers();
+                let Some(expected) = self.expected.get_mut(&key) else { return };
+                if kind == "ring" || expected.answering.as_ref() == Some(&id) {
+                    return;
+                }
+                expected.answering = Some(id.clone());
+                let (peer, internal, sdp) = (expected.identity.clone(), self.internal.clone(), sdp.to_owned());
+                tokio::spawn(async move {
+                    let answer = link::answer(&sdp, &servers).await;
+                    let _ = internal.send(Internal::Answered(peer, id, answer)).await;
+                });
             }
             _ => {}
         }
@@ -450,8 +610,14 @@ impl State {
         for key in late {
             if let Some(expected) = self.expected.remove(&key) {
                 self.offers.retain(|_, offer| offer.peer.name.to_lowercase() != key);
+                self.outbox_failed(&key);
                 self.notice(format!("could not reach {} peer-to-peer", expected.identity.name)).await;
             }
+        }
+        let due = |outbox: &Outbox| outbox.retry_at.is_some_and(|at| at <= now);
+        let due: Vec<String> = self.outboxes.iter().filter(|(_, o)| due(o)).map(|(key, _)| key.clone()).collect();
+        for key in due {
+            self.deliver_group_messages(&key).await;
         }
     }
 
@@ -466,11 +632,20 @@ impl State {
             Internal::DirectoryLost(login, error) => self.directory_lost(login, error).await,
             Internal::LoggedIn(directory) => self.logged_in(*directory).await,
             Internal::LoginStopped(error) => self.notice(format!("reconnecting stopped: {error}")).await,
+            Internal::Offered(peer, Ok((id, pending, sdp))) => self.offered(peer, id, *pending, sdp).await,
+            Internal::Answered(peer, id, Ok((connecting, sdp))) => {
+                self.send(json!({"type": "p2p_signal", "to": peer.name, "id": id, "kind": "answer", "sdp": sdp})).await;
+                self.shake_hands(peer, connecting);
+            }
+            Internal::GroupMessage { peer, group, id, text } => self.group_message(peer, &group, id, text).await,
             Internal::Connected(peer, Ok(connection)) => {
                 let (session, link) = *connection;
                 self.open_room(peer, session, link).await;
             }
-            Internal::Connected(peer, Err(error)) => {
+            Internal::Offered(peer, Err(error))
+            | Internal::Answered(peer, _, Err(error))
+            | Internal::Connected(peer, Err(error)) => {
+                self.outbox_failed(&peer.name.to_lowercase());
                 if self.expected.remove(&peer.name.to_lowercase()).is_some() {
                     self.notice(format!("could not connect to {}: {error}", peer.name)).await;
                 }
@@ -478,10 +653,11 @@ impl State {
             Internal::RoomEnded(peer, number) => {
                 let key = peer.to_lowercase();
                 // Only the room that ended: a newer one with the same person stays.
-                if self.rooms.get(&key).is_some_and(|room| room.number == number) {
-                    self.rooms.remove(&key);
+                if self.rooms.get(&key).is_some_and(|room| room.number != number) {
+                    return;
                 }
-                if !self.rooms.contains_key(&key) {
+                // Not in the list: the user has closed it.
+                if self.rooms.remove(&key).is_none_or(|room| room.shown) {
                     self.emit(ClientEvent::RoomClosed { peer }).await;
                 }
             }
@@ -490,30 +666,134 @@ impl State {
 
     async fn open_room(&mut self, peer: PeerIdentity, session: Session, link: Link) {
         let key = peer.name.to_lowercase();
-        self.expected.remove(&key);
+        let shown = self.expected.remove(&key).is_some_and(|expected| expected.room);
         let me = &self.server.me;
         let history = match self.server.data.history(me.identity.name(), &peer.name, &me.vault) {
             Ok(history) => history,
             Err(error) => return self.notice(error.to_string()).await,
         };
         let room = Room::new(me.identity.name(), session, history);
+        if link.relayed {
+            let text = "no direct path to {}; using the encrypted TURN relay (it cannot read your messages)";
+            self.notice(text.replace("{}", &peer.name)).await;
+        }
+        self.rooms_opened += 1;
+        let (say, lines) = mpsc::channel(32);
+        let number = self.rooms_opened;
+        self.rooms.insert(key.clone(), OpenRoom { number, say, shown, peer: peer.clone() });
+        if shown {
+            self.show_room(&key).await;
+        }
+        let (events, internal) = (self.events.clone(), self.internal.clone());
+        tokio::spawn(async move {
+            run_room(room, link, lines, &events, &internal).await;
+            let _ = internal.send(Internal::RoomEnded(peer.name, number)).await;
+        });
+        self.deliver_group_messages(&key).await;
+    }
+
+    async fn show_room(&self, key: &str) {
+        let Some(OpenRoom { peer, .. }) = self.rooms.get(key) else { return };
+        let me = &self.server.me;
+        let history = self.server.data.history(me.identity.name(), &peer.name, &me.vault);
         let (public, sign_public) = (me.identity.public(), me.identity.sign_public());
         self.emit(ClientEvent::RoomOpen {
             peer: peer.name.clone(),
             fingerprint: fingerprint(&peer.public),
             safety_number: safety_number(&public, &sign_public, &peer.public, &peer.sign_public),
-            history: room.history().to_vec(),
+            history: history.map(|history| history.records().to_vec()).unwrap_or_default(),
         })
         .await;
-        self.rooms_opened += 1;
-        let (say, lines) = mpsc::channel(32);
-        let number = self.rooms_opened;
-        self.rooms.insert(key, OpenRoom { number, say });
-        let (events, internal) = (self.events.clone(), self.internal.clone());
-        tokio::spawn(async move {
-            run_room(room, link, lines, &events).await;
-            let _ = internal.send(Internal::RoomEnded(peer.name, number)).await;
-        });
+    }
+
+    // -- groups ------------------------------------------------------------------------------
+
+    fn group_member(&self, key: &str) -> Option<&SignedIdentity> {
+        let mut members = self.groups.values().flat_map(|group| &group.members);
+        members.find(|member| member.identity.name().to_lowercase() == key).map(|member| &member.identity)
+    }
+
+    fn group_history(&self, name: &str) -> Result<(&Group, History)> {
+        let group = self.groups.get(&name.to_lowercase()).ok_or(Error::Invalid("unknown group"))?;
+        let me = &self.server.me;
+        let history = self.server.data.history(me.identity.name(), &format!("group-{}", group.name), &me.vault)?;
+        Ok((group, history))
+    }
+
+    async fn group_left(&mut self, group: String, kicked: bool) {
+        self.groups.remove(&group.to_lowercase());
+        self.emit(ClientEvent::GroupLeft { group, kicked }).await;
+    }
+
+    async fn say_group(&mut self, name: &str, text: &str) -> Result<()> {
+        if text.chars().count() > MAX_MESSAGE_CHARS {
+            return Err(Error::Invalid("the message is too long"));
+        }
+        let me = self.server.my_name().to_owned();
+        let (group, mut history) = self.group_history(name)?;
+        let id = new_id()?;
+        let frame = json!({"kind": "group_message", "group": group.name, "id": id, "text": text});
+        let others = group.members.iter().filter(|member| member.online);
+        let mut keys: Vec<String> = others.map(|member| member.identity.name().to_lowercase()).collect();
+        keys.retain(|key| *key != me.to_lowercase());
+        history.add(Record::new(id, &me, text, None))?;
+        for key in keys {
+            let frames = &mut self.outboxes.entry(key.clone()).or_default().frames;
+            frames.push_back(frame.clone());
+            if frames.len() > GROUP_WAITING {
+                frames.pop_front();
+            }
+            self.deliver_group_messages(&key).await;
+        }
+        Ok(())
+    }
+
+    /// Hands waiting messages to the link with this member, or starts one.
+    async fn deliver_group_messages(&mut self, key: &str) {
+        let Some(outbox) = self.outboxes.get_mut(key) else { return };
+        outbox.retry_at = None;
+        if let Some(room) = self.rooms.get(key) {
+            while let Some(frame) = outbox.frames.pop_front() {
+                if let Err(mpsc::error::SendError(ToPeer::Control(frame))) = room.say.send(ToPeer::Control(frame)).await
+                {
+                    outbox.frames.push_front(frame);
+                    // The link has just ended.
+                    return self.outbox_failed(key);
+                }
+            }
+            self.outboxes.remove(key);
+        } else if !self.expected.contains_key(key) {
+            let Some(member) = self.group_member(key).cloned() else {
+                self.outboxes.remove(key); // No longer in any of our groups.
+                return;
+            };
+            match self.trusted(&member).await {
+                Some(peer) => self.connect(peer, false).await,
+                None if self.online.is_none() => self.outbox_failed(key),
+                None => drop(self.outboxes.remove(key)), // Blocked, or their identity is not to be trusted.
+            }
+        }
+    }
+
+    fn outbox_failed(&mut self, key: &str) {
+        if let Some(outbox) = self.outboxes.get_mut(key) {
+            outbox.retry_at = Some(Instant::now() + GROUP_RETRY);
+        }
+    }
+
+    async fn group_message(&mut self, peer: String, group: &str, id: String, text: String) {
+        let key = peer.to_lowercase();
+        let Ok((group, mut history)) = self.group_history(group) else { return };
+        let is_member = group.members.iter().any(|member| member.identity.name().to_lowercase() == key);
+        // A message we already have was sent again after a lost link.
+        if !is_member || history.records().iter().any(|record| record.id == id) {
+            return;
+        }
+        let name = group.name.clone();
+        if let Err(error) = history.add(Record::new(id, &peer, &text, None)) {
+            self.notice(format!("history was not saved: {error}")).await;
+        }
+        self.emit(ClientEvent::GroupMessage { group: name, from: peer, text }).await;
     }
 }
 
@@ -567,8 +847,9 @@ async fn next_frame(link: &mut Link, decoder: &mut Decoder) -> Result<Frame> {
 async fn run_room(
     mut room: Room,
     mut link: Link,
-    mut lines: mpsc::Receiver<String>,
+    mut lines: mpsc::Receiver<ToPeer>,
     events: &mpsc::Sender<ClientEvent>,
+    internal: &mpsc::Sender<Internal>,
 ) {
     let peer = room.peer_name().to_owned();
     let mut decoder = std::mem::take(&mut link.unread);
@@ -577,6 +858,11 @@ async fn run_room(
             frame = next_frame(&mut link, &mut decoder) => match frame {
                 Err(_) => return, // Disconnected, or a stream that can no longer be followed.
                 Ok(frame) => match room.receive(&frame) {
+                    Ok(Received { event: Some(RoomEvent::GroupMessage { group, id, text }), .. }) => {
+                        // Who is in which group is known to the client, not to the room.
+                        let _ = internal.send(Internal::GroupMessage { peer: peer.clone(), group, id, text }).await;
+                        (None, None)
+                    }
                     Ok(received) => (received.event.map(|event| ClientEvent::Room { peer: peer.clone(), event }), received.reply),
                     Err(error @ (Error::Io(_) | Error::Damaged(_))) => {
                         (Some(ClientEvent::Notice(format!("history was not saved: {error}"))), None)
@@ -586,7 +872,8 @@ async fn run_room(
             },
             line = lines.recv() => match line {
                 None => return,
-                Some(text) => match room.send(&text, None) {
+                Some(ToPeer::Control(control)) => (None, room.control_frame(&control).ok()),
+                Some(ToPeer::Message(text)) => match room.send(&text, None) {
                     Ok((_, bytes)) => (None, Some(bytes)),
                     Err(error) => (Some(ClientEvent::Notice(format!("not sent: {error}"))), None),
                 },

@@ -1,23 +1,22 @@
 //! One peer-to-peer connection carrying a reliable byte stream.
 //!
-//! str0m does the protocol work without touching a socket. The task in this file owns the UDP
-//! sockets and the clock, so every datagram we send passes through here.
+//! str0m does the protocol work without touching a socket. The task in this file owns the network and
+//! the clock, so every datagram we send passes through here.
 use std::collections::VecDeque;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::channel::ChannelId;
 use str0m::net::{Protocol, Receive};
-use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcError};
-use tokio::net::UdpSocket;
+use str0m::{Event, IceConnectionState, Input, Output, Rtc, RtcError};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinSet;
 use tokio::time::{sleep_until, timeout};
 use wire_core::frame::Decoder;
 use wire_core::{Error, Result};
+
+use crate::network::{Datagram, IceServers, Network};
 
 const MAIN_CHANNEL: &str = "wire";
 const VOICE_CHANNEL: &str = "wire-voice";
@@ -39,6 +38,8 @@ pub struct Link {
     pub receiver: mpsc::Receiver<Vec<u8>>,
     /// Bytes already taken from `receiver` that belong to frames after the handshake.
     pub(crate) unread: Decoder,
+    /// The packets go through a TURN server, ours or the peer's.
+    pub relayed: bool,
 }
 
 pub struct PendingOffer {
@@ -51,7 +52,19 @@ pub struct Connecting(oneshot::Receiver<Link>);
 
 struct Endpoint {
     rtc: Rtc,
-    sockets: Vec<Arc<UdpSocket>>,
+    network: Network,
+    /// The peer's addresses at a TURN server.
+    peer_relays: Vec<SocketAddr>,
+}
+
+fn relays_in(sdp: &str) -> Vec<SocketAddr> {
+    let address = |line: &str| {
+        // candidate:<foundation> <component> udp <priority> <address> <port> typ relay ...
+        let words: Vec<&str> = line.strip_prefix("a=candidate:")?.split_whitespace().collect();
+        (words.get(7) == Some(&"relay")).then_some(())?;
+        Some(SocketAddr::new(words[4].parse().ok()?, words[5].parse().ok()?))
+    };
+    sdp.lines().filter_map(address).collect()
 }
 
 fn failed(error: RtcError) -> Error {
@@ -59,29 +72,11 @@ fn failed(error: RtcError) -> Error {
 }
 
 impl Endpoint {
-    async fn new() -> Result<Endpoint> {
+    async fn new(servers: &IceServers) -> Result<Endpoint> {
+        let network = Network::open(servers).await?;
         let mut rtc = Rtc::builder().set_sctp_max_buffered_amount(SEND_BUFFER).build(Instant::now());
-        let mut addresses: Vec<_> = if_addrs::get_if_addrs()?
-            .iter()
-            .filter(|interface| !interface.is_loopback() && !interface.is_link_local())
-            .map(if_addrs::Interface::ip)
-            .collect();
-        if addresses.is_empty() {
-            addresses.push(Ipv4Addr::LOCALHOST.into()); // offline: both people on this computer
-        }
-        let mut sockets = Vec::new();
-        for address in addresses {
-            // An interface can disappear between listing and binding.
-            let Ok(socket) = UdpSocket::bind((address, 0)).await else { continue };
-            if let Ok(candidate) = Candidate::host(socket.local_addr()?, "udp") {
-                rtc.add_local_candidate(candidate);
-                sockets.push(Arc::new(socket));
-            }
-        }
-        if sockets.is_empty() {
-            return Err(Error::Invalid("no usable network address"));
-        }
-        Ok(Endpoint { rtc, sockets })
+        network.add_candidates(&mut rtc);
+        Ok(Endpoint { rtc, network, peer_relays: Vec::new() })
     }
 
     fn start(self) -> Connecting {
@@ -95,8 +90,8 @@ impl Endpoint {
 }
 
 /// Creates the offer. All addresses are in the SDP, Wire has no trickle ICE.
-pub async fn offer() -> Result<(PendingOffer, String)> {
-    let mut endpoint = Endpoint::new().await?;
+pub async fn offer(servers: &IceServers) -> Result<(PendingOffer, String)> {
+    let mut endpoint = Endpoint::new(servers).await?;
     let mut change = endpoint.rtc.sdp_api();
     change.add_channel(MAIN_CHANNEL.into());
     let (offer, pending) = change.apply().ok_or(Error::Invalid("could not create an offer"))?;
@@ -105,15 +100,17 @@ pub async fn offer() -> Result<(PendingOffer, String)> {
 
 impl PendingOffer {
     pub fn accept(mut self, answer: &str) -> Result<Connecting> {
+        self.endpoint.peer_relays = relays_in(answer);
         let answer = SdpAnswer::from_sdp_string(answer).map_err(|_| Error::Invalid("invalid answer"))?;
         self.endpoint.rtc.sdp_api().accept_answer(self.pending, answer).map_err(failed)?;
         Ok(self.endpoint.start())
     }
 }
 
-pub async fn answer(offer: &str) -> Result<(Connecting, String)> {
+pub async fn answer(offer: &str, servers: &IceServers) -> Result<(Connecting, String)> {
+    let peer_relays = relays_in(offer);
     let offer = SdpOffer::from_sdp_string(offer).map_err(|_| Error::Invalid("invalid offer"))?;
-    let mut endpoint = Endpoint::new().await?;
+    let mut endpoint = Endpoint { peer_relays, ..Endpoint::new(servers).await? };
     let answer = endpoint.rtc.sdp_api().accept_offer(offer).map_err(failed)?;
     Ok((endpoint.start(), answer.to_sdp_string()))
 }
@@ -126,7 +123,7 @@ impl Connecting {
 }
 
 enum Step {
-    Datagram(SocketAddr, SocketAddr, Vec<u8>),
+    Datagram(Datagram),
     Send(Option<Vec<u8>>),
     Deliver,
     Tick,
@@ -135,7 +132,8 @@ enum Step {
 
 struct Driver {
     rtc: Rtc,
-    sockets: Vec<Arc<UdpSocket>>,
+    network: Network,
+    peer_relays: Vec<SocketAddr>,
     opened: Option<oneshot::Sender<Link>>,
     link: Option<Link>,
     channel: Option<ChannelId>,
@@ -156,9 +154,10 @@ impl Driver {
         let (to_owner, receiver) = mpsc::channel(64);
         Driver {
             rtc: endpoint.rtc,
-            sockets: endpoint.sockets,
+            network: endpoint.network,
+            peer_relays: endpoint.peer_relays,
             opened: Some(opened),
-            link: Some(Link { sender, receiver, unread: Decoder::default() }),
+            link: Some(Link { sender, receiver, unread: Decoder::default(), relayed: false }),
             channel: None,
             from_owner,
             to_owner,
@@ -172,11 +171,9 @@ impl Driver {
     }
 
     async fn run(mut self) -> std::result::Result<(), RtcError> {
-        let (datagrams, mut received) = mpsc::channel(256);
-        let mut readers = JoinSet::new();
-        for socket in &self.sockets {
-            readers.spawn(read_socket(socket.clone(), datagrams.clone()));
-        }
+        // Connectivity checks only start with the first tick. Without it the answering side waits to be
+        // called, which never happens when both people are behind a router.
+        self.rtc.handle_input(Input::Timeout(Instant::now()))?;
         loop {
             let deadline = self.drain().await?;
             if self.closed || !self.rtc.is_alive() {
@@ -188,7 +185,7 @@ impl Driver {
             }
             let give_up = self.close_by.or(self.lost_at.map(|at| at + RECONNECT_GRACE));
             let step = tokio::select! {
-                Some((source, local, data)) = received.recv(), if self.incoming.len() < INCOMING_LIMIT => Step::Datagram(source, local, data),
+                datagram = self.network.receive(), if self.incoming.len() < INCOMING_LIMIT => Step::Datagram(datagram),
                 data = self.from_owner.recv(), if self.channel.is_some() && self.close_by.is_none() && self.outgoing.is_empty() => Step::Send(data),
                 permit = self.to_owner.reserve(), if !self.incoming.is_empty() => {
                     if let (Ok(permit), Some(data)) = (permit, self.incoming.pop_front()) {
@@ -201,7 +198,7 @@ impl Driver {
                 () = sleep_until(deadline.into()) => Step::Tick,
             };
             match step {
-                Step::Datagram(source, local, data) => {
+                Step::Datagram(Datagram { source, local, data }) => {
                     // Anything can arrive on a UDP port; what is not ours is ignored.
                     if let Ok(contents) = data.as_slice().try_into() {
                         let receive = Receive { proto: Protocol::Udp, source, destination: local, contents };
@@ -223,11 +220,11 @@ impl Driver {
             match self.rtc.poll_output()? {
                 Output::Timeout(deadline) => return Ok(deadline),
                 Output::Transmit(packet) => {
-                    let socket = self.sockets.iter().find(|s| s.local_addr().is_ok_and(|a| a == packet.source));
-                    if let Some(socket) = socket {
-                        // A send error (no route, full buffer) equals a lost packet and is repaired as one.
-                        let _ = socket.send_to(&packet.contents, packet.destination).await;
+                    if let Some(link) = &mut self.link {
+                        link.relayed = self.network.relayed() == Some(packet.source)
+                            || self.peer_relays.contains(&packet.destination);
                     }
+                    self.network.send(&packet).await;
                 }
                 Output::Event(event) => self.event(event),
             }
@@ -292,18 +289,14 @@ async fn abandoned(opened: &mut Option<oneshot::Sender<Link>>) {
     }
 }
 
-async fn read_socket(socket: Arc<UdpSocket>, out: mpsc::Sender<(SocketAddr, SocketAddr, Vec<u8>)>) {
-    let Ok(local) = socket.local_addr() else { return };
-    let mut buffer = vec![0; 2048];
-    loop {
-        match socket.recv_from(&mut buffer).await {
-            Ok((size, source)) => {
-                if out.send((source, local, buffer[..size].to_vec())).await.is_err() {
-                    return;
-                }
-            }
-            // Windows reports an unreachable peer here. That is not the end of the socket.
-            Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_peers_relays_are_recognised() {
+        let sdp = "v=0\r\na=candidate:1 1 udp 9 10.0.0.1 5000 typ host\r\n\
+                   a=candidate:2 1 udp 8 203.0.113.1 6000 typ relay raddr 0.0.0.0 rport 0\r\na=candidate:x\r\n";
+        assert_eq!(relays_in(sdp), ["203.0.113.1:6000".parse().unwrap()]);
     }
 }

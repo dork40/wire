@@ -38,7 +38,29 @@ pub struct PeerIdentity {
     pub sign_public: Key,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct Group {
+    pub name: String,
+    pub members: Vec<Member>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Member {
+    #[serde(flatten)]
+    pub identity: SignedIdentity,
+    /// When the list was made.
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub role: String,
+}
+
 impl SignedIdentity {
+    /// As claimed. Only `verify` tells whether it is true.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn verify(&self, directory: &Key) -> Result<PeerIdentity> {
         let (public, sign_public) = (unb64_array(&self.public)?, unb64_array(&self.sign_public)?);
         let signed = crypto::directory_identity_bytes(&self.name, &public, &sign_public);
@@ -94,6 +116,19 @@ pub enum ServerPacket {
     },
     FriendRemoved {
         name: String,
+    },
+    GroupList {
+        groups: Vec<Group>,
+    },
+    GroupInvite {
+        group: String,
+        from: String,
+    },
+    GroupLeft {
+        group: String,
+    },
+    GroupKicked {
+        group: String,
     },
     IdentityBackupSaved,
     Pong {
