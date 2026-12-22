@@ -447,6 +447,12 @@ def parse_settings(saved: object) -> dict:
         changed = [key for key in settings if key in changed and not key.startswith("_")]
         if changed:
             settings["_sync_changed"] = changed
+    base = saved.get("_sync_base")
+    if settings["_sync_updated"] and isinstance(base, dict):
+        name, updated, changed = base.get("name"), base.get("updated"), base.get("changed")
+        if isinstance(name, str) and type(updated) is int and isinstance(changed, list):
+            settings["_sync_base"] = {"name": name, "updated": updated, "changed": [
+                key for key in settings if key in changed and not key.startswith("_")]}
     return settings
 
 
@@ -520,6 +526,11 @@ def next_sync_stamp(previous: int) -> int:
     return max(time.time_ns(), previous + 1)
 
 
+# Held while the sync marks change: the prompt saves settings while the directory
+# reader notes which of them have arrived.
+SETTINGS_LOCK = threading.RLock()
+
+
 def save_settings(settings: dict, *changed: str) -> bool:
     """Save after the user changed the settings named in `changed`.
 
@@ -527,22 +538,32 @@ def save_settings(settings: dict, *changed: str) -> bool:
     reject an older snapshot instead of rolling back newer local choices.
     It stays 0 until these settings have met the account's synced copy: before
     that most of them are only defaults, which must not look newer than that
-    copy. Meanwhile "_sync_changed" lists what the user really chose here."""
+    copy. Meanwhile "_sync_changed" lists what the user really chose here.
+
+    After that "_sync_base" says which account's copy these settings last agreed
+    with, its date, and what was changed here since. It stays on this device."""
     if not settings.get("_sync_updated"):
         settings["_sync_changed"] = sorted({*settings.get("_sync_changed", ()), *changed})
         return write_settings(settings)
-    stamp = next_sync_stamp(settings["_sync_updated"])
-    if not write_settings({**settings, "_sync_updated": stamp}):
-        return False
-    settings["_sync_updated"] = stamp
-    return True
+    with SETTINGS_LOCK:
+        base = settings.get("_sync_base") or sync_base("", 0)
+        marks = {"_sync_updated": next_sync_stamp(settings["_sync_updated"]),
+                 "_sync_base": {**base, "changed": sorted({*base["changed"], *changed})}}
+        if not write_settings({**settings, **marks}):
+            return False
+        settings.update(marks)
+        return True
 
 
-def merge_first_sync(local: dict, remote: dict) -> bool:
-    """Put what the user chose on this device into the synced copy it meets first.
+def sync_base(name: str, updated: int, changed: tuple = ()) -> dict:
+    return {"name": name, "updated": updated, "changed": list(changed)}
+
+
+def merge_changed_settings(local: dict, remote: dict, names: list) -> bool:
+    """Put the settings the user changed on this device into the synced copy.
 
     Returns whether that changed anything other devices should get."""
-    changed = [key for key in local.get("_sync_changed", ()) if key not in DEVICE_LOCAL_SETTINGS]
+    changed = [key for key in names if key not in DEVICE_LOCAL_SETTINGS]
     for key in changed:
         if key == "voice_volumes" and isinstance(remote.get(key), dict):
             remote[key] = {**remote[key], **local[key]}  # one volume per person
@@ -1425,6 +1446,7 @@ class Wire:
         self.typing_notifier: Optional[Callable[[], None]] = None
         self.group_room: Optional[str] = None
         self.settings = load_settings()
+        self.settings_sent: deque[int] = deque()  # dates of copies the directory has not confirmed
         self.closing = threading.Event()
         self.background_threads: set[threading.Thread] = set()
         self.background_threads_lock = threading.Lock()
@@ -1910,12 +1932,76 @@ class Wire:
             return
         if not self.settings.get("_sync_updated"):
             return  # mostly defaults until apply_sync_state has seen the synced copy
-        payload = json.dumps({"updated": self.settings["_sync_updated"], "settings": self.settings}, separators=(",", ":")).encode("utf-8")
+        with SETTINGS_LOCK:
+            updated = self.settings["_sync_updated"]
+            shared = {key: value for key, value in self.settings.items() if key != "_sync_base"}
+            self.settings_sent.append(updated)
+        payload = json.dumps({"updated": updated, "settings": shared}, separators=(",", ":")).encode("utf-8")
         blob = Fernet(self.history_key).encrypt(payload).decode("ascii")
         try:
             self.server_send({"type": "sync_put_settings", "blob": blob})
         except (OSError, ConnectionError):
             pass
+
+    def sync_name(self) -> str:
+        return (getattr(self, "name", None) or "").lower()
+
+    def settings_saved(self) -> None:
+        """The directory stored the oldest settings copy it had not confirmed yet."""
+        with SETTINGS_LOCK:
+            updated = self.settings_sent.popleft() if self.settings_sent else 0
+            if updated and updated == self.settings.get("_sync_updated"):
+                self.remember_synced(updated)
+
+    def remember_synced(self, updated: int) -> None:
+        """This device and the account's synced copy now hold the same settings."""
+        base = sync_base(self.sync_name(), updated)
+        if self.settings.get("_sync_base") != base and write_settings({**self.settings, "_sync_base": base}):
+            self.settings["_sync_base"] = base
+
+    def compare_sync(self, remote_updated: int) -> str:
+        """What to do with the account's synced copy: "take", "merge", "send" or "keep"."""
+        local_updated = int(self.settings.get("_sync_updated", 0))
+        if remote_updated > local_updated:
+            return "take" if local_updated else "merge"
+        base = self.settings.get("_sync_base")
+        if remote_updated == local_updated or not base:
+            return "keep"
+        if base["name"] == self.sync_name():
+            # Older than the copy we last agreed with: the directory lost ours.
+            return "merge" if base["changed"] and remote_updated >= base["updated"] else "send"
+        # Never send one account's settings to another just for signing in.
+        return "send" if base["changed"] and not base["name"] else "keep"
+
+    def meet_synced_copy(self, remote: dict, remote_updated: int) -> None:
+        action = self.compare_sync(remote_updated)
+        local_updated = int(self.settings.get("_sync_updated", 0))
+        if action == "send":
+            self.sync_settings()
+        if action in ("send", "keep"):
+            if remote_updated and remote_updated == local_updated:
+                self.remember_synced(remote_updated)
+            return
+        changed = []
+        if action == "merge":
+            changed = self.settings["_sync_base"]["changed"] if local_updated else self.settings.get("_sync_changed", [])
+        merged = merge_changed_settings(self.settings, remote, changed)
+        remote["_sync_updated"] = next_sync_stamp(max(local_updated, remote_updated)) if merged else remote_updated
+        remote["_sync_base"] = sync_base(self.sync_name(), remote_updated, changed if merged else ())
+        remote.pop("_sync_changed", None)
+        # Sound devices and displays belong to this machine; another
+        # device's numbers would pick the wrong microphone here.
+        for key in DEVICE_LOCAL_SETTINGS:
+            if key in self.settings:
+                remote[key] = self.settings[key]
+            else:
+                remote.pop(key, None)
+        settings = parse_settings(remote)
+        write_settings(remote)
+        self.settings = settings
+        if merged:
+            self.sync_settings()
+        self.sync_preferences()  # signing in sent the ones from before
 
     def apply_sync_state(self, packet: dict) -> None:
         if not self.history_key:
@@ -1926,24 +2012,9 @@ class Wire:
                 value = json.loads(Fernet(self.history_key).decrypt(setting_blob.encode("ascii")))
                 remote = value.get("settings") if isinstance(value, dict) else None
                 remote_updated = value.get("updated", 0) if isinstance(value, dict) else 0
-                local_updated = int(self.settings.get("_sync_updated", 0))
-                if isinstance(remote, dict) and isinstance(remote_updated, int) and remote_updated > local_updated:
-                    merged = not local_updated and merge_first_sync(self.settings, remote)
-                    remote["_sync_updated"] = next_sync_stamp(remote_updated) if merged else remote_updated
-                    remote.pop("_sync_changed", None)
-                    # Sound devices and displays belong to this machine; another
-                    # device's numbers would pick the wrong microphone here.
-                    for key in DEVICE_LOCAL_SETTINGS:
-                        if key in self.settings:
-                            remote[key] = self.settings[key]
-                        else:
-                            remote.pop(key, None)
-                    settings = parse_settings(remote)
-                    write_settings(remote)
-                    self.settings = settings
-                    if merged:
-                        self.sync_settings()
-                    self.sync_preferences()  # signing in sent the ones from before
+                if isinstance(remote, dict) and isinstance(remote_updated, int):
+                    with SETTINGS_LOCK:
+                        self.meet_synced_copy(remote, remote_updated)
             except (ValueError, InvalidTag, InvalidToken, json.JSONDecodeError):
                 pass
         elif packet.get("done") and not packet.get("messages"):
@@ -3871,6 +3942,7 @@ class Wire:
                 raise ConnectionError(reply.get("message", "directory rejected login"))
             self.turn_configured = configure_turn(reply.get("turn"))
             sock.settimeout(None)
+            self.settings_sent.clear()
             self.server = sock
             if self.p2p:
                 self.p2p.close()
@@ -4149,7 +4221,8 @@ class Wire:
                 elif kind == "sync_state":
                     self.apply_sync_state(packet)
                 elif kind == "sync_saved":
-                    pass
+                    if packet.get("kind") == "settings":
+                        self.settings_saved()
                 elif kind == "server_stats":
                     uptime = int(packet.get("uptime", 0))
                     say("\nWIRE SERVER STATUS")
