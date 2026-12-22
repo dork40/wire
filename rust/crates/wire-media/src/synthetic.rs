@@ -200,3 +200,47 @@ impl Source for MadeUp {
         "test pictures"
     }
 }
+
+/// The same pictures, handed to the graphics card like those of a desktop that sends them through memory.
+#[cfg(target_os = "linux")]
+struct Drawn {
+    scenery: Scenery,
+    pixels: Vec<u8>,
+    count: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl crate::linux::feed::Feed for Drawn {
+    fn next(&mut self, _: Duration) -> Result<Option<i64>> {
+        self.pixels.clear();
+        self.pixels.extend_from_slice(self.scenery.at(self.count * 6));
+        self.count += 1;
+        let taken = now_us();
+        stamp::draw(&mut self.pixels, self.scenery.width * 4, (taken / 1000) as u32);
+        Ok(Some(taken))
+    }
+
+    fn view(&self) -> Option<crate::linux::feed::View<'_>> {
+        let (width, height) = (self.scenery.width, self.scenery.height);
+        let picture = Pixels { data: &self.pixels, stride: width * 4, width, height };
+        (self.count > 0).then_some(crate::linux::feed::View::Memory(picture))
+    }
+
+    fn size(&self) -> (u32, u32) {
+        (self.scenery.width as u32, self.scenery.height as u32)
+    }
+
+    fn through_memory(&mut self) {}
+}
+
+/// Made-up pictures encoded by the video engine. `size` has to be wide enough for the stamp.
+///
+/// On a line held at 3 Mbit/s this hung the video engine of an AMD card (1002:7480) (see DECISIONS.md, section 17). Not on a
+/// computer that somebody is using.
+#[cfg(target_os = "linux")]
+pub fn open_on_gpu(size: (u32, u32), settings: Settings) -> Result<Box<dyn Source>> {
+    let scenery = Scenery::new(size.0 as usize, size.1 as usize);
+    let drawn = Drawn { scenery, pixels: Vec::new(), count: 0 };
+    let gpu = crate::linux::feed::any_gpu()?;
+    Ok(Box::new(crate::linux::feed::FeedSource::new(Box::new(drawn), Some(gpu), settings)?))
+}

@@ -412,7 +412,13 @@ impl Shares {
         let kind = if matches!(target, Target::Window(_)) { ShareKind::Window } else { ShareKind::Screen };
         let asks = !made_up() && desktop::asks(&target);
         let open: OpenSource = if made_up() {
-            Box::new(|settings, _, _| Ok(Box::new(MadeUp::open(MADE_UP, settings)?)))
+            Box::new(|settings, _, _| {
+                #[cfg(target_os = "linux")]
+                if std::env::var_os("WIRE_TEST_MEDIA_GPU").is_some() {
+                    return wire_media::synthetic::open_on_gpu(MADE_UP, settings);
+                }
+                Ok(Box::new(MadeUp::open(MADE_UP, settings)?))
+            })
         } else {
             desktop::opener(target, processor)
         };

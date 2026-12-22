@@ -42,6 +42,13 @@ enum Engine {
     Cpu { encoder: Box<SoftEncoder>, cost: Duration },
 }
 
+impl Engine {
+    /// See `SoftEncoder::reduced`.
+    fn reduced(&self) -> bool {
+        matches!(self, Engine::Cpu { encoder, .. } if encoder.reduced())
+    }
+}
+
 pub struct FeedSource {
     engine: Engine,
     gpu: Option<Gpu>,
@@ -165,7 +172,7 @@ impl Source for FeedSource {
     fn next(&mut self, limit: Duration) -> Result<Option<Encoded>> {
         std::thread::sleep(Duration::from_micros((self.due - now_us()).max(0) as u64));
         let Some(taken) = self.feed.next(limit)? else {
-            if !(self.keyframe || self.repeats < SHARPEN) {
+            if !(self.keyframe || self.repeats < SHARPEN || self.engine.reduced()) {
                 return Ok(None);
             }
             self.repeats += 1;

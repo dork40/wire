@@ -403,3 +403,21 @@ Laptop in its quiet power profile, two cores for each side, made-up pictures, no
   59.7 with the GPU, 30.6 with the CPU at 1080p, and its dialog opens and can be cancelled, but no script could choose
   in it. **Nobody has tried a real GNOME, KDE or X11 session, and other graphics cards than AMD have not been tried.**
 - **Watching still needs Wayland.** On an X11 desktop one can share but not see.
+
+## 17. Freezes on a slow line (2026-12-22)
+
+- **CPU encoder:** a picture that would keep the line busy for more than 250 ms is not sent but made again at half the size
+  (`SoftEncoder` in `software.rs`). The full size is tried again every two seconds without sending the attempt, and may take
+  longer while hardly anything moves. Line cut from 30 to 3 Mbit/s, made-up pictures in which everything moves, 40 s:
+
+  | | first freeze | worst after it | pictures shown per second |
+  |---|---|---|---|
+  | before (3 runs) | 1361 to 1620 ms | 687 to 1694 ms | 19 to 21 |
+  | now (4 runs) | 1099 to 1404 ms | 260 to 391 ms | 24 to 28 |
+
+  The first freeze is hardly better: the line is full before anybody can know that it has become slower. The price is that
+  moving pictures are half as sharp on a slow line. `/share stats` of the sender still names the wanted size.
+- **GPU encoder: NOT solved, and dangerous.** The same test through VA-API hung the video engine (`vcn_unified_0` timeout)
+  in 2 of 2 runs on an AMD 1002:7480, each time just after a new encoder at 960x540 with about 1.4 Mbit/s. The kernel reset it,
+  and Mesa aborted wire, which no program can prevent. The first freeze before that was 1.2 and 1.4 s. The cause is unknown,
+  and a real share on such a line may do the same. Next: find it on a computer that nobody is using.

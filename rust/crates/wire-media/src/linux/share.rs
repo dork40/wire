@@ -30,6 +30,11 @@ enum Engine {
 }
 
 impl Engine {
+    /// See `SoftEncoder::reduced`.
+    fn reduced(&self) -> bool {
+        matches!(self, Engine::Cpu { encoder, .. } if encoder.reduced())
+    }
+
     fn gpu(wanted: &Wanted, settings: &Settings) -> Result<Engine> {
         let device = wanted.device.ok_or("the desktop shares no GPU images")?;
         let gpu = Gpu::open(&render_node(device)?)?;
@@ -158,7 +163,9 @@ impl Source for ScreenSource {
             self.request()?;
         }
         let Some(taken) = self.screen.wait(limit)? else {
-            let Some((index, _)) = self.latest.filter(|_| self.keyframe || self.repeats < SHARPEN) else {
+            let Some((index, _)) =
+                self.latest.filter(|_| self.keyframe || self.repeats < SHARPEN || self.engine.reduced())
+            else {
                 return Ok(None);
             };
             self.repeats += 1;

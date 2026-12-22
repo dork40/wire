@@ -18,6 +18,11 @@ pub(super) enum Engine {
 }
 
 impl Engine {
+    /// See `SoftEncoder::reduced`.
+    fn reduced(&self) -> bool {
+        matches!(self, Engine::Cpu { encoder, .. } if encoder.reduced())
+    }
+
     pub(super) fn open(gpu: &Gpu, from: (u32, u32), settings: &Settings, software: bool) -> Result<Engine> {
         let on_the_gpu = if software { Err("switched off".into()) } else { Encoder::new(gpu, from, settings) };
         match on_the_gpu {
@@ -130,7 +135,7 @@ impl Source for ScreenSource {
         std::thread::sleep(Duration::from_micros((self.due - now_us()).max(0) as u64));
         let interval = 1_000_000 / i64::from(self.settings.fps);
         let Some(captured) = self.capture.next(limit)? else {
-            if self.picture.is_none() || !(self.keyframe || self.repeats < SHARPEN) {
+            if self.picture.is_none() || !(self.keyframe || self.repeats < SHARPEN || self.engine.reduced()) {
                 return Ok(None);
             }
             self.repeats += 1;
