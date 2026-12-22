@@ -62,7 +62,7 @@ pub fn preview_video(text: &str) -> Result<()> {
     match command.stdin(quiet()).stdout(quiet()).stderr(quiet()).spawn() {
         Ok(mut player) => {
             std::thread::spawn(move || player.wait());
-            println!("playing the first 5 seconds of {}", printable(&name));
+            say!("playing the first 5 seconds of {}", printable(&name));
             Ok(())
         }
         Err(_) => Err(Error::Invalid("video preview needs FFmpeg; install FFmpeg and restart Wire")),
@@ -92,12 +92,12 @@ impl Files {
         let text = text.trim();
         let path = path_from(text.strip_prefix("--original").unwrap_or(text))?;
         if path.is_dir() {
-            println!("packing folder: {}", path.display());
+            say!("packing folder: {}", path.display());
         }
         let scratch = DataDir::new(DataDir::default_path()?).scratch();
         let prepared = tokio::task::spawn_blocking(move || Prepared::new(&path, &scratch)).await;
         let prepared = prepared.map_err(|_| Error::Invalid("internal error"))??;
-        println!("{} offer sent: {} (waiting for them to accept)", word(prepared.what()), printable(prepared.name()));
+        say!("{} offer sent: {} (waiting for them to accept)", word(prepared.what()), printable(prepared.name()));
         client.transfer(peer, TransferOrder::Offer(prepared)).await
     }
 
@@ -110,7 +110,7 @@ impl Files {
                     .ok_or(Error::Invalid("no pending file or image with that code"))?;
                 self.offers.remove(&id);
                 client.transfer(&peer, TransferOrder::Answer { code: id, what, accept: *answer == "accept" }).await?;
-                println!(
+                say!(
                     "{}",
                     match (what, *answer) {
                         (What::File, "accept") => "accepting encrypted file transfer...",
@@ -123,7 +123,7 @@ impl Files {
             }
             ["resume", code] if kind == What::File => {
                 let (id, peer) = find(&self.paused, code).ok_or(Error::Invalid("no paused transfer with that code"))?;
-                println!("resuming encrypted file transfer...");
+                say!("resuming encrypted file transfer...");
                 client.transfer(&peer, TransferOrder::Resume { code: id }).await
             }
             _ if kind == What::Image => Err(Error::Invalid("use: /image accept|decline <code>")),
@@ -138,34 +138,32 @@ impl Files {
                 let (name, code) = (printable(&name), &id[..CODE]);
                 if what == What::Image {
                     let size = size / 1024;
-                    println!(
-                        "{peer} wants to send {name} ({size} KB). Type /image accept {code} or /image decline {code}"
-                    );
+                    say!("{peer} wants to send {name} ({size} KB). Type /image accept {code} or /image decline {code}");
                 } else {
-                    println!("{peer} wants to send {name} ({})", size_text(size));
-                    contents.iter().for_each(|name| println!("  {}", printable(name)));
-                    println!("Type /file accept {code} or /file decline {code}");
+                    say!("{peer} wants to send {name} ({})", size_text(size));
+                    contents.iter().for_each(|name| say!("  {}", printable(name)));
+                    say!("Type /file accept {code} or /file decline {code}");
                 }
                 self.offers.insert(id, (peer.to_owned(), what));
             }
-            TransferEvent::Declined { what, name } => println!("{} offer declined: {}", word(what), printable(&name)),
-            TransferEvent::Sent { what: What::Image, name } => println!("sent image: {}", printable(&name)),
-            TransferEvent::Sent { what: What::File, name } => println!("file sent and verified: {}", printable(&name)),
+            TransferEvent::Declined { what, name } => say!("{} offer declined: {}", word(what), printable(&name)),
+            TransferEvent::Sent { what: What::Image, name } => say!("sent image: {}", printable(&name)),
+            TransferEvent::Sent { what: What::File, name } => say!("file sent and verified: {}", printable(&name)),
             TransferEvent::Received { what: What::Image, path } => {
-                println!("image received: {}", path.display());
+                say!("image received: {}", path.display());
                 if std::io::stdout().is_terminal() {
                     preview(&path);
                 }
             }
             TransferEvent::Received { what: What::File, path } => {
-                println!("file received and verified: {}", path.display());
+                say!("file received and verified: {}", path.display());
                 if is_video(&path) {
-                    println!("video received. Type /preview \"{}\" to watch its first 5 seconds.", path.display());
+                    say!("video received. Type /preview \"{}\" to watch its first 5 seconds.", path.display());
                 }
             }
             TransferEvent::Progress { sending, name, done, size, bytes_per_second } => {
                 let left = (size.saturating_sub(done) as f64 / bytes_per_second.max(1.0)) as u64;
-                println!(
+                say!(
                     "{} {}: {:5.1}%  {:.1}/{:.1} MB  {:.1} MB/s  ETA {}:{:02}",
                     if sending { "uploading" } else { "downloading" },
                     printable(&name),
@@ -179,14 +177,14 @@ impl Files {
             }
             TransferEvent::Paused { id, name } => {
                 let code = &id[..CODE];
-                println!(
+                say!(
                     "file transfer paused: {}; open a room with {peer} again and type /file resume {code}",
                     printable(&name)
                 );
                 self.paused.insert(id, peer.to_owned());
             }
             TransferEvent::Failed { what, name, why } => {
-                println!("{} transfer failed: {}: {why}", word(what), printable(&name));
+                say!("{} transfer failed: {}: {why}", word(what), printable(&name));
             }
         }
     }
@@ -207,7 +205,7 @@ fn preview(path: &Path) {
         reader.limits(limits);
         Some(reader.decode().ok()?.thumbnail(PREVIEW, PREVIEW).to_rgb8())
     };
-    let Some(picture) = read() else { return println!("[no preview]") };
+    let Some(picture) = read() else { return say!("[no preview]") };
     for y in (0..picture.height()).step_by(2) {
         let mut line = String::new();
         for x in 0..picture.width() {
@@ -219,7 +217,7 @@ fn preview(path: &Path) {
             }
             line.push('▀');
         }
-        println!("{line}\x1b[0m");
+        say!("{line}\x1b[0m");
     }
 }
 

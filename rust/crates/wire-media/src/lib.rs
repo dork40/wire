@@ -18,7 +18,11 @@ pub mod windows;
 
 /// Something for finding problems, not for users. Goes to stderr when WIRE_DEBUG is set.
 fn note(text: &str) {
-    if std::env::var_os("WIRE_DEBUG").is_some() {
+    if debugging() {
         eprintln!("wire: {text}");
     }
+}
+
+fn debugging() -> bool {
+    std::env::var_os("WIRE_DEBUG").is_some()
 }

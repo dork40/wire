@@ -3,6 +3,7 @@
 #![allow(dead_code)] // each test file uses a part of this
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -48,6 +49,10 @@ impl Server {
         let port = TcpListener::bind((host, 0)).unwrap().local_addr().unwrap().port();
         let state = tempfile::tempdir().unwrap();
         Server { process: Self::run(host, port, state.path(), turn), host, turn, port, state }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
     }
 
     pub fn stop(&mut self) {
@@ -124,6 +129,13 @@ impl Client {
         for camera in ["camera1", "camera2"] {
             std::fs::write(home.join(camera), "").unwrap();
         }
+        // Notifications go into a file instead of onto the desktop of whoever runs the tests.
+        let programs = home.join("bin");
+        std::fs::create_dir_all(&programs).unwrap();
+        let note = format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", home.join("notifications").display());
+        std::fs::write(programs.join("notify-send"), note).unwrap();
+        std::fs::set_permissions(programs.join("notify-send"), PermissionsExt::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", programs.display(), std::env::var("PATH").unwrap());
         // A new session has no terminal, so Python's getpass reads the password from stdin.
         let mut command = match network {
             Some(network) => {
@@ -143,6 +155,8 @@ impl Client {
         };
         let mut process = command
             .env("HOME", home)
+            .env("PATH", path)
+            .env("WIRE_NO_UPDATE_CHECK", "1")
             .env("XDG_DATA_HOME", home.join("data"))
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("PYTHONUNBUFFERED", "1")
@@ -176,11 +190,24 @@ impl Client {
 
     /// The program ends without a chance to clean up.
     pub fn crash(&mut self) {
+        self.signal("-9");
+    }
+
+    /// What a closing desktop does.
+    pub fn stop(&mut self) {
+        self.signal("-TERM");
+    }
+
+    pub fn new_output(&self) -> String {
+        self.output()[self.seen..].to_owned()
+    }
+
+    fn signal(&self, signal: &str) {
         // The process we know is `setsid`, waiting for the program.
         let id = self.process.id();
         let children = std::fs::read_to_string(format!("/proc/{id}/task/{id}/children")).unwrap();
         let id = children.split_whitespace().next().map_or(id.to_string(), str::to_owned);
-        assert!(Command::new("kill").args(["-9", &id]).status().unwrap().success());
+        assert!(Command::new("kill").args([signal, &id]).status().unwrap().success());
     }
 
     pub fn send(&mut self, line: &str) {
@@ -257,6 +284,10 @@ impl Client {
 
     pub fn quit(mut self) {
         self.send("/quit");
+        self.has_ended();
+    }
+
+    pub fn has_ended(&mut self) {
         let start = Instant::now();
         while self.process.try_wait().unwrap().is_none() {
             assert!(start.elapsed() < Duration::from_secs(15), "{} did not quit", self.name);
@@ -339,4 +370,24 @@ pub fn friends_and_chat_in(
     a.quit();
     b.wait("atest1 disconnected");
     assert!(first == Program::Python || left.elapsed() < Duration::from_secs(5));
+}
+
+pub struct Pair {
+    pub a: Client,
+    pub b: Client,
+    pub home_a: TempDir,
+    pub home_b: TempDir,
+    pub _server: Server,
+}
+
+/// Both in one room.
+pub fn pair(first: Program, second: Program) -> Pair {
+    let server = Server::start();
+    let (home_a, home_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = Client::start(first, "atest1", home_a.path(), &server);
+    let mut b = Client::start(second, "btest2", home_b.path(), &server);
+    a.sign_up();
+    b.sign_up();
+    open_room(&mut a, &mut b);
+    Pair { a, b, home_a, home_b, _server: server }
 }

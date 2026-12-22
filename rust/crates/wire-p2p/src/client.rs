@@ -9,17 +9,17 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use wire_core::crypto::{fingerprint, safety_number};
 use wire_core::directory::{
-    Directory, DirectoryWriter, Group, PeerIdentity, Presence, ServerPacket, SignedIdentity, Turn,
+    Directory, DirectoryWriter, Group, PeerIdentity, Presence, ServerPacket, ServerStats, SignedIdentity, Turn,
 };
 use wire_core::frame::{Decoder, Frame, encode_json};
 use wire_core::identity::{Account, Unlocked};
-use wire_core::room::{Received, Room, RoomEvent, SharedTransfers, TransferOrder};
+use wire_core::room::{MessageOrder, Received, Room, RoomEvent, SharedTransfers, TransferOrder};
 use wire_core::session::{CAMERA, Handshake, Hello, Session, VOICE_CHANNEL};
 use wire_core::share::ShareSignal;
-use wire_core::store::{DataDir, History, Record};
+use wire_core::store::{Contacts, DataDir, History, Record};
 use wire_core::transfer::Transfers;
 use wire_core::voice::VoiceSignal;
-use wire_core::{Error, MAX_MESSAGE_CHARS, Result, new_id};
+use wire_core::{Error, MAX_MESSAGE_CHARS, Result, new_id, valid_user_name};
 
 use crate::link::{self, Connecting, Link, PendingOffer};
 use crate::network::IceServers;
@@ -87,6 +87,10 @@ pub enum ClientEvent {
         from: String,
         text: String,
     },
+    Found(Vec<Presence>),
+    ServerStats(ServerStats),
+    /// Another of our computers has changed them, and they are saved here now.
+    SettingsReceived,
     /// Something the user should read, already in plain words.
     Notice(String),
 }
@@ -94,10 +98,16 @@ pub enum ClientEvent {
 enum Command {
     Directory(Value),
     Accept(String),
-    Say {
+    Message {
         peer: String,
-        text: String,
+        order: MessageOrder,
     },
+    Block {
+        name: String,
+        blocked: bool,
+    },
+    Ping,
+    SettingsChanged,
     Share {
         peer: String,
         signal: Value,
@@ -116,6 +126,7 @@ enum Command {
         heard: Heard,
         answer: oneshot::Sender<Result<mpsc::Sender<Vec<u8>>>>,
     },
+    IceServers(oneshot::Sender<Option<IceServers>>),
     ShareRoute {
         peer: String,
         answer: oneshot::Sender<Result<ShareRoute>>,
@@ -142,11 +153,11 @@ pub struct ShareRoute {
 #[derive(Clone)]
 pub struct Client {
     commands: mpsc::Sender<Command>,
-    name: Arc<str>,
+    server: Arc<Server>,
 }
 
 impl Client {
-    /// Logs in to the directory. Later drops are repaired in the background.
+    /// Logs in to the directory. When it cannot be reached, now or later, this goes on in the background.
     pub async fn start(
         data: DataDir,
         host: &str,
@@ -154,15 +165,40 @@ impl Client {
         account: &Account,
         me: Unlocked,
     ) -> Result<(Client, mpsc::Receiver<ClientEvent>)> {
+        let directory = match Directory::login(&data, host, port, &me.identity).await {
+            Err(error) if !worth_repeating(&error) => return Err(error),
+            directory => directory,
+        };
+        Client::new(data, host, port, account, me, directory)
+    }
+
+    /// The same, but fails when the directory cannot be reached.
+    pub async fn start_online(
+        data: DataDir,
+        host: &str,
+        port: u16,
+        account: &Account,
+        me: Unlocked,
+    ) -> Result<(Client, mpsc::Receiver<ClientEvent>)> {
+        let directory = Directory::login(&data, host, port, &me.identity).await?;
+        Client::new(data, host, port, account, me, Ok(directory))
+    }
+
+    fn new(
+        data: DataDir,
+        host: &str,
+        port: u16,
+        account: &Account,
+        me: Unlocked,
+        directory: Result<Directory>,
+    ) -> Result<(Client, mpsc::Receiver<ClientEvent>)> {
         let backup = account.backup_packet(&me)?;
-        let name = me.identity.name().into();
         let server = Arc::new(Server { data, host: host.to_owned(), port, me });
-        let directory = Directory::login(&server.data, host, port, &server.me.identity).await?;
         let (commands, from_user) = mpsc::channel(32);
         let (events, to_user) = mpsc::channel(256);
         let (internal, from_tasks) = mpsc::channel(256);
         let state = State {
-            server,
+            server: server.clone(),
             backup,
             events,
             internal,
@@ -177,14 +213,68 @@ impl Client {
             groups: HashMap::new(),
             outboxes: HashMap::new(),
             transfers: HashMap::new(),
+            pinged: None,
         };
         tokio::spawn(state.run(directory, from_user, from_tasks));
-        Ok((Client { commands, name }, to_user))
+        Ok((Client { commands, server }, to_user))
     }
 
     /// Our own name.
     pub fn name(&self) -> &str {
-        &self.name
+        self.server.my_name()
+    }
+
+    pub fn identity(&self) -> &Unlocked {
+        &self.server.me
+    }
+
+    /// What is saved about a person, or a group called `group-<name>`.
+    pub fn history(&self, name: &str) -> Result<Vec<Record>> {
+        let history = self.server.data.history(self.name(), name, &self.server.me.vault)?;
+        Ok(history.records().to_vec())
+    }
+
+    /// Everything that is saved here for this account. Files that cannot be read are errors of their own.
+    pub fn histories(&self) -> Result<Vec<(String, Result<History>)>> {
+        self.server.data.histories(self.name(), &self.server.me.vault)
+    }
+
+    pub fn contacts(&self) -> Result<Contacts> {
+        self.server.data.contacts(self.name(), &self.server.me.vault)
+    }
+
+    /// Ends an open room with them, too.
+    pub async fn set_blocked(&self, name: &str, blocked: bool) -> Result<()> {
+        if !valid_user_name(name) {
+            return Err(Error::Invalid("username must be 3-24 letters/numbers"));
+        }
+        if name.to_lowercase() == self.name().to_lowercase() {
+            return Err(Error::Invalid("you cannot add yourself"));
+        }
+        self.command(Command::Block { name: name.to_owned(), blocked }).await
+    }
+
+    pub async fn discover(&self, query: &str) -> Result<()> {
+        self.command(Command::Directory(json!({"type": "discover", "query": query}))).await
+    }
+
+    pub async fn server_stats(&self) -> Result<()> {
+        self.command(Command::Directory(json!({"type": "server_stats"}))).await
+    }
+
+    /// The time to the directory server and back, as a notice.
+    pub async fn ping(&self) -> Result<()> {
+        self.command(Command::Ping).await
+    }
+
+    /// Tells the server what it has to know, and our other computers the rest.
+    pub async fn settings_changed(&self) -> Result<()> {
+        self.command(Command::SettingsChanged).await
+    }
+
+    pub async fn pin(&self, group: &str, id: &str, pinned: bool) -> Result<()> {
+        let kind = if pinned { "group_pin" } else { "group_unpin" };
+        self.command(Command::Directory(json!({"type": kind, "group": group, "id": id}))).await
     }
 
     async fn command(&self, command: Command) -> Result<()> {
@@ -218,7 +308,11 @@ impl Client {
     }
 
     pub async fn say(&self, peer: &str, text: &str) -> Result<()> {
-        self.command(Command::Say { peer: peer.to_owned(), text: text.to_owned() }).await
+        self.message(peer, MessageOrder::Send { text: text.to_owned(), reply_to: None }).await
+    }
+
+    pub async fn message(&self, peer: &str, order: MessageOrder) -> Result<()> {
+        self.command(Command::Message { peer: peer.to_owned(), order }).await
     }
 
     /// Tells the person in an open room something about a share.
@@ -249,6 +343,13 @@ impl Client {
         let (answer, route) = oneshot::channel();
         self.command(Command::ShareRoute { peer: peer.to_owned(), answer }).await?;
         route.await.map_err(|_| Error::Closed)?
+    }
+
+    /// `None` while the directory is offline.
+    pub async fn ice_servers(&self) -> Result<Option<IceServers>> {
+        let (answer, servers) = oneshot::channel();
+        self.command(Command::IceServers(answer)).await?;
+        servers.await.map_err(|_| Error::Closed)
     }
 
     pub async fn groups(&self) -> Result<()> {
@@ -309,8 +410,19 @@ impl Server {
     }
 }
 
+/// A task that ends with its owner.
+struct Background(tokio::task::JoinHandle<()>);
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct Online {
     writer: DirectoryWriter,
+    /// Would hold the connection, and the server would think that we are still there.
+    _reader: Background,
     key: [u8; 32],
     login: u64,
     heard: Instant,
@@ -354,7 +466,7 @@ struct OpenRoom {
 }
 
 enum ToPeer {
-    Message(String),
+    Message(MessageOrder),
     Control(Value),
     Transfer(TransferOrder),
     Voice(VoiceSignal),
@@ -390,16 +502,20 @@ struct State {
     groups: HashMap<String, Group>,
     outboxes: HashMap<String, Outbox>,
     transfers: HashMap<String, SharedTransfers>,
+    pinged: Option<Instant>,
 }
 
 impl State {
     async fn run(
         mut self,
-        first: Directory,
+        first: Result<Directory>,
         mut from_user: mpsc::Receiver<Command>,
         mut tasks: mpsc::Receiver<Internal>,
     ) {
-        self.logged_in(first).await;
+        match first {
+            Ok(directory) => self.logged_in(directory).await,
+            Err(error) => self.offline(error).await,
+        }
         let mut ping = interval(PING_EVERY);
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut tick = interval(Duration::from_millis(500));
@@ -432,12 +548,24 @@ impl State {
                 Some(from) => self.send(json!({"type": "accept", "from": from})).await,
                 None => self.notice(format!("no pending request from {name}")).await,
             },
-            Command::Say { peer, text } => {
+            Command::Block { name, blocked } => {
+                if let Err(error) = self.block(&name, blocked) {
+                    return self.notice(error.to_string()).await;
+                }
+                self.notice(format!("{}: {name}", if blocked { "blocked" } else { "unblocked" })).await;
+            }
+            Command::Ping => {
+                self.pinged = Some(Instant::now());
+                self.send(json!({"type": "ping", "id": "asked"})).await;
+            }
+            Command::SettingsChanged => self.send_settings().await,
+            Command::Message { peer, order } => {
+                let typing = matches!(order, MessageOrder::Typing);
                 let sent = match self.rooms.get(&peer.to_lowercase()) {
-                    Some(room) if room.shown => room.say.send(ToPeer::Message(text)).await.is_ok(),
+                    Some(room) if room.shown => room.say.send(ToPeer::Message(order)).await.is_ok(),
                     _ => false,
                 };
-                if !sent {
+                if !sent && !typing {
                     self.notice(format!("not sent: no open room with {peer}")).await;
                 }
             }
@@ -486,6 +614,9 @@ impl State {
                 let route = room.map(|room| ShareRoute { servers: self.ice_servers(), camera: room.camera });
                 let _ = answer.send(route.ok_or(Error::Invalid("open a room with that person first")));
             }
+            Command::IceServers(answer) => {
+                let _ = answer.send(self.online.is_some().then(|| self.ice_servers()));
+            }
             Command::Close(peer) => {
                 self.rooms.remove(&peer.to_lowercase());
             }
@@ -520,7 +651,7 @@ impl State {
     async fn logged_in(&mut self, directory: Directory) {
         self.logins += 1;
         let (login, internal, mut reader) = (self.logins, self.internal.clone(), directory.reader);
-        tokio::spawn(async move {
+        let reading = tokio::spawn(async move {
             loop {
                 let message = match reader.next().await {
                     Ok(packet) => Internal::Packet(login, packet),
@@ -533,9 +664,17 @@ impl State {
             }
         });
         self.turn = directory.turn;
-        self.online = Some(Online { writer: directory.writer, key: directory.key, login, heard: Instant::now() });
+        self.online = Some(Online {
+            writer: directory.writer,
+            _reader: Background(reading),
+            key: directory.key,
+            login,
+            heard: Instant::now(),
+        });
         self.emit(ClientEvent::Online { version: directory.version }).await;
         self.send(self.backup.clone()).await;
+        self.send_preferences().await;
+        self.send(json!({"type": "sync_fetch"})).await;
         // Without the list, links from members of our groups would be refused.
         self.send(json!({"type": "group_list"})).await;
     }
@@ -544,13 +683,84 @@ impl State {
         if self.online.as_ref().is_none_or(|online| online.login != login) {
             return; // An older connection; already replaced.
         }
+        self.offline(error).await;
+    }
+
+    async fn offline(&mut self, error: Error) {
         self.online = None;
         self.emit(ClientEvent::Offline { reason: error.to_string() }).await;
         let (server, internal) = (self.server.clone(), self.internal.clone());
         tokio::spawn(async move {
-            let result = reconnect(&server).await;
-            let _ = internal.send(result).await;
+            // Signed out meanwhile: nobody may come back online then.
+            tokio::select! {
+                result = reconnect(&server) => drop(internal.send(result).await),
+                () = internal.closed() => {}
+            }
         });
+    }
+
+    fn is_blocked(&self, name: &str) -> bool {
+        let contacts = self.server.data.contacts(self.server.my_name(), &self.server.me.vault);
+        contacts.is_ok_and(|contacts| contacts.is_blocked(name))
+    }
+
+    fn block(&mut self, name: &str, blocked: bool) -> Result<()> {
+        let (me, vault) = (self.server.my_name(), &self.server.me.vault);
+        let mut contacts = self.server.data.contacts(me, vault)?;
+        contacts.set_blocked(name, blocked);
+        self.server.data.save_contacts(me, vault, &contacts)?;
+        if blocked {
+            let key = name.to_lowercase();
+            self.rooms.remove(&key);
+            self.requests.remove(&key);
+            self.expected.remove(&key);
+            self.outboxes.remove(&key);
+            self.offers.retain(|_, offer| offer.peer.name.to_lowercase() != key);
+        }
+        Ok(())
+    }
+
+    async fn send_preferences(&mut self) {
+        // An unreadable file is reported where it is changed.
+        let Ok(settings) = self.server.data.checked_settings() else { return };
+        let (dnd, invites) = (settings.on("do_not_disturb"), settings.on("allow_group_invites"));
+        self.send(json!({"type": "preferences", "dnd": dnd, "allow_group_invites": invites})).await;
+    }
+
+    async fn send_settings(&mut self) {
+        // They are saved and go out after the next login.
+        if self.online.is_none() {
+            return;
+        }
+        self.send_preferences().await;
+        let Ok(settings) = self.server.data.checked_settings() else { return };
+        let blob = self.server.me.vault.seal(settings.snapshot().to_string().as_bytes());
+        self.send(json!({"type": "sync_put_settings", "blob": blob})).await;
+    }
+
+    async fn received_settings(&mut self, blob: Option<String>) {
+        let Ok(settings) = self.server.data.checked_settings() else { return };
+        let Some(blob) = blob else {
+            // The first computer of this account. Before anything was changed there is nothing to say.
+            if settings.updated() > 0 {
+                self.send_settings().await;
+            }
+            return;
+        };
+        let snapshot = self.server.me.vault.open(&blob).ok().and_then(|plain| serde_json::from_slice(&plain).ok());
+        let snapshot: Value = snapshot.unwrap_or_default();
+        if let Some(newer) = settings.newer(&snapshot) {
+            match self.server.data.replace_settings(&newer) {
+                Ok(()) => {
+                    self.send_preferences().await;
+                    self.emit(ClientEvent::SettingsReceived).await;
+                }
+                Err(error) => self.notice(format!("settings were not saved: {error}")).await,
+            }
+        } else if snapshot["updated"].as_u64().is_none_or(|theirs| theirs < settings.updated()) {
+            // Changed here while we were offline.
+            self.send_settings().await;
+        }
     }
 
     async fn ping(&mut self) {
@@ -564,6 +774,9 @@ impl State {
     async fn packet(&mut self, packet: ServerPacket) {
         match packet {
             ServerPacket::Request(identity) => {
+                if self.is_blocked(identity.name()) {
+                    return self.notice(format!("ignored room request from blocked user {}", identity.name())).await;
+                }
                 if let Some(peer) = self.trusted(&identity).await {
                     self.requests.insert(peer.name.to_lowercase(), peer.name.clone());
                     self.emit(ClientEvent::RoomRequest { from: peer.name }).await;
@@ -602,8 +815,15 @@ impl State {
             ServerPacket::FriendDeclined { name } => self.notice(format!("friend request declined by {name}")).await,
             ServerPacket::FriendRemoved { name } => self.notice(format!("removed friend: {name}")).await,
             ServerPacket::Error { message } => self.notice(format!("directory: {message}")).await,
-            ServerPacket::Discover { .. } | ServerPacket::IdentityBackupSaved | ServerPacket::Pong { .. } => {}
-            ServerPacket::Other => {}
+            ServerPacket::Discover { users } => self.emit(ClientEvent::Found(users)).await,
+            ServerPacket::ServerStats(stats) => self.emit(ClientEvent::ServerStats(stats)).await,
+            ServerPacket::SyncState { settings } => self.received_settings(settings).await,
+            ServerPacket::Pong { id } => {
+                if let Some(at) = self.pinged.take_if(|_| id == "asked") {
+                    self.notice(format!("ping: {} ms", at.elapsed().as_millis())).await;
+                }
+            }
+            ServerPacket::IdentityBackupSaved | ServerPacket::Other => {}
         }
     }
 
@@ -948,14 +1168,18 @@ impl State {
     }
 }
 
+/// After a drop the server can hold our old session for a while and refuse us with "already online" (PROTOCOL.md, "Dead
+/// sessions"), so a refusal counts too. A changed key does not.
+fn worth_repeating(error: &Error) -> bool {
+    matches!(error, Error::Io(_) | Error::Closed | Error::Timeout | Error::Refused(_))
+}
+
 async fn reconnect(server: &Server) -> Internal {
     for attempt in 0.. {
         sleep(Duration::from_secs(RETRY_DELAYS[attempt.min(RETRY_DELAYS.len() - 1)])).await;
         match Directory::login(&server.data, &server.host, server.port, &server.me.identity).await {
             Ok(directory) => return Internal::LoggedIn(Box::new(directory)),
-            // After a drop the server can hold our old session for a while and refuse us with
-            // "already online" (PROTOCOL.md, "Dead sessions"), so a refusal is worth repeating.
-            Err(Error::Io(_) | Error::Closed | Error::Timeout | Error::Refused(_)) => {}
+            Err(error) if worth_repeating(&error) => {}
             Err(error) => return Internal::LoginStopped(error),
         }
     }
@@ -1064,9 +1288,9 @@ async fn run_room(
                     call = Some((heard, sounds));
                     (None, None)
                 }
-                Some(ToPeer::Message(text)) => match room.send(&text, None) {
-                    Ok((_, bytes)) => (None, Some(bytes)),
-                    Err(error) => (Some(ClientEvent::Notice(format!("not sent: {error}"))), None),
+                Some(ToPeer::Message(order)) => match room.order(order) {
+                    Ok((bytes, done)) => (done.map(ClientEvent::Notice), Some(bytes)),
+                    Err(error) => (Some(ClientEvent::Notice(format!("error: {error}"))), None),
                 },
             },
             // Files last, one piece at a time, so that everything else gets through in between.

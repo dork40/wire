@@ -19,6 +19,27 @@ pub fn video_libraries() -> gpu::Result<()> {
     ffmpeg::load()
 }
 
+/// The graphics card that can encode, by trying it with a small picture.
+pub fn engine() -> gpu::Result<String> {
+    video_libraries()?;
+    let settings = crate::video::Settings { width: 640, height: 360, fps: 30, bitrate: 1_000_000, high_profile: false };
+    let mut problem = "there is no graphics card for programs".to_owned();
+    for number in 128..144 {
+        let node = format!("/dev/dri/renderD{number}");
+        if !std::path::Path::new(&node).exists() {
+            continue;
+        }
+        let tried = gpu::Gpu::open(&node)
+            .and_then(|gpu| gpu.images(640, 360, &mut [0], 1))
+            .and_then(|images| gpu::Encoder::for_images(&images, &settings).map(drop));
+        match tried {
+            Ok(()) => return Ok(format!("GPU (VA-API, {node})")),
+            Err(error) => problem = error,
+        }
+    }
+    Err(problem)
+}
+
 /// Memory that can be shared with the compositor.
 fn memory_file(name: &str, size: usize) -> gpu::Result<File> {
     let file = rustix::fs::memfd_create(name, rustix::fs::MemfdFlags::CLOEXEC).map_err(|error| error.to_string())?;

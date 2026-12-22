@@ -132,7 +132,7 @@ impl Gpu {
         let mut device = ptr::null_mut();
         let kind = ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI;
         // SAFETY: the log level is a plain number inside FFmpeg.
-        unsafe { ff::av_log_set_level(ff::AV_LOG_ERROR) };
+        unsafe { ff::av_log_set_level(if crate::debugging() { ff::AV_LOG_ERROR } else { ff::AV_LOG_QUIET }) };
         // SAFETY: `device` receives a new reference on success.
         let code = unsafe { ff::av_hwdevice_ctx_create(&mut device, kind, c(node).as_ptr(), ptr::null_mut(), 0) };
         check("open GPU", code)?;

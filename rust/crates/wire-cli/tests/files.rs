@@ -8,28 +8,6 @@ use std::process::Command;
 use std::time::Instant;
 
 use common::*;
-use tempfile::TempDir;
-
-struct Pair {
-    a: Client,
-    b: Client,
-    home_a: TempDir,
-    home_b: TempDir,
-    _server: Server,
-}
-
-/// Both in one room.
-fn pair(first: Program, second: Program) -> Pair {
-    let server = Server::start();
-    let (home_a, home_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let mut a = Client::start(first, "atest1", home_a.path(), &server);
-    let mut b = Client::start(second, "btest2", home_b.path(), &server);
-    a.sign_up();
-    b.sign_up();
-    open_room(&mut a, &mut b);
-    Pair { a, b, home_a, home_b, _server: server }
-}
-
 fn sum(path: &Path) -> String {
     let output = Command::new("sha256sum").arg(path).output().unwrap();
     assert!(output.status.success(), "{path:?}");

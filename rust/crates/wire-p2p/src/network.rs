@@ -70,6 +70,15 @@ pub struct Network {
     _readers: JoinSet<()>,
 }
 
+/// Which kinds of addresses others could reach us at: `host`, `srflx` (found through STUN) and `relay`.
+pub async fn kinds_of_addresses(servers: &IceServers) -> Result<Vec<&'static str>> {
+    let network = Network::open(servers).await?;
+    let mut kinds = vec!["host"];
+    kinds.extend((!network.reflexive.is_empty()).then_some("srflx"));
+    kinds.extend(network.relay.is_some().then_some("relay"));
+    Ok(kinds)
+}
+
 impl Network {
     /// Opens the sockets and finds the addresses. Helpers that do not answer are left out.
     pub async fn open(servers: &IceServers) -> Result<Network> {

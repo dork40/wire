@@ -11,7 +11,7 @@ use wire_p2p::client::Client;
 use wire_voice::device::{self, Choice, Info, Running};
 use wire_voice::engine::{self, Effects, Engine};
 
-pub const USAGE: &str = "use: /voice stats | devices | input <n> | output <n> | mode open|ptt | talk on|off | mute | unmute | \
+pub const USAGE: &str = "use: /voice stats | devices | input <n> | output <n> | mode open|ptt | ptt off | talk on|off | mute | unmute | \
 deafen | undeafen | volume <name> <0-200> | echo on|off | noise 0-3 | gain on|off";
 /// As for the camera.
 const OFFER_LASTS: Duration = Duration::from_secs(90);
@@ -126,12 +126,12 @@ impl Calls {
         for name in names {
             let key = name.to_lowercase();
             if self.call.as_ref().is_some_and(|call| call.partners.contains_key(&key)) {
-                println!("{name} is already in the call");
+                say!("{name} is already in the call");
                 continue;
             }
             self.asked.insert(key, Instant::now());
             client.voice_signal(name, VoiceSignal::Offer { opus: true, mesh: false }).await?;
-            println!("calling {name}; waiting for them to accept");
+            say!("calling {name}; waiting for them to accept");
         }
         Ok(())
     }
@@ -154,7 +154,7 @@ impl Calls {
     pub async fn decline(&mut self, client: &Client, name: &str) -> Result<()> {
         self.offered.remove(&name.to_lowercase()).ok_or(Error::Invalid("no voice call request from that person"))?;
         client.voice_signal(name, VoiceSignal::End).await?;
-        println!("voice call declined");
+        say!("voice call declined");
         Ok(())
     }
 
@@ -170,7 +170,7 @@ impl Calls {
         for name in names {
             client.voice_signal(&name, VoiceSignal::End).await?;
             if !self.leave(&name).await {
-                println!("no longer calling {name}");
+                say!("no longer calling {name}");
             }
         }
         Ok(())
@@ -178,7 +178,7 @@ impl Calls {
 
     pub async fn signal(&mut self, client: &Client, peer: &str, signal: VoiceSignal) {
         if let Err(error) = self.react(client, peer, signal).await {
-            println!("voice call with {peer} failed: {error}");
+            say!("voice call with {peer} failed: {error}");
             let _ = client.voice_signal(peer, VoiceSignal::End).await;
         }
     }
@@ -193,7 +193,7 @@ impl Calls {
                 if self.waiting_for(&key) || (mesh && self.call.is_some() && self.mesh.contains(&key)) {
                     return self.accept(client, peer).await;
                 }
-                println!("{peer} wants a voice call. Type /acceptcall {peer} or /declinecall {peer}");
+                say!("{peer} wants a voice call. Type /acceptcall {peer} or /declinecall {peer}");
             }
             VoiceSignal::Accept { opus } if self.waiting_for(&key) => {
                 self.asked.remove(&key);
@@ -203,15 +203,15 @@ impl Calls {
             }
             VoiceSignal::Accept { .. } if !partner => {
                 self.asked.remove(&key);
-                println!("{peer} answered too late; /call to try again");
+                say!("{peer} answered too late; /call to try again");
                 client.voice_signal(peer, VoiceSignal::End).await?;
             }
             VoiceSignal::End => {
                 let asked = self.asked.remove(&key).is_some();
                 if self.offered.remove(&key).is_some() {
-                    println!("{peer} no longer wants to call");
+                    say!("{peer} no longer wants to call");
                 } else if !self.leave(peer).await && asked {
-                    println!("{peer} declined the voice call");
+                    say!("{peer} declined the voice call");
                 }
             }
             VoiceSignal::Roster(names) if partner => self.complete(client, names).await?,
@@ -283,7 +283,7 @@ impl Calls {
         call.partners.insert(key, name.to_owned());
         let how = if settings.push_to_talk { "push-to-talk, /voice talk on" } else { "always on" };
         let codec = if opus { "opus" } else { "raw sound, their Wire is older" };
-        println!("voice call connected with {name} ({codec}); microphone: {how}; /hangup to end, /voice stats");
+        say!("voice call connected with {name} ({codec}); microphone: {how}; /hangup to end, /voice stats");
         Ok(())
     }
 
@@ -338,7 +338,7 @@ impl Calls {
         }
         call.engine.remove(&key);
         routes(&call.routes).remove(&key);
-        println!("voice call with {name} ended");
+        say!("voice call with {name} ended");
         if call.partners.is_empty() {
             self.close().await;
         }
@@ -353,7 +353,7 @@ impl Calls {
 
     pub async fn news(&mut self, client: &Client, news: News) {
         match news {
-            News::Say(text) => println!("{text}"),
+            News::Say(text) => say!("{text}"),
             News::Talk(on) => {
                 let on = on.unwrap_or(!self.talking);
                 if self.call.is_some() && on != self.talking {
@@ -371,6 +371,28 @@ impl Calls {
                     let _ = client.voice_signal(name, arrives).await;
                 }
             }
+        }
+    }
+
+    pub fn active(&self) -> bool {
+        self.call.is_some() || !self.asked.is_empty()
+    }
+
+    /// Who is speaking, for the line above the prompt. Empty without a call.
+    pub fn label(&self) -> String {
+        let Some(call) = &self.call else { return String::new() };
+        let mut names: Vec<String> = call.engine.reports().into_iter().filter(|r| r.speaking).map(|r| r.name).collect();
+        names.extend((call.engine.speaking() && !call.engine.muted()).then(|| "you".into()));
+        let speaking = if names.is_empty() { "connected".into() } else { format!("{} speaking", names.join(", ")) };
+        let muted = if call.engine.muted() { " [muted]" } else { "" };
+        format!(" voice: {speaking}{muted}{}", if call.engine.deafened() { " [deafened]" } else { "" })
+    }
+
+    /// After the menu: a call that is going on follows.
+    pub fn settings_changed(&mut self) {
+        let applied = self.apply();
+        if let (Ok(()), Some(call), Ok(settings)) = (applied, &self.call, Settings::load()) {
+            call._running.choose(settings.devices);
         }
     }
 
@@ -404,22 +426,28 @@ impl Calls {
                 if let Some(call) = &self.call {
                     call._running.choose(Settings::load()?.devices);
                 }
-                println!(
+                say!(
                     "voice {which}: {}",
                     device.map_or("what the system uses".into(), |device| printable(&device.label))
                 );
             }
+            // Python takes the key here and watches the keyboard. A terminal on Wayland cannot.
+            ["ptt", key] => {
+                let mode = if *key == "off" { "open" } else { "ptt" };
+                return Box::pin(self.command(&["mode", mode])).await;
+            }
+            ["open"] => return Box::pin(self.command(&["mode", "open"])).await,
             ["mode", mode @ ("open" | "ptt")] => {
                 data()?.change_settings(|settings| drop(settings.insert("voice_mode".into(), (*mode).into())))?;
                 self.apply()?;
-                println!("{}", if *mode == "open" { "voice is always on" } else { PUSH_TO_TALK });
+                say!("{}", if *mode == "open" { "voice is always on" } else { PUSH_TO_TALK });
             }
             ["talk", word] => {
                 if self.call.is_none() {
                     return Err(Error::Invalid("no active voice call"));
                 }
                 self.talk(on(word)?);
-                println!("voice: {}", if self.talking { "talking" } else { "silent" });
+                say!("voice: {}", if self.talking { "talking" } else { "silent" });
             }
             ["mute" | "unmute" | "deafen" | "undeafen"] => {
                 match words[0] {
@@ -434,7 +462,7 @@ impl Calls {
                     call.engine.deafen(self.deafened);
                 }
                 let microphone = if self.muted || self.deafened { "muted" } else { "microphone on" };
-                println!("voice: {microphone}{}", if self.deafened { ", deafened" } else { "" });
+                say!("voice: {microphone}{}", if self.deafened { ", deafened" } else { "" });
             }
             ["volume", name, percent] => {
                 let percent: u32 = percent
@@ -451,13 +479,13 @@ impl Calls {
                 if let Some(call) = &self.call {
                     call.engine.set_volume(&key, percent as f32 / 100.0);
                 }
-                println!("voice volume for {name}: {percent}%");
+                say!("voice volume for {name}: {percent}%");
             }
             [what @ ("echo" | "gain"), word] => {
                 let on = on(word)?;
                 data()?.change_settings(|settings| drop(settings.insert(format!("voice_{what}"), on.into())))?;
                 self.apply()?;
-                println!("{}: {word}", if *what == "echo" { "echo cancellation" } else { "auto volume" });
+                say!("{}: {word}", if *what == "echo" { "echo cancellation" } else { "auto volume" });
             }
             ["noise", level] => {
                 let level = level
@@ -467,7 +495,7 @@ impl Calls {
                     .ok_or(Error::Invalid("use: /voice noise 0-3 (off, light, normal, strong)"))?;
                 data()?.change_settings(|settings| drop(settings.insert("voice_noise".into(), level.into())))?;
                 self.apply()?;
-                println!("noise removal: {}", ["off", "light", "normal", "strong"][level]);
+                say!("noise removal: {}", ["off", "light", "normal", "strong"][level]);
             }
             _ => return Err(invalid(USAGE)),
         }
@@ -484,16 +512,16 @@ impl Calls {
     }
 
     fn stats(&self) {
-        let Some(call) = &self.call else { return println!("no active voice call") };
+        let Some(call) = &self.call else { return say!("no active voice call") };
         let state = match () {
             () if call.engine.muted() => "muted",
             () if call.engine.speaking() => "talking",
             () => "silent",
         };
-        println!("voice: opus 48 kHz, {state}{}", if call.engine.deafened() { ", deafened" } else { "" });
+        say!("voice: opus 48 kHz, {state}{}", if call.engine.deafened() { ", deafened" } else { "" });
         for report in call.engine.reports() {
             let counts = report.counts;
-            println!(
+            say!(
                 "  {}: {} {}, {} packets, loss {:.1}% (repaired {}, concealed {}), jitter {:.1} ms, round trip {}, buffer {:.0} ms, volume {:.0}%",
                 call.partners.get(&report.name).map_or(report.name.as_str(), String::as_str),
                 if report.opus { "opus" } else { "raw sound" },
@@ -533,10 +561,10 @@ fn show_devices(list: &device::List) {
         ("MICROPHONES", &list.microphones, &local.microphone, "input"),
         ("SPEAKERS", &list.speakers, &local.speaker, "output"),
     ] {
-        println!("{title}  (/voice {command} <number>, 0 for what the system uses)");
+        say!("{title}  (/voice {command} <number>, 0 for what the system uses)");
         for (number, info) in devices.iter().enumerate() {
             let used = if chosen.is_empty() { info.default } else { info.name == *chosen };
-            println!("  {}{}  {}", if used { "* " } else { "  " }, number + 1, printable(&info.label));
+            say!("  {}{}  {}", if used { "* " } else { "  " }, number + 1, printable(&info.label));
         }
     }
 }

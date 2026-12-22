@@ -44,18 +44,12 @@ fn both_programs_share_an_account_and_its_history() {
         me.send("/open other1");
         other.wait("shared1 wants to open a room");
         other.send("/accept shared1");
-        // Python prints the earlier messages after "room open", Rust before it.
-        if program == Program::Python {
-            me.wait("room open: other1");
-        }
+        me.wait("room open: other1");
         for earlier in 0..round {
             me.wait(&format!("shared1 > round {earlier}"));
             me.wait(&format!("other1 > answer {earlier}"));
         }
         other.wait("room open: shared1");
-        if program == Program::Rust {
-            me.wait("room open: other1");
-        }
         me.send(&format!("round {round}"));
         other.wait(&format!("shared1 > round {round}"));
         other.send(&format!("answer {round}"));

@@ -11,9 +11,40 @@ use serde_json::{Map, Value, json};
 
 use crate::crypto::{self, Key, Vault, b64};
 use crate::identity::Account;
+use crate::settings::Settings;
 use crate::{Error, Result};
 
 const MAX_HISTORY: usize = 500;
+
+pub const DEFAULT_SERVER: (&str, u16) = ("wirecmd.ddns.net", 47666);
+
+/// A server as people type it: an address or a name, with or without a port. No URLs.
+pub fn parse_server(text: &str) -> Result<(String, u16)> {
+    const BAD: Error = Error::Invalid("enter only a server IP or DNS name, optionally followed by :port");
+    let text = text.trim();
+    let (host, port) = match text.strip_prefix('[') {
+        Some(rest) => {
+            let (host, rest) = rest.split_once(']').ok_or(BAD)?;
+            host.parse::<std::net::Ipv6Addr>().map_err(|_| BAD)?;
+            (host, if rest.is_empty() { None } else { Some(rest.strip_prefix(':').ok_or(BAD)?) })
+        }
+        None if text.parse::<std::net::Ipv6Addr>().is_ok() => (text, None),
+        None => text.split_once(':').map_or((text, None), |(host, port)| (host, Some(port))),
+    };
+    let port = port.map_or(Ok(DEFAULT_SERVER.1), str::parse).ok().filter(|port| *port > 0);
+    let port = port.ok_or(Error::Invalid("server port must be between 1 and 65535"))?;
+    let label = |label: &str| {
+        (1..=63).contains(&label.len())
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    };
+    let host = host.trim_end_matches('.');
+    if host.parse::<std::net::IpAddr>().is_err() && (host.len() > 253 || !host.split('.').all(label)) {
+        return Err(BAD);
+    }
+    Ok((host.to_owned(), port))
+}
 
 pub struct DataDir(PathBuf);
 
@@ -61,6 +92,16 @@ impl DataDir {
     /// The settings both clients share, exactly as they are in the file. Python's defaults apply to what is missing.
     pub fn settings(&self) -> Result<Map<String, Value>> {
         self.read_json("settings.json").map(Option::unwrap_or_default)
+    }
+
+    /// The same, complete and checked.
+    pub fn checked_settings(&self) -> Result<Settings> {
+        self.settings().map(|saved| Settings::new(&saved))
+    }
+
+    /// As they come from another computer, with their own time.
+    pub fn replace_settings(&self, settings: &Map<String, Value>) -> Result<()> {
+        write_private(&self.0.join("settings.json"), &serde_json::to_vec(settings)?)
     }
 
     pub fn change_settings(&self, change: impl FnOnce(&mut Map<String, Value>)) -> Result<()> {
@@ -479,6 +520,23 @@ mod tests {
         assert_eq!(contacts.blocked(), ["carl", "BOB"]);
         contacts.set_blocked("bob", false);
         assert_eq!(contacts.blocked(), ["carl"]);
+    }
+
+    #[test]
+    fn servers_are_names_or_addresses() {
+        for (text, host, port) in [
+            ("wire.example.org", "wire.example.org", 47666),
+            (" 10.0.0.5:99 ", "10.0.0.5", 99),
+            ("[::1]:5", "::1", 5),
+            ("fe80::1", "fe80::1", 47666),
+            ("nas.", "nas", 47666),
+        ] {
+            assert_eq!(parse_server(text).unwrap(), (host.to_owned(), port), "{text}");
+        }
+        for bad in ["", "http://x", "a b", "x:0", "x:70000", "x:", "-x", "a..b", "[::1", "[x]:5", "me@x", "x/y", "a_b"]
+        {
+            assert!(parse_server(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -71,6 +71,7 @@ pub struct Account {
     other: Map<String, Value>,
 }
 
+#[derive(Clone)]
 pub struct Unlocked {
     pub identity: Identity,
     pub vault: Vault,

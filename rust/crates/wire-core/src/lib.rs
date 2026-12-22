@@ -6,9 +6,11 @@ pub mod frame;
 pub mod identity;
 pub mod room;
 pub mod session;
+pub mod settings;
 pub mod share;
 pub mod store;
 pub mod transfer;
+pub mod update;
 pub mod voice;
 
 pub use error::{Error, Result};

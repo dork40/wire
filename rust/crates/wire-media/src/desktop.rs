@@ -119,6 +119,11 @@ mod imp {
         Err("there is no outline to switch: on this system nothing is drawn around what you share".into())
     }
 
+    /// The video engine for encoding, or why there is none.
+    pub fn engine() -> Result<String> {
+        if software_only() { Err("switched off".into()) } else { crate::linux::engine() }
+    }
+
     /// Why this computer can only encode and decode on the CPU, if that is certain and can be changed.
     pub fn engine_problem() -> Option<String> {
         crate::linux::video_libraries().err()
@@ -127,7 +132,7 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    pub use super::missing::{cameras, engine_problem, open_camera};
+    pub use super::missing::{cameras, engine, engine_problem, open_camera};
     use super::*;
     pub use crate::windows::capture::{allow_outline, size, targets};
     use crate::windows::share::ScreenSource;
@@ -189,6 +194,11 @@ mod missing {
         Err(MISSING.into())
     }
 
+    /// The video engine for encoding, or why there is none.
+    pub fn engine() -> Result<String> {
+        Err("not checked on this system".into())
+    }
+
     /// Why this computer can only encode and decode on the CPU, if that is certain and can be changed.
     pub fn engine_problem() -> Option<String> {
         None
@@ -197,4 +207,4 @@ mod missing {
 
 #[cfg(any(target_os = "linux", windows))]
 pub use imp::open_measuring_viewer;
-pub use imp::{cameras, engine_problem, open_camera, open_source, open_viewer, size, targets};
+pub use imp::{cameras, engine, engine_problem, open_camera, open_source, open_viewer, size, targets};

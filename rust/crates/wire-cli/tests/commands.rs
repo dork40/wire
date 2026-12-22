@@ -1,0 +1,335 @@
+//! Every command of /help that the other test files do not cover, between the real programs.
+//! Run with `cargo test -- --include-ignored` and WIRE_TEST_PYTHON set (see scripts/vectors.py).
+mod common;
+
+use std::fs;
+use std::path::Path;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use common::*;
+
+/// The code in brackets behind this message in the history.
+fn code_of(client: &mut Client, with: &str, text: &str) -> String {
+    client.skip();
+    client.send(&format!("/history {with} ids"));
+    client.wait("-- earlier messages --");
+    client.wait(&format!("> {text}  ("));
+    client.next_word().trim_end_matches(')').to_owned()
+}
+
+/// Asks again until the answer has this in it: some things take a moment on the other side.
+fn ask_until(client: &mut Client, command: &str, wanted: &str) {
+    let start = Instant::now();
+    loop {
+        client.skip();
+        client.send(command);
+        sleep(Duration::from_millis(300));
+        let output = client.new_output();
+        if output.contains(wanted) {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15), "no {wanted:?} after {command}:\n{output}");
+    }
+}
+
+/// `a` is always Rust. Replies, reactions, changes and history, in both directions.
+fn messages(other: Program) {
+    let Pair { mut a, mut b, home_a: _home_a, home_b: _home_b, _server } = pair(Program::Rust, other);
+    a.send("first");
+    b.wait("atest1 > first");
+    b.send("second");
+    a.wait("btest2 > second");
+    ask_until(&mut a, "/history btest2", "atest1 > first  read");
+
+    let first = code_of(&mut a, "btest2", "first");
+    a.send(&format!("/edit {first} first, better"));
+    a.wait(&format!("edited message {first}"));
+    b.wait(&format!("atest1 edited message {first}"));
+    let second = code_of(&mut a, "btest2", "second");
+    a.send(&format!("/react {second} 👍"));
+    b.wait(&format!("atest1 reacted 👍 to {second}"));
+    a.send(&format!("/reply {second} an answer"));
+    b.wait(&format!("atest1 > an answer  reply:{second}"));
+    a.send(&format!("/edit {second} forged"));
+    a.wait("did not match exactly one saved message");
+
+    b.send(&format!("/react {first} ok"));
+    a.wait(&format!("btest2 reacted ok to {first}"));
+    b.send(&format!("/edit {second} second, better"));
+    a.wait(&format!("btest2 edited message {second}"));
+    b.send(&format!("/reply {first} also an answer"));
+    a.wait(&format!("btest2 > also an answer  reply:{first}"));
+    b.send(&format!("/delete {second}"));
+    a.wait(&format!("btest2 deleted message {second}"));
+    a.send(&format!("/delete {first}"));
+    b.wait(&format!("atest1 deleted message {first}"));
+    // Receipts are only shown for one's own messages.
+    for (me, with, first, second) in [(&mut a, "btest2", "  read", ""), (&mut b, "atest1", "", "  read")] {
+        me.skip();
+        me.send(&format!("/history {with}"));
+        me.wait(&format!("atest1 > [deleted]  edited{first}  btest2:ok"));
+        me.wait(&format!("btest2 > [deleted]  edited{second}  atest1:👍"));
+    }
+    // Search looks at the text of all chats, not at capitals.
+    a.skip();
+    a.send("/search ALSO an");
+    a.wait("[btest2] ");
+    a.wait("btest2 > also an answer");
+    a.send("/search better");
+    a.wait("no saved messages match"); // deleted
+}
+
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON"]
+fn messages_with_python() {
+    messages(Program::Python);
+}
+
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON"]
+fn messages_with_rust() {
+    messages(Program::Rust);
+}
+
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON"]
+fn people_and_security() {
+    let Pair { mut a, mut b, home_a, home_b: _home_b, _server } = pair(Program::Rust, Program::Python);
+    // Both programs show the same numbers.
+    let mut told = Vec::new();
+    for (client, other) in [(&mut a, "btest2"), (&mut b, "atest1")] {
+        client.send(&format!("/safety {other}"));
+        client.wait(&format!("safety number with {other}: "));
+        let number = client.rest_of_line();
+        client.wait("forward secrecy: on");
+        let mut answer = |command: &str| {
+            client.skip();
+            client.send(command);
+            sleep(Duration::from_millis(400));
+            // Python's prompt is in the same line.
+            client
+                .new_output()
+                .lines()
+                .filter_map(|line| line.rsplit("> ").next())
+                .find(|t| t.len() > 60)
+                .unwrap()
+                .to_owned()
+        };
+        let (own, theirs) = (answer("/identity"), answer(&format!("/fingerprint {other}")));
+        told.push((number, own, theirs));
+    }
+    assert_eq!(told[0].0, told[1].0, "safety numbers");
+    assert_eq!(told[0].0.split(' ').count(), 6);
+    assert_eq!((&told[0].1, &told[0].2), (&told[1].2, &told[1].1), "fingerprints");
+
+    a.send("/peers");
+    a.wait("btest2  (current chat)");
+    a.send("/leave");
+    a.wait("room closed");
+    a.send("to nobody");
+    a.wait("unknown command");
+    a.send("/msg btest2 without switching");
+    b.wait("atest1 > without switching");
+    a.send("/room BTEST2");
+    a.wait("room open: btest2");
+    a.send("back again");
+    b.wait("atest1 > back again");
+    a.send("/discover btes");
+    a.wait("btest2  [online]");
+    a.send("/ping");
+    a.wait("ping: ");
+    a.send("/server stats");
+    a.wait("WIRE SERVER STATUS");
+    a.wait("online 2; accounts 2; groups 0");
+
+    // Blocking ends the room, and nobody gets in again before /unblock.
+    a.send("/block btest2");
+    a.wait("blocked: btest2");
+    b.wait("atest1 disconnected");
+    a.send("/blocked");
+    a.wait("btest2");
+    a.send("/open btest2");
+    a.wait("unblock that user before opening a room");
+    b.send("/open atest1");
+    a.wait("ignored room request from blocked user btest2");
+    a.send("/accept btest2");
+    a.wait("unblock that user before accepting");
+    a.send("/unblock btest2");
+    a.wait("unblocked: btest2");
+    a.send("/blocked");
+    a.wait("no blocked users");
+    open_room(&mut a, &mut b);
+    chat(&mut a, &mut b);
+
+    // /exit is noticed by the other one, and we can sign out and in again in the same program.
+    a.send("/exit");
+    a.wait("chat closed");
+    b.wait("atest1 disconnected");
+    a.send("/exit");
+    a.wait("no chat is open");
+    a.send("/logout");
+    a.wait("signed out of atest1");
+    a.send("/peers");
+    a.send("/friends");
+    a.wait("sign in first");
+    a.skip();
+    a.log_in();
+    open_room(&mut b, &mut a);
+    chat(&mut a, &mut b);
+
+    // Notifications: there is no terminal, so nobody is looking.
+    let notes = || fs::read_to_string(home_a.path().join("notifications")).unwrap_or_default();
+    a.send("/testnotify");
+    a.wait("sent a test notification");
+    sleep(Duration::from_millis(300));
+    assert!(notes().contains("Wire notifications are working."), "{}", notes());
+    assert!(notes().contains("new message from btest2"), "{}", notes());
+    assert!(!notes().contains("réponse"), "what was written stays private: {}", notes());
+}
+
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON"]
+fn pins_and_members_of_a_group() {
+    let Pair { mut a, mut b, home_a: _home_a, home_b: _home_b, _server } = pair(Program::Rust, Program::Python);
+    a.send("/group create duo btest2");
+    b.wait("invited you to group duo");
+    b.send("/group accept duo");
+    ask_until(&mut a, "/group list", "[2/2 online]  owner");
+    a.send("/group open duo");
+    a.wait("group open: duo");
+    a.wait("atest1 (you) [online owner] | btest2 [online]");
+    a.send("worth keeping");
+    b.wait("[duo] atest1 > worth keeping");
+    let code = code_of(&mut a, "group-duo", "worth keeping");
+    a.send(&format!("/group pin duo {code}"));
+    ask_until(&mut b, "/group pins duo", "atest1 > worth keeping");
+    ask_until(&mut a, "/group pins duo", "atest1 > worth keeping");
+    a.send(&format!("/group jump duo {code}"));
+    a.wait(&format!("atest1 > worth keeping  ({code})"));
+    a.send(&format!("/group unpin duo {code}"));
+    ask_until(&mut a, "/group pins duo", "no pinned messages");
+    a.send("/group admin duo btest2");
+    ask_until(&mut a, "/group members duo", "btest2 [online admin]");
+    a.send("/group kick duo btest2");
+    b.wait("you were removed from that group");
+    a.send("/group leave duo");
+    a.wait("left group duo");
+    a.send("/group pins duo");
+    a.wait("unknown group");
+}
+
+fn settings(home: &Path) -> serde_json::Value {
+    let text = fs::read_to_string(home.join("data/wire/settings.json")).unwrap_or("{}".into());
+    serde_json::from_str(&text).unwrap()
+}
+
+/// One account on two computers, one with Rust and one with Python: settings follow, devices stay.
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON"]
+fn settings_reach_the_other_computer() {
+    let server = Server::start();
+    let (rust, python) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut one = Client::start(Program::Rust, "moved1", rust.path(), &server);
+    one.sign_up();
+    one.send("/voice mode open");
+    one.wait("voice is always on");
+    one.send("/voice volume ann 55");
+    one.wait("55%");
+    sleep(Duration::from_millis(500));
+    one.quit();
+    let mut two = Client::start(Program::Python, "moved1", python.path(), &server);
+    two.log_in();
+    ask_file(python.path(), "voice_mode", "open");
+    assert_eq!(settings(python.path())["voice_volumes"]["ann"], 55);
+    two.send("/voice ptt f9");
+    two.wait("push-to-talk");
+    sleep(Duration::from_millis(500));
+    two.quit();
+    fs::write(rust.path().join("data/wire/settings.json"), {
+        let mut old = settings(rust.path());
+        old["stream_monitor"] = 3.into();
+        old.to_string()
+    })
+    .unwrap();
+    let mut one = Client::start(Program::Rust, "moved1", rust.path(), &server);
+    one.log_in();
+    ask_file(rust.path(), "voice_mode", "ptt");
+    assert_eq!(
+        (&settings(rust.path())["voice_ptt_key"], &settings(rust.path())["stream_monitor"]),
+        (&"f9".into(), &3.into())
+    );
+    one.send("/settings");
+    one.wait("Voice activation: Push-to-talk");
+    one.wait("Share monitor: 1"); // no such display here
+    one.send("/diagnose");
+    one.wait("WIRE DIAGNOSTICS");
+    one.wait("directory: connected and authenticated");
+    one.send("/diagnose network");
+    one.wait("network candidates: host");
+}
+
+fn ask_file(home: &Path, name: &str, wanted: &str) {
+    let start = Instant::now();
+    while settings(home)[name] != wanted {
+        assert!(start.elapsed() < Duration::from_secs(10), "{name}: {}", settings(home));
+        sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON"]
+fn servers_accounts_and_offline() {
+    let (mut first, second) = (Server::start(), Server::start());
+    let home = tempfile::tempdir().unwrap();
+    let mut me = Client::start(Program::Rust, "mover1", home.path(), &first);
+    me.send("/private");
+    me.wait(&format!("private server: {HOST}:"));
+    me.sign_up();
+    me.send("/private not a server");
+    me.wait("enter only a server IP or DNS name");
+    me.send("/private 127.0.0.2:1");
+    me.wait("error: ");
+    me.send("/ping");
+    me.wait("ping: "); // still with the first one
+    me.send(&format!("/private {HOST}:{}", second.port()));
+    me.wait(&format!("using private server: {HOST}:{}", second.port()));
+    me.send("/server stats");
+    me.wait("online 1; accounts 1");
+    me.quit();
+
+    // Without a server the account can still be used, and it goes online later by itself.
+    first.stop();
+    let mut me = Client::start(Program::Rust, "mover1", home.path(), &first);
+    me.send("login mover1");
+    me.send(PASSWORD);
+    me.wait("signed in as mover1");
+    me.wait("reconnecting in the background");
+    me.send("/search anything");
+    me.wait("no saved messages match");
+    me.send("/friends");
+    me.wait("the username directory is offline");
+    first.restart();
+    me.wait("username directory online");
+
+    me.send("/settings delete");
+    me.send("DELETE somebody");
+    me.wait("account deletion cancelled");
+    me.send("/settings delete");
+    me.send("DELETE mover1");
+    me.wait("deleted local account mover1");
+    me.has_ended();
+    let users = fs::read_to_string(home.path().join("data/wire/users.json")).unwrap();
+    assert!(!users.contains("mover1"), "{users}");
+}
+
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON"]
+fn a_program_that_is_told_to_stop_says_goodbye() {
+    let Pair { mut a, mut b, home_a: _home_a, home_b: _home_b, _server } = pair(Program::Rust, Program::Rust);
+    a.stop();
+    let start = Instant::now();
+    b.wait("atest1 disconnected");
+    assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+    a.has_ended();
+}

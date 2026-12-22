@@ -265,12 +265,14 @@ impl Room {
         let peer = self.session.peer_name().to_owned();
         let text = |name: &str| control[name].as_str().unwrap_or_default().to_owned();
         let id = text("id");
+        // Very old records have no id. Nobody may change them all by naming none.
+        let id_is_good = valid_id(&id);
         let event = match control["kind"].as_str().unwrap_or_default() {
             "typing" => Some(RoomEvent::Typing),
-            "group_message" if valid_id(&id) && text("text").chars().count() <= MAX_MESSAGE_CHARS => {
+            "group_message" if id_is_good && text("text").chars().count() <= MAX_MESSAGE_CHARS => {
                 Some(RoomEvent::GroupMessage { group: text("group"), id, text: text("text") })
             }
-            kind @ ("message_read" | "message_delivered") => {
+            kind @ ("message_read" | "message_delivered") if id_is_good => {
                 let read = kind == "message_read";
                 let changed = self.history.update(&id, |record| {
                     let news = record.from == self.me && (!record.delivered || (read && !record.read));
@@ -282,7 +284,7 @@ impl Room {
                 })?;
                 (changed && read).then_some(RoomEvent::Read { id })
             }
-            "message_edit" if control["text"].is_string() => {
+            "message_edit" if id_is_good && control["text"].is_string() => {
                 let text = text("text");
                 let allowed = text.chars().count() <= MAX_MESSAGE_CHARS;
                 let changed = self.history.update(&id, |record| {
@@ -295,7 +297,7 @@ impl Room {
                 })?;
                 changed.then_some(RoomEvent::Edited { id, text })
             }
-            "message_delete" => {
+            "message_delete" if id_is_good => {
                 let changed = self.history.update(&id, |record| {
                     let own = record.from == peer;
                     if own {
@@ -306,7 +308,7 @@ impl Room {
                 })?;
                 changed.then_some(RoomEvent::Deleted { id })
             }
-            "message_react" => {
+            "message_react" if id_is_good => {
                 let reaction = text("reaction");
                 let changed = valid_reaction(&reaction)
                     && self.history.update(&id, |record| {
@@ -496,6 +498,21 @@ mod tests {
         assert!(a.order(MessageOrder::Edit { code, text: text("again") }).is_err(), "it is gone");
         let (wire, _) = a.order(MessageOrder::Typing).unwrap();
         assert_eq!(deliver(&mut b, &wire).event, Some(RoomEvent::Typing));
+    }
+
+    #[test]
+    fn a_change_without_a_real_id_changes_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut a, mut b) = rooms(folder.path());
+        b.history.add(Record::new(String::new(), "alice", "from a very old Wire", None)).unwrap();
+        for id in [json!(""), json!("é"), json!(5), json!(null)] {
+            for kind in ["message_react", "message_edit", "message_delete", "message_read"] {
+                let change = json!({"kind": kind, "id": id, "reaction": "x", "text": "x"});
+                let wire = a.session.seal_json(Kind::Control, &change).unwrap();
+                assert_eq!(deliver(&mut b, &wire).event, None, "{change}");
+            }
+        }
+        assert_eq!(b.history()[0].text, "from a very old Wire");
     }
 
     #[test]
