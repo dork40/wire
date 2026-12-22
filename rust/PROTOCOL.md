@@ -226,6 +226,9 @@ may carry a candidate whose address differs from the one the peer finally uses (
 
 Backpressure in Python: stop at 1 MiB buffered, continue at 256 KiB.
 
+**NOTE** The Python client starts closing its connections on exit but does not wait, so its goodbye is often not
+sent (3 of 11 test runs). The other side then notices only when ICE times out, about 35 s with the Rust client.
+
 ### Second channel
 
 When both hellos carry `voice-dc`, the **offerer** opens channel `wire-voice` (unordered, 0 retransmits)
