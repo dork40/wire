@@ -579,7 +579,11 @@ class VoiceEngine:
         self.worker = threading.Thread(target=self._work, name="wire-voice-dsp", daemon=True)
         self.worker.start()
         if sd is not None:
-            self.open_streams()
+            try:
+                self.open_streams()
+            except Exception:
+                self.close()  # the microphone may be open already
+                raise
             self.watchdog = threading.Thread(target=self._watch, name="wire-voice-watch", daemon=True)
             self.watchdog.start()
 

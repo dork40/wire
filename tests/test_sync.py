@@ -840,7 +840,7 @@ class FirstSyncTests(unittest.TestCase):
         engine = wire.wire_voice.VoiceEngine
         for patcher in (
                 mock.patch.object(wire, "_sd", lambda: object()),
-                mock.patch.object(wire, "_keyboard", lambda: mock.Mock(Key=Keys)),
+                mock.patch.object(wire, "_keyboard", lambda: mock.Mock(Key=Keys, Listener=mock.Mock)),
                 mock.patch.object(wire, "voice_processor_factory", factory),
                 mock.patch.object(wire.wire_voice, "VoiceEngine", lambda *args, sd, **more: engine(*args, sd=None, **more)),
                 mock.patch.dict(_sys.modules, pywebrtc_audio=mock.Mock())):

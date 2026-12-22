@@ -24,6 +24,7 @@ import shutil
 import sys
 import threading
 import time
+import types
 import uuid
 import zipfile
 from collections import deque
@@ -1469,6 +1470,40 @@ def ptt_hint(name: object) -> str:
     return f"hold {ptt_key_label(usable_ptt_key(name))} to talk" + (f" ({missing})" if missing else "")
 
 
+def ptt_listener(press: Callable, release: Callable):
+    """A pynput listener that also tells which physical key an event is about.
+
+    pynput names a key by what it types, so with Shift down 'a' is let go as 'A'
+    and '1' as '!'.  press and release get that name, the key's number (the same
+    with or without Shift) and what the key types without Shift.
+    """
+    keyboard = _keyboard()
+
+    class Listener(keyboard.Listener):
+        number = plain = None
+
+        def _event_to_key(self, *event):  # pynput calls this right before press or release
+            last = event[-1]  # an X event, or the key code on Windows
+            self.number = getattr(last, "detail", last if isinstance(last, int) else None)
+            self.plain = None
+            if hasattr(last, "detail"):  # 0x10 is Num Lock, which the keypad needs
+                bare = types.SimpleNamespace(detail=last.detail, state=last.state & 0x10)
+                self.plain = super()._event_to_key(event[0], bare)
+            return super()._event_to_key(*event)
+
+        def tell(self, callback: Callable, key) -> None:
+            number, plain = self.number, self.plain
+            self.number = self.plain = None
+            if number is None:
+                number = getattr(key, "vk", None)
+            if plain is None and isinstance(key, keyboard.KeyCode):
+                plain = self.canonical(key)
+            callback(key, number, plain)
+
+    listener = Listener(on_press=lambda key: listener.tell(press, key), on_release=lambda key: listener.tell(release, key))
+    return listener
+
+
 def voice_processor_factory(settings: dict) -> Callable[[], object]:
     def make() -> object:
         # Imported on first call: keeps the native module out of idle clients and
@@ -1500,9 +1535,14 @@ class VoiceHub:
         self.apply_lock = threading.Lock()
         self.ptt_name = settings.get("voice_ptt_key", "f12")
         self.ptt_key = parse_ptt_key(usable_ptt_key(self.ptt_name))
-        self.listener = _keyboard().Listener(on_press=self.press, on_release=self.release)
-        self.listener.daemon = True
-        self.listener.start()
+        self.ptt_held: Optional[int] = None  # number of the physical key that turned the microphone on
+        try:
+            self.listener = ptt_listener(self.press, self.release)
+            self.listener.daemon = True
+            self.listener.start()
+        except Exception:
+            self.engine.close()  # do not leave the microphone open
+            raise
         self.ticker_stop = threading.Event()
         threading.Thread(target=self.tick, daemon=True).start()
         self.calls: dict[str, "VoiceCall"] = {}
@@ -1519,6 +1559,7 @@ class VoiceHub:
                 key = parse_ptt_key(usable_ptt_key(name))
                 if key != self.ptt_key:
                     self.ptt_key = key
+                    self.ptt_held = None
                     self.engine.talking.clear()  # letting go of the old key no longer counts
                 if missing_ptt_key(name):
                     say(f"push-to-talk: {ptt_hint(name)}")
@@ -1528,12 +1569,15 @@ class VoiceHub:
                 self.processing = wanted
                 self.engine.apply_settings()
 
-    def press(self, key) -> None:
-        if key == self.ptt_key:
+    def press(self, key, number: Optional[int] = None, plain=None) -> None:
+        if self.ptt_key in (key, plain):
+            self.ptt_held = number
             self.engine.talking.set()
 
-    def release(self, key) -> None:
-        if key == self.ptt_key:
+    def release(self, key, number: Optional[int] = None, plain=None) -> None:
+        # The same physical key counts whatever it is called by now.
+        if self.ptt_key in (key, plain) or (number is not None and number == self.ptt_held):
+            self.ptt_held = None
             self.engine.talking.clear()
 
     def tick(self) -> None:
@@ -1621,6 +1665,8 @@ class Wire:
         self.voice_hub: Optional[VoiceHub] = None
         self.opus_peers: set[str] = set()
         self.call_requests: set[str] = set()
+        self.calls_asked: set[str] = set()  # whom we called; nobody else can turn on our microphone by "accepting"
+        self.calls_missed: set[str] = set()  # requests we could not answer and the caller no longer waits for
         self.voice_mesh_allowed: set[str] = set()
         self.voice_mesh_hinted: set[str] = set()
         self.pending_pings: dict[str, float] = {}
@@ -3573,11 +3619,19 @@ class Wire:
         state["temp"].unlink(missing_ok=True)
         say(f"image transfer stopped by {peer.name}")
 
+    def open_voice(self) -> VoiceHub:
+        try:
+            return VoiceHub(self.settings, self.refresh_typing_status)
+        except ValueError:
+            raise
+        except Exception as exc:  # PortAudioError is a plain Exception
+            raise ValueError(f"microphone or speaker not available ({exc})") from exc
+
     def start_call(self, peer: Peer, opus: bool = False) -> None:
         if peer.name.lower() in self.calls:
             return
         if self.voice_hub is None:
-            self.voice_hub = VoiceHub(self.settings, self.refresh_typing_status)
+            self.voice_hub = self.open_voice()
         self.calls[peer.name.lower()] = VoiceCall(peer, self.voice_hub, opus)
         activation = "always on" if self.settings.get("voice_mode") == "open" else ptt_hint(self.settings.get("voice_ptt_key"))
         codec = "opus" if opus and wire_voice.libopus() else "pcm (their Wire is older)"
@@ -3614,6 +3668,7 @@ class Wire:
                     say(f"{name} is in this call; open a room with them (/open {name}) to hear each other")
                 continue
             if me < key:  # one side dials, so the two offers never cross
+                self.calls_asked.add(key)
                 other.send_voice_frame({"kind": "offer", "codecs": ["opus"], "mesh": True})
 
     def show_call_stats(self) -> None:
@@ -3624,23 +3679,39 @@ class Wire:
             say(line)
 
     def request_call(self, peer: Peer) -> None:
+        self.calls_asked.add(peer.name.lower())
         peer.send_voice_frame({"kind": "offer", "codecs": ["opus"]})
         say(f"calling {peer.name}; waiting for them to accept")
 
     def accept_call(self, peer: Peer) -> None:
-        if peer.name.lower() not in self.call_requests:
+        key = peer.name.lower()
+        if key not in self.call_requests:
             raise ValueError("no voice call request from that person")
-        self.call_requests.discard(peer.name.lower())
-        self.start_call(peer, opus=peer.name.lower() in self.opus_peers)
+        if key in self.calls_missed:
+            # They were told it did not work and stopped waiting, so ask them.
+            if self.voice_hub is None:
+                self.open_voice().close()  # does it work by now?
+            self.call_requests.discard(key)
+            self.request_call(peer)
+            return
+        try:
+            self.start_call(peer, opus=key in self.opus_peers)
+        except ValueError as exc:
+            self.calls_missed.add(key)
+            peer.send_voice_frame({"kind": "end"})
+            raise ValueError(f"the call did not start: {exc}. Once that is fixed, /acceptcall {peer.name} calls them back") from exc
+        self.call_requests.discard(key)
         peer.send_voice_frame({"kind": "accept", "codecs": ["opus"]})
 
     def end_call(self, peer: Peer, tell_peer: bool = True) -> None:
+        self.calls_asked.discard(peer.name.lower())
         call = self.calls.pop(peer.name.lower(), None)
         if call:
             call.close()
         if self.voice_hub and not self.calls:
             self.voice_hub.close()
             self.voice_hub = None
+            self.calls_asked -= self.voice_mesh_allowed
             self.voice_mesh_allowed.clear()
             self.voice_mesh_hinted.clear()
         if tell_peer:
@@ -3653,6 +3724,7 @@ class Wire:
         opus = isinstance(frame.get("codecs"), list) and "opus" in frame["codecs"]
         if kind == "offer":
             self.call_requests.add(peer.name.lower())
+            self.calls_missed.discard(peer.name.lower())
             if opus:
                 self.opus_peers.add(peer.name.lower())
             if frame.get("mesh") is True and self.calls and peer.name.lower() in self.voice_mesh_allowed:
@@ -3661,11 +3733,23 @@ class Wire:
                 return
             say(f"\n{peer.name} wants a voice call. Type /acceptcall {peer.name} or /declinecall {peer.name}")
         elif kind == "accept":
-            self.start_call(peer, opus=opus)
+            if peer.name.lower() in self.calls_asked:
+                self.calls_asked.discard(peer.name.lower())
+                try:
+                    self.start_call(peer, opus=opus)
+                except ValueError as exc:
+                    say(f"\nthe call with {peer.name} did not start: {exc}")
+                    peer.send_voice_frame({"kind": "end"})
+            elif peer.name.lower() not in self.calls:
+                peer.send_voice_frame({"kind": "end"})  # not asked, or not any more
         elif kind == "end":
+            asked = peer.name.lower() in self.calls_asked
+            self.calls_asked.discard(peer.name.lower())
             self.call_requests.discard(peer.name.lower())
             if peer.name.lower() in self.calls:
                 self.end_call(peer, tell_peer=False)
+            elif asked:
+                say(f"\n{peer.name} did not take the call")
         elif kind == "roster":
             self.join_voice_mesh(peer, frame.get("names"))
         elif kind == "ping" and peer.name.lower() in self.calls:
@@ -3690,7 +3774,10 @@ class Wire:
         elif sub in ("input", "output") and len(pieces) == 2:
             self.set_voice_device(sub, pieces[1])
             if hub:
-                hub.engine.open_streams()
+                try:
+                    hub.engine.open_streams()
+                except Exception as exc:  # PortAudioError is a plain Exception
+                    raise ValueError(f"microphone or speaker not available ({exc})") from exc
         elif sub == "ptt" and len(pieces) == 2:
             if pieces[1].lower() == "off":
                 self.set_voice_mode("open")
