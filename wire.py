@@ -435,20 +435,88 @@ def save_users(users: dict) -> None:
     protect_private_path(USERS)
 
 
-def load_settings() -> dict:
+def parse_settings(saved: object) -> dict:
+    """Fill in and limit saved settings; {} gives the defaults, nonsense raises ValueError."""
     try:
-        saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         noise = saved.get("voice_noise", 2 if saved.get("voice_effects", True) else 0)
         return {"notifications": bool(saved.get("notifications", True)), "do_not_disturb": bool(saved.get("do_not_disturb", False)), "allow_group_invites": bool(saved.get("allow_group_invites", True)), "voice_input": saved.get("voice_input"), "voice_output": saved.get("voice_output"), "voice_input_name": str(saved.get("voice_input_name") or "")[:256], "voice_output_name": str(saved.get("voice_output_name") or "")[:256], "voice_mode": saved.get("voice_mode", "ptt"), "voice_effects": bool(saved.get("voice_effects", True)), "voice_echo": bool(saved.get("voice_echo", saved.get("voice_effects", True))), "voice_noise": max(0, min(3, int(noise))), "voice_gain": bool(saved.get("voice_gain", True)), "stream_source": saved.get("stream_source", "monitor") if saved.get("stream_source", "monitor") in ("monitor", "window") else "monitor", "stream_window": str(saved.get("stream_window", ""))[:256], "stream_monitor": max(1, int(saved.get("stream_monitor", 1))), "stream_resolution": max(0, min(len(STREAM_RESOLUTIONS) - 1, int(saved.get("stream_resolution", 2)))), "stream_fps": max(0, min(len(STREAM_FPS) - 1, int(saved.get("stream_fps", 2)))), "stream_bitrate": max(0, min(len(STREAM_BITRATES) - 1, int(saved.get("stream_bitrate", 3)))), "stream_profile": saved.get("stream_profile", "auto") if saved.get("stream_profile", "auto") in STREAM_PROFILES else "auto", "stream_codec": saved.get("stream_codec", "auto"), "stream_hardware": bool(saved.get("stream_hardware", True)), "stream_system_audio": bool(saved.get("stream_system_audio", False)), "stream_latency": saved.get("stream_latency", "low"), "voice_ptt_key": str(saved.get("voice_ptt_key", "f12"))[:16], "voice_volumes": {str(k)[:64]: max(0, min(200, int(v))) for k, v in dict(saved.get("voice_volumes") or {}).items()}, "_sync_updated": max(0, int(saved.get("_sync_updated", 0)))}
-    except Exception:
-        return {"notifications": True, "do_not_disturb": False, "allow_group_invites": True, "voice_input": None, "voice_output": None, "voice_input_name": "", "voice_output_name": "", "voice_mode": "ptt", "voice_effects": True, "voice_echo": True, "voice_noise": 2, "voice_gain": True, "stream_source": "monitor", "stream_window": "", "stream_monitor": 1, "stream_resolution": 2, "stream_fps": 2, "stream_bitrate": 3, "stream_profile": "auto", "stream_codec": "auto", "stream_hardware": True, "stream_system_audio": False, "stream_latency": "low", "voice_ptt_key": "f12", "voice_volumes": {}, "_sync_updated": 0}
+    except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("unexpected contents") from exc
 
 
-def save_settings(settings: dict) -> None:
+# Settings files this process could not open. What it has in memory started from
+# defaults, so the real file must be kept if it can be opened again later.
+UNOPENED_SETTINGS: set[Path] = set()
+SETTINGS_WARNED: set[tuple] = set()
+
+
+def warn_settings(mark: object, message: str) -> None:
+    """Say it once per file and damage, not on every change."""
+    if (SETTINGS_FILE, mark) not in SETTINGS_WARNED:
+        SETTINGS_WARNED.add((SETTINGS_FILE, mark))
+        say(f"\nWARNING: {message}")
+
+
+def keep_damaged_settings(data: bytes) -> Optional[Path]:
+    copy = copy_unreadable(SETTINGS_FILE, data)
+    kept = f"\nA copy was saved to {copy}" if copy else ""
+    warn_settings(aside_path(SETTINGS_FILE, data),
+                  f"Wire cannot read your settings: the file is damaged.\nFile: {SETTINGS_FILE}{kept}\n"
+                  "Your messages and contacts are not affected. Check your settings with /settings.")
+    return copy
+
+
+def load_settings() -> dict:
+    try:
+        data = SETTINGS_FILE.read_bytes()
+    except FileNotFoundError:
+        return parse_settings({})
+    except OSError as exc:
+        UNOPENED_SETTINGS.add(SETTINGS_FILE)
+        warn_settings("closed", f"Wire cannot open your settings: {exc}.\nFile: {SETTINGS_FILE}\n"
+                                "The file was left alone. Default settings are used for now.")
+        return parse_settings({})
+    try:
+        settings = parse_settings(json.loads(data))
+    except (ValueError, RecursionError):
+        keep_damaged_settings(data)
+        return parse_settings({})
+    UNOPENED_SETTINGS.discard(SETTINGS_FILE)
+    return settings
+
+
+def write_settings(settings: dict) -> bool:
+    """Save settings, but never over a file that could not be read and kept aside."""
+    try:
+        data = SETTINGS_FILE.read_bytes()
+    except FileNotFoundError:
+        data = None
+    except OSError as exc:
+        warn_settings("unsaved", f"settings are not being saved: {exc}.\nFile: {SETTINGS_FILE}")
+        return False
+    if data is not None:
+        try:
+            parse_settings(json.loads(data))
+            kept = SETTINGS_FILE not in UNOPENED_SETTINGS or copy_unreadable(SETTINGS_FILE, data)
+        except (ValueError, RecursionError):
+            kept = keep_damaged_settings(data)
+        if not kept:
+            warn_settings("unsaved", "settings are not being saved: no copy of the old file could be made.\n"
+                                     f"File: {SETTINGS_FILE}")
+            return False
+    replace_private_bytes(SETTINGS_FILE, json.dumps(settings).encode("utf-8"))
+    UNOPENED_SETTINGS.discard(SETTINGS_FILE)
+    return True
+
+
+def save_settings(settings: dict) -> bool:
     # This marker is encrypted with the settings. It lets another device
     # reject an older snapshot instead of rolling back newer local choices.
-    settings["_sync_updated"] = time.time_ns()
-    replace_private_bytes(SETTINGS_FILE, json.dumps(settings).encode("utf-8"))
+    stamp = time.time_ns()
+    if not write_settings({**settings, "_sync_updated": stamp}):
+        return False
+    settings["_sync_updated"] = stamp
+    return True
 
 
 def report_background_failure(area: str, exc: BaseException) -> None:
@@ -1808,8 +1876,8 @@ class Wire:
     def sync_settings(self) -> None:
         if not self.server or not self.history_key:
             return
-        if not self.settings.get("_sync_updated"):
-            save_settings(self.settings)
+        if not self.settings.get("_sync_updated") and not save_settings(self.settings):
+            return  # defaults standing in for a file we cannot read; other devices must not get them
         payload = json.dumps({"updated": self.settings["_sync_updated"], "settings": self.settings}, separators=(",", ":")).encode("utf-8")
         blob = Fernet(self.history_key).encrypt(payload).decode("ascii")
         try:
@@ -1836,9 +1904,9 @@ class Wire:
                             remote[key] = self.settings[key]
                         else:
                             remote.pop(key, None)
-                    SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-                    replace_private_bytes(SETTINGS_FILE, json.dumps(remote).encode("utf-8"))
-                    self.settings = load_settings()
+                    settings = parse_settings(remote)
+                    write_settings(remote)
+                    self.settings = settings
             except (ValueError, InvalidTag, InvalidToken, json.JSONDecodeError):
                 pass
         elif packet.get("done") and not packet.get("messages"):

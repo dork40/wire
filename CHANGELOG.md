@@ -8,6 +8,10 @@
   messages start a new file. Damaged contacts: new rooms are refused, because
   safety keys cannot be checked; put back a good copy or type `/contacts reset`.
 - The same goes for the saved server identities (`directory-keys.json`).
+- A damaged `settings.json` was silently replaced with default settings. Wire now
+  tells you and keeps the old file as `settings.json.unreadable-...`. If the file
+  cannot be opened at all it is left alone, and defaults are not sent to your
+  other devices.
 - Two people connecting at the same moment could lose one saved safety key.
 - A room request from someone whose key changed no longer drops the directory
   connection.
