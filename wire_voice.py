@@ -550,6 +550,7 @@ class VoiceEngine:
         self.on_speaking = on_speaking
         self.processor_factory = processor_factory
         self.processor = processor_factory()
+        self.stream_delay_ms: Optional[int] = None  # measured when the devices open
         self.processor_lock = threading.Lock()
         self.remotes: dict[str, Remote] = {}
         self.senders: dict[str, Callable[[bytes], None]] = {}
@@ -586,10 +587,17 @@ class VoiceEngine:
     def add(self, name: str, send: Callable[[bytes], None], opus: bool) -> None:
         with self.remotes_lock:
             self.remotes[name] = Remote(name, opus)
-            volume = (self.settings.get("voice_volumes") or {}).get(name)
-            if volume is not None:
-                self.remotes[name].volume = max(0.0, min(2.0, float(volume) / 100.0))
+            self.remotes[name].volume = self.saved_volume(name)
             self.senders[name] = send
+
+    def saved_volume(self, name: str) -> float:
+        volume = (self.settings.get("voice_volumes") or {}).get(name)
+        return 1.0 if volume is None else max(0.0, min(2.0, float(volume) / 100.0))
+
+    def apply_volumes(self) -> None:
+        with self.remotes_lock:
+            for name, remote in self.remotes.items():
+                remote.volume = self.saved_volume(name)
 
     def remove(self, name: str) -> None:
         with self.remotes_lock:
@@ -641,12 +649,16 @@ class VoiceEngine:
             self.input_latency = float(getattr(self.input, "latency", 0.0) or 0.0)
             self.output_latency = float(getattr(self.output, "latency", 0.0) or 0.0)
             self.last_in_cb = self.last_out_cb = time.monotonic()
-            delay = int((self.input_latency + self.output_latency) * 1000) + FRAME_MS
             with self.processor_lock:
-                try:
-                    self.processor.stream_delay_ms = delay
-                except Exception:
-                    pass
+                self.stream_delay_ms = int((self.input_latency + self.output_latency) * 1000) + FRAME_MS
+                self._set_delay(self.processor)
+
+    def _set_delay(self, processor) -> None:
+        if self.stream_delay_ms is not None:
+            try:
+                processor.stream_delay_ms = self.stream_delay_ms
+            except Exception:
+                pass
 
     def _start_stream(self, kind, device, callback):
         extra = None
@@ -850,8 +862,10 @@ class VoiceEngine:
         return [r.name for r in list(self.remotes.values()) if r.jb.speaking_until > now or (r.jb.playing and r.level > -50)]
 
     def apply_settings(self) -> None:
+        processor = self.processor_factory()
         with self.processor_lock:
-            self.processor = self.processor_factory()
+            self._set_delay(processor)
+            self.processor = processor
 
     def close(self) -> None:
         self.stop.set()

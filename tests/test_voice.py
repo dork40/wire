@@ -189,6 +189,30 @@ class EngineLoopbackTests(unittest.TestCase):
         for e in engines.values():
             e.close()
 
+    def test_measured_sound_delay_survives_a_settings_change(self):
+        """The echo canceller needs the delay measured when the devices were opened."""
+        class Stream:
+            latency, active = 0.05, True
+
+            def __init__(self, **_options):
+                pass
+
+            start = abort = close = lambda self: None
+
+        class Sound:
+            RawInputStream = RawOutputStream = Stream
+
+        class Processor(self.Pass):
+            stream_delay_ms = 40
+
+        engine = wv.VoiceEngine({"voice_mode": "open"}, Processor, sd=Sound, notify=lambda _m: None)
+        self.addCleanup(engine.close)
+        self.assertEqual(engine.processor.stream_delay_ms, 120)
+        before = engine.processor
+        engine.apply_settings()
+        self.assertIsNot(engine.processor, before)
+        self.assertEqual(engine.processor.stream_delay_ms, 120)
+
 
 if __name__ == "__main__":
     unittest.main()

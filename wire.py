@@ -1474,14 +1474,37 @@ class VoiceHub:
             raise ValueError("voice processing (pywebrtc-audio) is not installed; "
                              "run: pip install pywebrtc-audio, then restart Wire") from None
         self.settings = settings
+        self.processing = self.wanted_processing()
         self.engine = wire_voice.VoiceEngine(settings, voice_processor_factory(settings), sd=_sd(), notify=say, on_speaking=on_speaking)
-        self.ptt_key = parse_ptt_key(settings.get("voice_ptt_key", "f12"))
+        self.apply_lock = threading.Lock()
+        self.ptt_name = settings.get("voice_ptt_key", "f12")
+        self.ptt_key = parse_ptt_key(self.ptt_name)
         self.listener = _keyboard().Listener(on_press=self.press, on_release=self.release)
         self.listener.daemon = True
         self.listener.start()
         self.ticker_stop = threading.Event()
         threading.Thread(target=self.tick, daemon=True).start()
         self.calls: dict[str, "VoiceCall"] = {}
+
+    def wanted_processing(self) -> tuple:
+        return tuple(self.settings.get(name) for name in ("voice_noise", "voice_echo", "voice_gain"))
+
+    def apply_settings(self) -> None:
+        """Take over voice settings changed here or on another device during the call."""
+        with self.apply_lock:
+            name = self.settings.get("voice_ptt_key", "f12")
+            if name != self.ptt_name:
+                self.ptt_name = name
+                try:
+                    self.ptt_key = parse_ptt_key(name)
+                    self.engine.talking.clear()  # letting go of the old key no longer counts
+                except ValueError:
+                    say(f"push-to-talk key {safe_terminal_text(name)} does not work here; this call keeps the old one")
+            self.engine.apply_volumes()
+            wanted = self.wanted_processing()
+            if wanted != self.processing:
+                self.processing = wanted
+                self.engine.apply_settings()
 
     def press(self, key) -> None:
         if key == self.ptt_key:
@@ -1531,9 +1554,6 @@ class VoiceCall:
     def received_frames(self) -> int:
         return self.hub.engine.received_frames
 
-    def apply_settings(self) -> None:
-        self.hub.engine.apply_settings()
-
     def play(self, audio: bytes) -> None:
         self.hub.engine.receive(self.key, audio)
 
@@ -1546,6 +1566,7 @@ class Wire:
     sync_met = False  # this connection's synced settings have arrived
     sync_waiting = ""  # account with a settings change that waits for them
     sync_soon = ""  # account with a settings change that sync_timer will send
+    preferences_soon = ""  # the same for sync_preferences
     sync_timer: Optional[threading.Timer] = None
 
     def __init__(self) -> None:
@@ -2114,10 +2135,12 @@ class Wire:
             except (OSError, ConnectionError):
                 pass
 
-    def sync_settings_soon(self) -> None:
+    def sync_settings_soon(self, preferences: bool = False) -> None:
         """For settings changed in quick steps: send them together, not one by one."""
         with SETTINGS_LOCK:
             self.sync_soon = self.sync_name()
+            if preferences:
+                self.preferences_soon = self.sync_soon
             if self.sync_soon and self.sync_timer is None:
                 self.sync_timer = threading.Timer(SYNC_SOON_SECONDS, self.sync_soon_now)
                 self.sync_timer.daemon = True
@@ -2132,8 +2155,15 @@ class Wire:
             # account it stays here until the next sign-in to its own.
             due = self.sync_soon and self.sync_soon == self.sync_name()
             self.sync_soon = ""
+            preferences_due = self.preferences_soon and self.preferences_soon == self.sync_name()
+            self.preferences_soon = ""
         if due:
             self.sync_settings()
+        if preferences_due:
+            try:
+                self.sync_preferences()
+            except OSError:
+                pass  # reconnecting sends them
 
     def sync_name(self) -> str:
         return (getattr(self, "name", None) or "").lower()
@@ -2189,12 +2219,14 @@ class Wire:
         settings = parse_settings(remote)
         write_settings(remote)
         self.replace_settings(settings)
-        self.sync_waiting = self.sync_soon = ""  # merged and sent now, or the synced copy was newer
+        # Merged and sent now, or the synced copy was newer.
+        self.sync_waiting = self.sync_soon = self.preferences_soon = ""
         # Signing in sent the preferences from before.
-        return [self.sync_settings, self.sync_preferences] if merged else [self.sync_preferences]
+        sends = [self.sync_settings, self.sync_preferences] if merged else [self.sync_preferences]
+        return [self.apply_voice_settings, *sends]
 
     def apply_synced_settings(self, packet: dict) -> list[Callable[[], None]]:
-        """Returns what to send once SETTINGS_LOCK is released."""
+        """Returns what to do once SETTINGS_LOCK is released."""
         sends: list[Callable[[], None]] = []
         setting_blob = packet.get("settings")
         if isinstance(setting_blob, str) or packet.get("done"):
@@ -2259,8 +2291,9 @@ class Wire:
         return bool(self.settings["notifications"] and not self.settings["do_not_disturb"])
 
     def apply_voice_settings(self) -> None:
-        for call in list(self.calls.values()):
-            call.apply_settings()
+        hub = getattr(self, "voice_hub", None)
+        if hub:
+            hub.apply_settings()
 
     def voice_devices(self, direction: str) -> list[tuple[int, str]]:
         if _sd() is None:
@@ -2431,16 +2464,19 @@ class Wire:
                         self.settings["stream_system_audio"] = not self.settings["stream_system_audio"]
                     elif selected == 19:
                         self.settings["stream_latency"] = "balanced" if self.settings["stream_latency"] == "low" else "low"
-                    save_settings(self.settings, *(name for name in before if self.settings.get(name) != before[name]))
-                self.sync_settings()
+                    changed = [name for name in before if self.settings.get(name) != before[name]]
+                    if changed:
+                        save_settings(self.settings, *changed)
+                        # A held arrow key must not reach the directory's command limit.
+                        self.sync_settings_soon(preferences=selected in (1, 2))
                 self.apply_voice_settings()
-                self.sync_preferences()
             elif key in ("enter", "escape") and selected == 20:
-                print()
-                return
+                break
             elif key == "escape":
-                print()
-                return
+                break
+        print()
+        if self.sync_soon or self.preferences_soon:
+            self.sync_soon_now()
 
     def show_voice_devices(self) -> None:
         if _sd() is None:
@@ -3636,10 +3672,8 @@ class Wire:
             if pieces[1].lower() == "off":
                 self.set_voice_mode("open")
                 return
-            key = parse_ptt_key(pieces[1])
+            parse_ptt_key(pieces[1])  # refuses an unknown key
             self.change_settings(voice_ptt_key=pieces[1].lower())
-            if hub:
-                hub.ptt_key = key
             self.set_voice_mode("ptt")
         elif sub == "open":
             self.set_voice_mode("open")
@@ -4521,8 +4555,8 @@ class Wire:
 
     def close(self) -> None:
         self.closing.set()
-        if self.sync_soon:
-            # A volume changed just now; do not wait long for a dead connection.
+        if self.sync_soon or self.preferences_soon:
+            # A setting changed just now; do not wait long for a dead connection.
             last = threading.Thread(target=self.sync_soon_now, daemon=True)
             last.start()
             last.join(1)

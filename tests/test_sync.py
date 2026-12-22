@@ -763,6 +763,155 @@ class FirstSyncTests(unittest.TestCase):
         app.set_voice_mode("open")
         self.assertEqual(in_call["voice_mode"], "open")
 
+    # The settings menu: a held arrow key changes a setting many times a second.
+
+    def menu(self, app, *keys):
+        self.menu_from(app, iter(keys))
+
+    def test_held_arrow_key_in_the_menu_is_sent_together(self):
+        app = self.signed_in(30)
+        app.sent.clear()
+        self.menu(app, "down", *["right"] * 301, "escape")
+        self.assertTrue(self.on_disk()["do_not_disturb"])
+        self.assertTrue(self.synced()["settings"]["do_not_disturb"])  # closing the menu does not wait
+        self.assertEqual([packet["type"] for packet in app.sent], ["sync_put_settings", "preferences"])
+        self.assertTrue(app.sent[-1]["dnd"])
+
+    def test_menu_changes_go_out_while_it_stays_open(self):
+        app = self.signed_in()
+        app.sent.clear()
+
+        def keys():
+            yield from ("down", "right")
+            self.wait_for(lambda: len(app.sent) == 2)
+            self.assertTrue(self.synced()["settings"]["do_not_disturb"] and app.sent[-1]["dnd"])
+            yield "escape"
+
+        self.menu_from(app, keys())
+        self.assertEqual(len(app.sent), 2)
+
+    def menu_from(self, app, keys):
+        app.voice_devices, app.share_windows, app.monitor_count = lambda _direction: [], lambda: [], lambda: 1
+        with mock.patch.object(wire, "read_menu_key", lambda: next(keys)), mock.patch("builtins.print"):
+            app.settings_menu()
+
+    def test_menu_without_a_change_sends_nothing(self):
+        app = self.signed_in()
+        before = self.on_disk()
+        app.sent.clear()
+        self.menu(app, "up", "right", "left", "enter")  # "Back" has nothing to change
+        self.assertEqual((app.sent, self.on_disk()), ([], before))
+
+    def test_do_not_disturb_is_told_even_if_the_settings_went_along_earlier(self):
+        app = self.signed_in(0.3)
+        app.sent.clear()
+
+        def keys():
+            yield from ("down", "right")
+            app.set_voice_mode("ptt")  # sends the settings at once
+            self.wait_for(lambda: len(app.sent) == 2)
+            yield "escape"
+
+        self.menu_from(app, keys())
+        self.assertEqual([packet["type"] for packet in app.sent], ["sync_put_settings", "preferences"])
+        self.assertTrue(app.sent[-1]["dnd"])
+
+    def test_lost_connection_while_the_menu_is_open(self):
+        app = self.signed_in(30)
+        app.server_send = mock.Mock(side_effect=ConnectionError("gone"))
+        self.menu(app, "down", "right", "escape")
+        self.assertTrue(self.on_disk()["do_not_disturb"])
+
+    # Voice settings from another device during a call.
+
+    def in_call(self, app):
+        """A real hub and engine with a stand-in for the keyboard, sound and echo canceller."""
+        built = []
+
+        def factory(settings):
+            def make():
+                built.append((settings["voice_noise"], settings["voice_echo"], settings["voice_gain"]))
+                return mock.Mock(stream_delay_ms=40)
+            return make
+
+        class Keys:
+            f9, f12 = "F9", "F12"
+
+        engine = wire.wire_voice.VoiceEngine
+        for target, name, value in (
+                (wire, "_sd", lambda: object()),
+                (wire, "_keyboard", lambda: mock.Mock(Key=Keys)),
+                (wire, "voice_processor_factory", factory),
+                (wire.wire_voice, "VoiceEngine", lambda *args, sd, **more: engine(*args, sd=None, **more))):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        with mock.patch.dict(_sys.modules, pywebrtc_audio=mock.Mock()):
+            hub = app.voice_hub = wire.VoiceHub(app.settings, None)
+        self.addCleanup(hub.close)
+        for name in ("bob", "carol"):
+            peer = mock.Mock()
+            peer.name = name
+            app.calls[name] = wire.VoiceCall(peer, hub, False)
+        return hub, built
+
+    def call_with(self, **synced):
+        app = self.used_device(voice_volumes={"carol": 30})
+        self.sign_in(app)
+        hub, built = self.in_call(app)
+        built.clear()
+        self.store(600, **synced)
+        self.fetch(app)
+        return app, hub, built
+
+    def test_synced_noise_removal_and_echo_reach_a_running_call(self):
+        _app, _hub, built = self.call_with(voice_noise=0, voice_echo=False)
+        self.assertEqual(built, [(0, False, True)])  # once, not once per person
+
+    def test_synced_volumes_reach_a_running_call(self):
+        _app, hub, built = self.call_with(voice_volumes={"bob": 40})
+        self.assertEqual({name: remote.volume for name, remote in hub.engine.remotes.items()}, {"bob": 0.4, "carol": 1.0})
+        self.assertEqual(built, [])  # the echo canceller keeps what it has learned
+
+    def test_synced_push_to_talk_key_reaches_a_running_call(self):
+        app = self.used_device()
+        self.sign_in(app)
+        hub, _built = self.in_call(app)
+        hub.press("F12")
+        self.store(600, voice_mode="ptt", voice_ptt_key="f9")
+        self.fetch(app)
+        self.assertFalse(hub.engine.transmitting())  # F12 was down and no longer counts
+        hub.release("F12")
+        hub.press("F12")
+        self.assertFalse(hub.engine.transmitting())
+        hub.press("F9")
+        self.assertTrue(hub.engine.transmitting())
+
+    def test_new_push_to_talk_key_while_the_old_one_is_held(self):
+        app = self.used_device()
+        self.sign_in(app)
+        hub, _built = self.in_call(app)
+        hub.press("F12")
+        app.voice_command("ptt f9", None)
+        hub.release("F12")
+        self.assertFalse(hub.engine.transmitting())
+
+    def test_synced_key_this_keyboard_does_not_have(self):
+        app, hub, _built = self.call_with(voice_mode="ptt", voice_ptt_key="f77", voice_volumes={"bob": 40})
+        hub.press("F12")
+        self.assertTrue(hub.engine.transmitting())
+        self.assertEqual(hub.engine.remotes["bob"].volume, 0.4)
+        self.assertEqual(app.sent[-1]["type"], "preferences")  # the rest went on as usual
+
+    def test_other_settings_leave_the_echo_canceller_alone(self):
+        app = self.signed_in()
+        _hub, built = self.in_call(app)
+        built.clear()
+        self.menu(app, "down", "right", "escape")
+        self.assertEqual(built, [])
+        self.menu(app, *["down"] * 5, "right", "escape")
+        self.assertEqual(len(built), 1)
+
 
 @unittest.skipIf(_os.name == "nt", "passwords cannot be typed through a pipe on Windows")
 class TwoDevicesTests(unittest.TestCase):
@@ -859,6 +1008,27 @@ class TwoDevicesTests(unittest.TestCase):
         two.stop()  # leaving at once still sends it
         self.sign_in(first).stop()
         self.assertEqual(self.saved(first)["voice_volumes"], {"bob": 90})
+
+    def test_held_arrow_key_does_not_lose_the_connection(self):
+        """The directory hangs up after 500 commands in 10 seconds."""
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name) / "first"
+        home.mkdir()
+        self.server = harness.Server(state_dir=tmp.name).start()
+        self.addCleanup(self.server.stop)
+        one = self.device(home)
+        one.signup()
+        one.stop()
+        keys = ("import wire; keys = iter(['down'] + ['right'] * 301 + ['escape']); "
+                "wire.read_menu_key = lambda: next(keys)\n")
+        with mock.patch.object(self, "SLOW", self.SLOW.replace("import wire; ", keys, 1)):
+            one = self.sign_in(home)
+        mark = one.mark()
+        one.send("/settings")
+        one.cmd("/friends", "FRIENDS", 60)  # answered by the directory
+        self.assertNotIn("directory disconnected", "\n".join(one.lines[mark:]))
+        self.assertTrue(self.saved(home)["do_not_disturb"])
 
 
 if __name__ == "__main__":
