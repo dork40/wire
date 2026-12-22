@@ -22,6 +22,8 @@ const IMAGES: [&str; 6] = ["png", "jpg", "jpeg", "gif", "bmp", "webp"];
 /// Offers of one person that wait for an answer. More are declined.
 const MOST_OFFERS: usize = 32;
 const MOST_CONTENTS: usize = 50;
+/// Characters of a name in a ZIP file. The offer has to fit into one frame.
+const LONGEST_SHOWN: usize = 200;
 const REPORT_EVERY: Duration = Duration::from_secs(1);
 /// Bytes. File systems allow 255, and " (2)" and ".part" have to fit as well.
 const LONGEST_NAME: usize = 180;
@@ -103,8 +105,16 @@ pub struct Prepared {
     sha256: String,
     what: What,
     contents: Vec<String>,
-    /// Packed for this, and deleted afterwards.
+    /// Packed for this, and deleted with it.
     temporary: bool,
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        if self.temporary {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 impl Prepared {
@@ -177,7 +187,8 @@ fn contents(path: &Path) -> Vec<String> {
         return vec!["[Could not read ZIP contents]".into()];
     };
     let names = archive.file_names().filter_map(|name| Some(name.ok()?.into_owned()));
-    names.filter(|name| !name.ends_with('/')).take(MOST_CONTENTS).collect()
+    let names = names.filter(|name| !name.ends_with('/')).take(MOST_CONTENTS);
+    names.map(|name| name.chars().take(LONGEST_SHOWN).collect()).collect()
 }
 
 fn pack(folder: &Path, scratch: &Path) -> Result<PathBuf> {
@@ -384,11 +395,7 @@ impl Transfers {
 
     fn drop_upload(&mut self, id: &str) {
         self.running.retain(|running| running != id);
-        if let Some(upload) = self.uploads.remove(id)
-            && upload.prepared.temporary
-        {
-            let _ = fs::remove_file(&upload.prepared.path);
-        }
+        self.uploads.remove(id);
     }
 
     /// About files, from the control channel.
@@ -413,7 +420,7 @@ impl Transfers {
                 }
                 (event, None)
             }
-            "file_relay_abort" | "image_abort" => (self.fail(id, "stopped by the other person"), None),
+            "file_relay_abort" | "image_abort" => (self.aborted(id), None),
             _ => (None, None),
         }
     }
@@ -435,6 +442,7 @@ impl Transfers {
         else {
             return (None, None);
         };
+        let image = what == What::Image;
         match download.take(frame, data) {
             Ok(false) => (download.report(), None),
             Ok(true) => {
@@ -447,7 +455,11 @@ impl Transfers {
                     Err((name, error)) => (Some(TransferEvent::Failed { what, name, why: error.to_string() }), None),
                 }
             }
-            Err(error) => (self.fail(id, &error.to_string()), None),
+            // Python's client ignores this and sends the rest for nothing.
+            Err(error) => (
+                self.fail(id, &error.to_string()),
+                Some(control(if image { "image_abort" } else { "file_relay_abort" }, id)),
+            ),
         }
     }
 
@@ -477,7 +489,7 @@ impl Transfers {
             );
         };
         let contents = offer["contents"].as_array().into_iter().flatten().take(20);
-        let contents = contents.filter_map(|name| Some(name.as_str()?.chars().take(200).collect())).collect();
+        let contents = contents.filter_map(|name| Some(name.as_str()?.chars().take(LONGEST_SHOWN).collect())).collect();
         let event =
             TransferEvent::Offered { id: id.to_owned(), what, name: safe_name(&good.name), size: good.size, contents };
         self.offers.insert(id.to_owned(), good);
@@ -521,6 +533,17 @@ impl Transfers {
         (event, None)
     }
 
+    /// They could not send it, or not receive it.
+    fn aborted(&mut self, id: &str) -> Option<TransferEvent> {
+        const WHY: &str = "stopped by the other person";
+        // Only what they have accepted: until then an offer is declined, not stopped.
+        let upload = self.uploads.get(id).filter(|upload| upload.file.is_some() || upload.sent > 0);
+        let Some(prepared) = upload.map(|upload| &upload.prepared) else { return self.fail(id, WHY) };
+        let event = TransferEvent::Failed { what: prepared.what, name: prepared.name.clone(), why: WHY.into() };
+        self.drop_upload(id);
+        Some(event)
+    }
+
     fn fail(&mut self, id: &str, why: &str) -> Option<TransferEvent> {
         let download = self.incoming.remove(id)?;
         let name = safe_name(&download.offer.name);
@@ -551,8 +574,6 @@ impl Drop for Transfers {
     /// Leaves no halves behind.
     fn drop(&mut self) {
         self.incoming.values().for_each(|download| drop(fs::remove_file(&download.part)));
-        let ids: Vec<String> = self.uploads.keys().cloned().collect();
-        ids.iter().for_each(|id| self.drop_upload(id));
     }
 }
 
@@ -941,5 +962,31 @@ mod tests {
         let (Some(TransferEvent::Failed { .. }), Some(abort)) = a.transfers.next_piece() else { panic!() };
         assert!(matches!(give(&mut b.transfers, &abort).0, Some(TransferEvent::Failed { .. })));
         assert_eq!(leftovers(&b), 0);
+    }
+
+    #[test]
+    fn a_sender_stops_when_the_receiver_cannot_go_on() {
+        let (mut a, mut b) = (side(), side());
+        let id = offer(&mut a, &mut b, "film.mkv", &data(1_000_000));
+        assert_eq!(a.transfers.control(&json!({"kind": "file_relay_abort", "id": id})).0, None, "not accepted yet");
+        let accept = b.transfers.answer(&id, What::File, true).unwrap();
+        give(&mut a.transfers, &accept);
+        a.transfers.next_piece(); // Lost: the next one is out of place.
+        let (_, Some(second)) = a.transfers.next_piece() else { panic!() };
+        let (Some(TransferEvent::Failed { .. }), Some(abort)) = give(&mut b.transfers, &second) else { panic!() };
+        assert!(matches!(give(&mut a.transfers, &abort).0, Some(TransferEvent::Failed { .. })));
+        assert!(!a.transfers.sending() && a.transfers.uploads.is_empty());
+    }
+
+    #[test]
+    fn a_packed_folder_that_is_never_offered_is_deleted() {
+        let a = side();
+        let (folder, scratch) = (a.folder.path().join("photos"), a.folder.path().join("scratch"));
+        fs::create_dir_all(&folder).unwrap();
+        let prepared = Prepared::new(&folder, &scratch).unwrap();
+        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 1);
+        drop(prepared);
+        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+        assert!(folder.is_dir());
     }
 }

@@ -1,11 +1,11 @@
 //! A signed-in user: the directory connection, rooms and the rules for opening them.
 //! Knows nothing about terminals or windows; a front end sends commands and shows events.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use wire_core::crypto::{fingerprint, safety_number};
 use wire_core::directory::{
@@ -29,12 +29,18 @@ const HELLO_LIMIT: Duration = Duration::from_secs(20);
 const FIRST_REPEAT: Duration = Duration::from_millis(1500);
 const PING_EVERY: Duration = Duration::from_secs(30);
 const SILENCE_LIMIT: Duration = Duration::from_secs(75);
-/// Between attempts to reach a group member who has messages waiting.
 /// The server can send the lists of two changes in the wrong order, the older one last. So after a change we ask once more.
 const CHECK_GROUPS: Duration = Duration::from_secs(1);
+/// Between attempts to reach a group member who has messages waiting.
 const GROUP_RETRY: Duration = Duration::from_secs(20);
 /// Group messages kept for one member who cannot be reached. Nobody else keeps a copy.
 const GROUP_WAITING: usize = 500;
+/// Connections one person can begin with us at the same time. Each needs sockets.
+const MOST_ATTEMPTS: usize = 4;
+/// Answers waiting for a peer who takes nothing. Then we read nothing more from them either.
+const MOST_WAITING: usize = 1000;
+/// For what is still waiting when a room closes.
+const FLUSH_LIMIT: Duration = Duration::from_secs(2);
 const RETRY_DELAYS: [u64; 6] = [1, 2, 4, 8, 15, 30];
 
 #[derive(Debug)]
@@ -213,6 +219,8 @@ impl Client {
             rooms_opened: 0,
             turn: None,
             groups: HashMap::new(),
+            old_groups: HashSet::new(),
+            attempts: HashMap::new(),
             outboxes: HashMap::new(),
             transfers: HashMap::new(),
             pinged: None,
@@ -461,7 +469,8 @@ struct Offer {
 
 struct OpenRoom {
     number: u64,
-    say: mpsc::Sender<ToPeer>,
+    /// Without a limit, so that a slow peer cannot hold up the client. The room takes everything at once.
+    say: mpsc::UnboundedSender<ToPeer>,
     /// The peer's client can show a camera.
     camera: bool,
     /// False for a link that only carries group messages.
@@ -484,7 +493,7 @@ enum Internal {
     LoggedIn(Box<Directory>),
     LoginStopped(Error),
     Offered(PeerIdentity, Result<(String, Box<PendingOffer>, String)>),
-    Answered(PeerIdentity, String, Result<(Connecting, String)>),
+    Answered(PeerIdentity, String, Result<(Connecting, String)>, OwnedSemaphorePermit),
     GroupMessage { peer: String, group: String, id: String, text: String },
     Connected(PeerIdentity, Result<Box<(Session, Link)>>),
     RoomEnded(String, u64),
@@ -500,10 +509,14 @@ struct State {
     requests: HashMap<String, String>,
     expected: HashMap<String, Expected>,
     offers: HashMap<String, Offer>,
+    /// By lower-case name: how many more connections they may begin now.
+    attempts: HashMap<String, Arc<Semaphore>>,
     rooms: HashMap<String, OpenRoom>,
     rooms_opened: u64,
     turn: Option<Turn>,
     groups: HashMap<String, Group>,
+    /// Known from before the last login and not confirmed since. We may have been removed meanwhile.
+    old_groups: HashSet<String>,
     outboxes: HashMap<String, Outbox>,
     transfers: HashMap<String, SharedTransfers>,
     pinged: Option<Instant>,
@@ -569,7 +582,7 @@ impl State {
             Command::Message { peer, order } => {
                 let typing = matches!(order, MessageOrder::Typing);
                 let sent = match self.rooms.get(&peer.to_lowercase()) {
-                    Some(room) if room.shown => room.say.send(ToPeer::Message(order)).await.is_ok(),
+                    Some(room) if room.shown => room.say.send(ToPeer::Message(order)).is_ok(),
                     _ => false,
                 };
                 if !sent && !typing {
@@ -579,12 +592,12 @@ impl State {
             Command::Share { peer, signal } => {
                 // Nothing to report when the room is gone: the share ends with it.
                 if let Some(room) = self.rooms.get(&peer.to_lowercase()) {
-                    let _ = room.say.send(ToPeer::Control(signal)).await;
+                    let _ = room.say.send(ToPeer::Control(signal));
                 }
             }
             Command::Transfer { peer, order } => {
                 let sent = match self.rooms.get(&peer.to_lowercase()) {
-                    Some(room) if room.shown => room.say.send(ToPeer::Transfer(order)).await.is_ok(),
+                    Some(room) if room.shown => room.say.send(ToPeer::Transfer(order)).is_ok(),
                     _ => false,
                 };
                 if !sent {
@@ -594,7 +607,7 @@ impl State {
             Command::Voice { peer, signal } => {
                 let key = peer.to_lowercase();
                 if let Some(room) = self.rooms.get(&key) {
-                    let _ = room.say.send(ToPeer::Voice(signal)).await;
+                    let _ = room.say.send(ToPeer::Voice(signal));
                 } else if matches!(signal, VoiceSignal::Offer { .. }) {
                     if self.group_member(&key).is_none() {
                         let text = format!("not called: open a room with {peer} first (/open {peer})");
@@ -609,7 +622,7 @@ impl State {
                 let route = match self.rooms.get(&peer.to_lowercase()) {
                     Some(room) => {
                         let (sender, sounds) = mpsc::channel(8);
-                        let sent = room.say.send(ToPeer::Call { heard, sounds }).await;
+                        let sent = room.say.send(ToPeer::Call { heard, sounds });
                         sent.map(|()| sender).map_err(|_| Error::Closed)
                     }
                     None => Err(Error::Invalid("open a room with that person first")),
@@ -671,6 +684,7 @@ impl State {
             }
         });
         self.turn = directory.turn;
+        self.old_groups = self.groups.keys().cloned().collect();
         self.online = Some(Online {
             writer: directory.writer,
             _reader: Background(reading),
@@ -805,11 +819,20 @@ impl State {
             }
             ServerPacket::P2pSignal { from, id, kind, sdp } => self.signal(from, id, &kind, &sdp).await,
             ServerPacket::GroupList { groups } => {
-                if !std::mem::take(&mut self.checking_groups) {
-                    self.check_groups = Some(Instant::now() + CHECK_GROUPS);
-                }
                 for group in groups {
-                    self.groups.insert(group.name.to_lowercase(), group);
+                    let key = group.name.to_lowercase();
+                    self.old_groups.remove(&key);
+                    self.groups.insert(key, group);
+                }
+                if std::mem::take(&mut self.checking_groups) {
+                    // The second list since the login. Whoever is only in the groups that are missing gets no answer any more.
+                    for key in std::mem::take(&mut self.old_groups) {
+                        if let Some(group) = self.groups.remove(&key) {
+                            self.emit(ClientEvent::GroupLeft { group: group.name, kicked: true }).await;
+                        }
+                    }
+                } else {
+                    self.check_groups = Some(Instant::now() + CHECK_GROUPS);
                 }
                 let mut groups: Vec<Group> = self.groups.values().cloned().collect();
                 groups.sort_by_key(|group| group.name.to_lowercase());
@@ -928,7 +951,7 @@ impl State {
             "answer" if self.offers.get(&id).is_some_and(|offer| offer.peer.name.to_lowercase() == key) => {
                 let Some(Offer { peer, pending, .. }) = self.offers.remove(&id) else { return };
                 match pending.accept(sdp) {
-                    Ok(connecting) => self.shake_hands(peer, connecting),
+                    Ok(connecting) => self.shake_hands(peer, connecting, None),
                     Err(error) => self.notice(format!("could not connect to {from}: {error}")).await,
                 }
             }
@@ -949,25 +972,32 @@ impl State {
                     self.expected.insert(key.clone(), Expected { identity: peer, until, room: false, answering: None });
                 }
                 let servers = self.ice_servers();
+                self.attempts.retain(|_, free| free.available_permits() < MOST_ATTEMPTS);
+                let free = self.attempts.entry(key.clone()).or_insert_with(|| Arc::new(Semaphore::new(MOST_ATTEMPTS)));
+                let free = free.clone();
                 let Some(expected) = self.expected.get_mut(&key) else { return };
                 if kind == "ring" || expected.answering.as_ref() == Some(&id) {
                     return;
                 }
+                // Offers are repeated, so this one gets another chance.
+                let Ok(attempt) = free.try_acquire_owned() else { return };
                 expected.answering = Some(id.clone());
                 let (peer, internal, sdp) = (expected.identity.clone(), self.internal.clone(), sdp.to_owned());
                 tokio::spawn(async move {
                     let answer = link::answer(&sdp, &servers).await;
-                    let _ = internal.send(Internal::Answered(peer, id, answer)).await;
+                    let _ = internal.send(Internal::Answered(peer, id, answer, attempt)).await;
                 });
             }
             _ => {}
         }
     }
 
-    fn shake_hands(&self, peer: PeerIdentity, connecting: Connecting) {
+    /// `attempt` is given back when the connection stands or has failed.
+    fn shake_hands(&self, peer: PeerIdentity, connecting: Connecting, attempt: Option<OwnedSemaphorePermit>) {
         let (server, internal) = (self.server.clone(), self.internal.clone());
         tokio::spawn(async move {
             let result = shake_hands(&server, &peer, connecting).await.map(Box::new);
+            drop(attempt);
             let _ = internal.send(Internal::Connected(peer, result)).await;
         });
     }
@@ -1021,9 +1051,13 @@ impl State {
             Internal::LoggedIn(directory) => self.logged_in(*directory).await,
             Internal::LoginStopped(error) => self.notice(format!("reconnecting stopped: {error}")).await,
             Internal::Offered(peer, Ok((id, pending, sdp))) => self.offered(peer, id, *pending, sdp).await,
-            Internal::Answered(peer, id, Ok((connecting, sdp))) => {
+            Internal::Answered(peer, id, Ok((connecting, sdp)), attempt) => {
+                // Blocked while we looked for our addresses: they are not to learn them.
+                if self.is_blocked(&peer.name) {
+                    return;
+                }
                 self.send(json!({"type": "p2p_signal", "to": peer.name, "id": id, "kind": "answer", "sdp": sdp})).await;
-                self.shake_hands(peer, connecting);
+                self.shake_hands(peer, connecting, Some(attempt));
             }
             Internal::GroupMessage { peer, group, id, text } => self.group_message(peer, &group, id, text).await,
             Internal::Connected(peer, Ok(connection)) => {
@@ -1032,7 +1066,7 @@ impl State {
                 self.open_room(peer, session, link).await;
             }
             Internal::Offered(peer, Err(error))
-            | Internal::Answered(peer, _, Err(error))
+            | Internal::Answered(peer, _, Err(error), _)
             | Internal::Connected(peer, Err(error)) => {
                 self.outbox_failed(&peer.name.to_lowercase());
                 if self.expected.remove(&peer.name.to_lowercase()).is_some() {
@@ -1057,6 +1091,9 @@ impl State {
     async fn open_room(&mut self, peer: PeerIdentity, session: Session, link: Link) {
         let key = peer.name.to_lowercase();
         let shown = self.expected.remove(&key).is_some_and(|expected| expected.room);
+        if self.is_blocked(&peer.name) {
+            return; // Since the connection was begun.
+        }
         let me = &self.server.me;
         let history = match self.server.data.history(me.identity.name(), &peer.name, &me.vault) {
             Ok(history) => history,
@@ -1078,7 +1115,7 @@ impl State {
             self.notice(text.replace("{}", &peer.name)).await;
         }
         self.rooms_opened += 1;
-        let (say, lines) = mpsc::channel(32);
+        let (say, lines) = mpsc::unbounded_channel();
         let number = self.rooms_opened;
         self.rooms.insert(key.clone(), OpenRoom { number, say, camera, shown, peer: peer.clone() });
         if shown {
@@ -1086,12 +1123,20 @@ impl State {
         }
         let (events, internal) = (self.events.clone(), self.internal.clone());
         tokio::spawn(async move {
-            let mut room = room;
-            run_room(&mut room, link, lines, &events, &internal).await;
+            let (mut room, mut link) = (room, link);
+            let unsent = run_room(&mut room, &mut link, lines, &events, &internal).await;
             for event in room.disconnected() {
                 let _ = events.send(ClientEvent::Room { peer: peer.name.clone(), event }).await;
             }
             let _ = internal.send(Internal::RoomEnded(peer.name, number)).await;
+            let flush = async {
+                for bytes in unsent {
+                    if link.sender.send(bytes).await.is_err() {
+                        return;
+                    }
+                }
+            };
+            let _ = timeout(FLUSH_LIMIT, flush).await;
         });
         self.deliver_group_messages(&key).await;
     }
@@ -1158,15 +1203,14 @@ impl State {
         outbox.retry_at = None;
         if let Some(room) = self.rooms.get(key) {
             while let Some(frame) = outbox.frames.pop_front() {
-                if let Err(mpsc::error::SendError(ToPeer::Control(frame))) = room.say.send(ToPeer::Control(frame)).await
-                {
+                if let Err(mpsc::error::SendError(ToPeer::Control(frame))) = room.say.send(ToPeer::Control(frame)) {
                     outbox.frames.push_front(frame);
                     // The link has just ended.
                     return self.outbox_failed(key);
                 }
             }
             if let Some(call) = outbox.call.take() {
-                let _ = room.say.send(ToPeer::Voice(call)).await;
+                let _ = room.say.send(ToPeer::Voice(call));
             }
             self.outboxes.remove(key);
         } else if !self.expected.contains_key(key) {
@@ -1258,23 +1302,45 @@ async fn next_frame(receiver: &mut mpsc::Receiver<Vec<u8>>, decoder: &mut Decode
     }
 }
 
+/// Ends with the connection or when the client drops its end of `lines`. Returns what could not be sent yet.
+///
+/// Nothing in here waits for the peer to take something: a room that does not read stops the connection from reading too, and
+/// then the confirmations that would make room never arrive.
 async fn run_room(
     room: &mut Room,
-    mut link: Link,
-    mut lines: mpsc::Receiver<ToPeer>,
+    link: &mut Link,
+    mut lines: mpsc::UnboundedReceiver<ToPeer>,
     events: &mpsc::Sender<ClientEvent>,
     internal: &mpsc::Sender<Internal>,
-) {
+) -> VecDeque<Vec<u8>> {
     let peer = room.peer_name().to_owned();
     let mut decoder = std::mem::take(&mut link.unread);
     let mut call: Option<(Heard, mpsc::Receiver<Vec<u8>>)> = None;
+    let mut unsent: VecDeque<Vec<u8>> = VecDeque::new();
     if room.session().has_cap(VOICE_CHANNEL) {
         link.voice.open();
     }
     loop {
         let (event, bytes) = tokio::select! {
-            // Sound first: it is little, and late sound is lost.
+            // Our own user first, who may want to close the room. Then sound: it is little, and late sound is lost.
             biased;
+            line = lines.recv() => match line {
+                None => return unsent,
+                Some(ToPeer::Control(control)) => (None, room.control_frame(&control).ok()),
+                Some(ToPeer::Transfer(order)) => match room.transfer(order) {
+                    Ok(bytes) => (None, Some(bytes)),
+                    Err(error) => (Some(ClientEvent::Notice(error.to_string())), None),
+                },
+                Some(ToPeer::Voice(signal)) => (None, room.voice_frame(&signal).ok()),
+                Some(ToPeer::Call { heard, sounds }) => {
+                    call = Some((heard, sounds));
+                    (None, None)
+                }
+                Some(ToPeer::Message(order)) => match room.order(order) {
+                    Ok((bytes, done)) => (done.map(ClientEvent::Notice), Some(bytes)),
+                    Err(error) => (Some(ClientEvent::Notice(format!("error: {error}"))), None),
+                },
+            },
             sound = next_sound(&mut call) => {
                 let Some(sound) = sound else {
                     call = None;
@@ -1282,7 +1348,6 @@ async fn run_room(
                 };
                 let datagram = link.voice.ready();
                 if let Ok(data) = room.audio_frame(&sound, datagram) {
-                    // The room must not wait for a slow path because of sound.
                     let _ = if datagram { link.voice.sender.try_send(data) } else { link.sender.try_send(data) };
                 }
                 continue;
@@ -1293,8 +1358,15 @@ async fn run_room(
                 }
                 continue;
             }
-            frame = next_frame(&mut link.receiver, &mut decoder) => match frame {
-                Err(_) => return, // Disconnected, or a stream that can no longer be followed.
+            permit = link.sender.reserve(), if !unsent.is_empty() => {
+                let Ok(permit) = permit else { return unsent };
+                if let Some(bytes) = unsent.pop_front() {
+                    permit.send(bytes);
+                }
+                continue;
+            }
+            frame = next_frame(&mut link.receiver, &mut decoder), if unsent.len() < MOST_WAITING => match frame {
+                Err(_) => return unsent, // Disconnected, or a stream that can no longer be followed.
                 Ok(frame) => match room.receive(&frame) {
                     Ok(Received { event: Some(RoomEvent::GroupMessage { group, id, text }), .. }) => {
                         // Who is in which group is known to the client, not to the room.
@@ -1314,40 +1386,19 @@ async fn run_room(
                     Err(_) => (None, None), // One bad frame is dropped, the room stays open.
                 },
             },
-            line = lines.recv() => match line {
-                None => return,
-                Some(ToPeer::Control(control)) => (None, room.control_frame(&control).ok()),
-                Some(ToPeer::Transfer(order)) => match room.transfer(order) {
-                    Ok(bytes) => (None, Some(bytes)),
-                    Err(error) => (Some(ClientEvent::Notice(error.to_string())), None),
-                },
-                Some(ToPeer::Voice(signal)) => (None, room.voice_frame(&signal).ok()),
-                Some(ToPeer::Call { heard, sounds }) => {
-                    call = Some((heard, sounds));
-                    (None, None)
-                }
-                Some(ToPeer::Message(order)) => match room.order(order) {
-                    Ok((bytes, done)) => (done.map(ClientEvent::Notice), Some(bytes)),
-                    Err(error) => (Some(ClientEvent::Notice(format!("error: {error}"))), None),
-                },
-            },
             // Files last, one piece at a time, so that everything else gets through in between.
-            permit = link.sender.reserve(), if room.sending() => {
-                let Ok(permit) = permit else { return };
-                let Ok(Received { event, reply }) = room.next_piece() else { return };
+            permit = link.sender.reserve(), if unsent.is_empty() && room.sending() => {
+                let Ok(permit) = permit else { return unsent };
+                let Ok(Received { event, reply }) = room.next_piece() else { return unsent };
                 if let Some(bytes) = reply {
                     permit.send(bytes);
                 }
                 (event.map(|event| ClientEvent::Room { peer: peer.clone(), event }), None)
             }
         };
+        unsent.extend(bytes);
         if let Some(event) = event {
             let _ = events.send(event).await;
-        }
-        if let Some(bytes) = bytes
-            && link.sender.send(bytes).await.is_err()
-        {
-            return;
         }
     }
 }
@@ -1357,5 +1408,51 @@ async fn next_sound(call: &mut Option<(Heard, mpsc::Receiver<Vec<u8>>)>) -> Opti
     match call {
         Some((_, sounds)) => sounds.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wire_core::crypto::Vault;
+    use wire_core::identity::Identity;
+    use wire_core::session::Kind;
+
+    use super::*;
+
+    /// The slowest peer there can be: takes nothing at all, but goes on talking.
+    #[tokio::test]
+    async fn a_peer_who_takes_nothing_holds_up_neither_reading_nor_closing() {
+        let folder = tempfile::tempdir().unwrap();
+        let (a, b) = (Identity::from_keys("alice", [1; 32], [2; 32]), Identity::from_keys("bob", [3; 32], [4; 32]));
+        let (ha, hb) = (Handshake::start(&a, 1000).unwrap(), Handshake::start(&b, 1000).unwrap());
+        let (hello_a, hello_b) = (ha.hello().clone(), hb.hello().clone());
+        let mut theirs = hb.finish(&b, &hello_a, "alice", 1000).unwrap();
+        let history = DataDir::new(folder.path()).history("alice", "bob", &Vault::new(&[9; 32])).unwrap();
+        let transfers = Arc::new(Mutex::new(Transfers::new(folder.path().join("got"))));
+        let mut room = Room::new("alice", ha.finish(&a, &hello_b, "bob", 1000).unwrap(), history, transfers);
+        let (mut link, _nothing_is_taken, to_us) = Link::for_test();
+        let (say, lines) = mpsc::unbounded_channel();
+        let ((events, mut shown), (internal, _tasks)) = (mpsc::channel(256), mpsc::channel(256));
+        let running =
+            tokio::spawn(async move { run_room(&mut room, &mut link, lines, &events, &internal).await.len() });
+        let limit = Duration::from_secs(10);
+        let talk = async {
+            for n in 0..50 {
+                // Every one of them wants an answer from us.
+                let wire = theirs.seal_message(&n.to_string(), &new_id().unwrap(), None).unwrap();
+                to_us.send(wire).await.unwrap();
+                let Some(ClientEvent::Room { event: RoomEvent::Message { text, .. }, .. }) = shown.recv().await else {
+                    panic!()
+                };
+                assert_eq!(text, n.to_string());
+            }
+            // Something that is no answer comes through as well.
+            to_us.send(theirs.seal_json(Kind::Control, &json!({"kind": "typing"})).unwrap()).await.unwrap();
+            assert!(matches!(shown.recv().await, Some(ClientEvent::Room { event: RoomEvent::Typing, .. })));
+        };
+        timeout(limit, talk).await.expect("the room no longer reads");
+        drop(say);
+        let unsent = timeout(limit, running).await.expect("the room does not close").unwrap();
+        assert!(unsent > 40, "{unsent}");
     }
 }

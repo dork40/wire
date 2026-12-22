@@ -49,6 +49,19 @@ pub struct Link {
     pub voice: Voice,
 }
 
+#[cfg(test)]
+impl Link {
+    /// Without a network: what we send comes out of the receiver, and the sender is the peer.
+    pub(crate) fn for_test() -> (Link, mpsc::Receiver<Vec<u8>>, mpsc::Sender<Vec<u8>>) {
+        let ((sender, sent), (to_us, receiver)) = (mpsc::channel(4), mpsc::channel(64));
+        let (voice_sender, _) = mpsc::channel(8);
+        let (_, voice_receiver) = mpsc::channel(8);
+        let (ready, wanted) = (Arc::default(), Arc::default());
+        let voice = Voice { sender: voice_sender, receiver: voice_receiver, ready, wanted };
+        (Link { sender, receiver, unread: Decoder::default(), relayed: false, voice }, sent, to_us)
+    }
+}
+
 /// A second channel that loses packets rather than repeating them. Both ends exist from the start, but nothing goes through
 /// before `ready`.
 pub struct Voice {

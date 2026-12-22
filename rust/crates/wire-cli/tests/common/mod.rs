@@ -55,6 +55,11 @@ impl Server {
         self.port
     }
 
+    /// Its files.
+    pub fn state(&self) -> PathBuf {
+        self.state.path().join("state")
+    }
+
     pub fn stop(&mut self) {
         self.process.kill().unwrap();
         self.process.wait().unwrap();

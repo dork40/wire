@@ -431,3 +431,75 @@ fn two_who_join_at_the_same_moment_are_both_known() {
     }
     assert_eq!(stale, 0, "old lists in {rounds} rounds");
 }
+
+/// A member gets our addresses, so whoever is no longer one has to be forgotten, also when we were not there to see it.
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON"]
+fn a_group_that_was_lost_while_offline_is_forgotten() {
+    let Pair { mut a, mut b, home_a: _home_a, home_b: _home_b, mut _server } = pair(Program::Rust, Program::Rust);
+    for group in ["duo", "trio"] {
+        a.send(&format!("/group create {group} btest2"));
+        b.wait(&format!("invited you to group {group}"));
+        b.send(&format!("/group accept {group}"));
+        ask_until(&mut b, &format!("/group members {group}"), "btest2 (you) [online]");
+    }
+    _server.stop();
+    b.wait("directory disconnected");
+    let path = _server.state().join("groups.json");
+    let mut groups: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    groups["duo"]["members"].as_array_mut().unwrap().retain(|member| member != "btest2");
+    fs::write(&path, groups.to_string()).unwrap();
+    _server.restart();
+    b.wait("username directory online");
+    b.wait("you were removed from group duo");
+    b.send("/group members duo");
+    b.wait("unknown group");
+    ask_until(&mut b, "/group members trio", "btest2 (you) [online]");
+}
+
+/// Every offer that is answered costs the other side sockets, for up to 45 seconds.
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON"]
+fn one_member_cannot_begin_any_number_of_connections() {
+    use serde_json::json;
+    use wire_core::directory::{Directory, ServerPacket};
+    use wire_core::identity::Identity;
+    use wire_core::store::DataDir;
+    use wire_p2p::link;
+
+    let server = Server::start();
+    let (home_a, home_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut b = Client::start(Program::Rust, "btest2", home_b.path(), &server);
+    b.sign_up();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut a = runtime.block_on(async {
+        let me = Identity::from_keys("atest1", [1; 32], [2; 32]);
+        let mut a = Directory::login(&DataDir::new(home_a.path()), HOST, server.port(), &me).await.unwrap();
+        a.writer.send(&json!({"type": "group_create", "name": "duo", "members": ["btest2"]})).await.unwrap();
+        a
+    });
+    b.wait("invited you to group duo");
+    b.send("/group accept duo");
+    ask_until(&mut b, "/group members duo", "btest2 (you) [online]");
+    let answers = runtime.block_on(async {
+        let mut offers = Vec::new();
+        for n in 0..20 {
+            let (offer, sdp) = link::offer(&Default::default()).await.unwrap();
+            offers.push(offer);
+            let signal =
+                json!({"type": "p2p_signal", "to": "btest2", "id": format!("{n:032x}"), "kind": "offer", "sdp": sdp});
+            a.writer.send(&signal).await.unwrap();
+        }
+        let mut answers = 0;
+        let _ = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if let ServerPacket::P2pSignal { kind, .. } = a.reader.next().await.unwrap() {
+                    answers += usize::from(kind == "answer");
+                }
+            }
+        })
+        .await;
+        answers
+    });
+    assert!((1..=4).contains(&answers), "{answers}");
+}
