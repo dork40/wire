@@ -12,6 +12,7 @@ use std::ptr;
 use ffmpeg_sys_next as ff;
 
 pub use crate::clock::now_us;
+use crate::software::Yuv;
 pub use crate::video::{Encoded, Result, Settings};
 
 /// Pictures carry no useful time; the transport has its own clock.
@@ -492,7 +493,7 @@ impl Drop for Encoder {
     }
 }
 
-/// Hardware H.264 decoder. Pictures stay on the GPU.
+/// Decodes H.264 on the GPU, or the pictures of a camera. GPU pictures stay there.
 pub struct Decoder {
     codec: *mut ff::AVCodecContext,
     packet: *mut ff::AVPacket,
@@ -563,10 +564,9 @@ impl Exported {
     }
 }
 
-/// The webcam: compressed JPEG from USB, decoded by the GPU.
-pub struct Camera {
+/// An open webcam. Dropping the value switches it off.
+pub struct CameraInput {
     input: *mut ff::AVFormatContext,
-    decoder: *mut ff::AVCodecContext,
     packet: *mut ff::AVPacket,
 }
 
@@ -585,60 +585,137 @@ unsafe extern "C" fn only_vaapi(_: *mut ff::AVCodecContext, formats: *const ff::
     ff::AVPixelFormat::AV_PIX_FMT_NONE
 }
 
-impl Camera {
-    /// Switches the camera on. Dropping the value switches it off.
-    pub fn open(gpu: &Gpu, device: &str, size: &str, fps: u32) -> Result<Camera> {
-        let mut camera = Camera { input: ptr::null_mut(), decoder: ptr::null_mut(), packet: ptr::null_mut() };
-        // SAFETY: as in Encoder::new.
+impl CameraInput {
+    /// Switches the camera on. `format` is a pixel format in FFmpeg's words, `None` takes what the camera offers
+    /// first. The driver may choose another size than the wanted one.
+    pub fn open(device: &str, format: Option<&str>, (width, height): (u32, u32), fps: u32) -> Result<CameraInput> {
+        let device = CString::new(device).map_err(|_| "no such camera")?;
+        let mut camera = CameraInput { input: ptr::null_mut(), packet: ptr::null_mut() };
+        // SAFETY: each object is checked before use, and an early return frees what exists already.
+        // avformat_open_input frees the context and sets the pointer to null when it fails.
         unsafe {
+            ff::av_log_set_level(ff::AV_LOG_ERROR);
             ff::avdevice_register_all();
-            let format = ff::av_find_input_format(c("video4linux2").as_ptr());
-            let mut options = ptr::null_mut();
-            for (key, value) in [("input_format", "mjpeg"), ("video_size", size), ("framerate", &fps.to_string())] {
-                ff::av_dict_set(&mut options, c(key).as_ptr(), c(value).as_ptr(), 0);
-            }
-            let code = ff::avformat_open_input(&mut camera.input, c(device).as_ptr(), format, &mut options);
-            ff::av_dict_free(&mut options);
-            check("open camera", code)?;
-            let codec = ff::avcodec_find_decoder(ff::AVCodecID::AV_CODEC_ID_MJPEG);
-            camera.decoder = ff::avcodec_alloc_context3(codec);
             camera.packet = ff::av_packet_alloc();
-            if camera.decoder.is_null() || camera.packet.is_null() {
+            camera.input = ff::avformat_alloc_context();
+            if camera.packet.is_null() || camera.input.is_null() {
                 return Err("out of memory".into());
             }
-            let stream = *(*camera.input).streams;
-            check("camera format", ff::avcodec_parameters_to_context(camera.decoder, (*stream).codecpar))?;
-            (*camera.decoder).hw_device_ctx = gpu.0.share();
-            (*camera.decoder).get_format = Some(only_vaapi);
-            check("start decoder", ff::avcodec_open2(camera.decoder, codec, ptr::null_mut()))?;
+            // Reading must never hang: a stuck camera could not be switched off then.
+            (*camera.input).flags |= ff::AVFMT_FLAG_NONBLOCK;
+            let mut options = ptr::null_mut();
+            let (size, fps) = (format!("{width}x{height}"), fps.to_string());
+            let wanted = [("input_format", format), ("video_size", Some(&*size)), ("framerate", Some(&*fps))];
+            for (key, value) in wanted {
+                if let Some(value) = value {
+                    ff::av_dict_set(&mut options, c(key).as_ptr(), c(value).as_ptr(), 0);
+                }
+            }
+            let kind = ff::av_find_input_format(c("video4linux2").as_ptr());
+            let code = ff::avformat_open_input(&mut camera.input, device.as_ptr(), kind, &mut options);
+            ff::av_dict_free(&mut options);
+            check("camera", code)?;
+            if (*camera.input).nb_streams == 0 {
+                return Err("the camera sends no pictures".into());
+            }
         }
         Ok(camera)
     }
 
-    /// Waits for the next picture. Also returns when the driver captured it, in CLOCK_MONOTONIC
-    /// microseconds (0 if the driver uses another clock).
-    pub fn picture(&mut self) -> Result<(Frame, i64)> {
-        // SAFETY: pointers were checked in `open`.
+    /// The next picture as the camera sent it, and when, in the driver's clock. `None` when there is none yet.
+    pub fn read(&mut self) -> Result<Option<(Vec<u8>, i64)>> {
+        // SAFETY: pointers were checked in `open`; the bytes are copied before the packet is reused.
         unsafe {
-            check("camera", ff::av_read_frame(self.input, self.packet))?;
-            let taken = (*self.packet).pts;
-            let code = ff::avcodec_send_packet(self.decoder, self.packet);
+            let code = ff::av_read_frame(self.input, self.packet);
+            if code == ff::AVERROR(libc::EAGAIN) {
+                return Ok(None);
+            }
+            check("camera", code)?;
+            let (data, size) = ((*self.packet).data, (*self.packet).size);
+            let bytes = if data.is_null() { &[][..] } else { std::slice::from_raw_parts(data, size as usize) };
+            let picture = (bytes.to_vec(), (*self.packet).pts);
             ff::av_packet_unref(self.packet);
-            check("decode", code)?;
-            let frame = Frame::new()?;
-            check("decode", ff::avcodec_receive_frame(self.decoder, frame.0))?;
-            Ok((frame, taken))
+            Ok(Some(picture))
+        }
+    }
+
+    /// Decodes this camera's pictures on the GPU, or on the CPU without one.
+    pub fn decoder(&self, gpu: Option<&Gpu>) -> Result<Decoder> {
+        let mut decoder = Decoder { codec: ptr::null_mut(), packet: ptr::null_mut() };
+        // SAFETY: as in Encoder::new; `open` made sure that there is a stream.
+        unsafe {
+            let parameters = (**(*self.input).streams).codecpar;
+            let codec = ff::avcodec_find_decoder((*parameters).codec_id);
+            if codec.is_null() {
+                return Err("unknown camera format".into());
+            }
+            decoder.codec = ff::avcodec_alloc_context3(codec);
+            decoder.packet = ff::av_packet_alloc();
+            if decoder.codec.is_null() || decoder.packet.is_null() {
+                return Err("out of memory".into());
+            }
+            check("camera format", ff::avcodec_parameters_to_context(decoder.codec, parameters))?;
+            if let Some(gpu) = gpu {
+                (*decoder.codec).hw_device_ctx = gpu.0.share();
+                (*decoder.codec).get_format = Some(only_vaapi);
+            }
+            (*decoder.codec).thread_count = 1;
+            check("start decoder", ff::avcodec_open2(decoder.codec, codec, ptr::null_mut()))?;
+        }
+        Ok(decoder)
+    }
+}
+
+impl Drop for CameraInput {
+    fn drop(&mut self) {
+        // SAFETY: we own both. Closing the input closes /dev/videoN.
+        unsafe {
+            ff::av_packet_free(&mut self.packet);
+            ff::avformat_close_input(&mut self.input);
         }
     }
 }
 
-impl Drop for Camera {
-    fn drop(&mut self) {
-        // SAFETY: we own all three. Closing the input closes /dev/videoN.
+impl Frame {
+    /// A picture the CPU has decoded, in one of the formats webcams use.
+    pub fn yuv(&self) -> Result<Yuv<'_>> {
+        use ff::AVPixelFormat as Format;
+        // SAFETY: we own the frame. For these formats FFmpeg guarantees `linesize` bytes for every row of
+        // every plane, and the slices borrow the frame. Negative line sizes (pictures upside down) are refused.
         unsafe {
-            ff::av_packet_free(&mut self.packet);
-            ff::avcodec_free_context(&mut self.decoder);
-            ff::avformat_close_input(&mut self.input);
+            let frame = &*self.0;
+            let is = |format: Format| frame.format == format as i32;
+            let (packed, right, down) = if is(Format::AV_PIX_FMT_YUYV422) {
+                (true, 2, 1)
+            } else if is(Format::AV_PIX_FMT_YUVJ422P) || is(Format::AV_PIX_FMT_YUV422P) {
+                (false, 2, 1)
+            } else if is(Format::AV_PIX_FMT_YUVJ420P) || is(Format::AV_PIX_FMT_YUV420P) {
+                (false, 2, 2)
+            } else if is(Format::AV_PIX_FMT_YUVJ444P) || is(Format::AV_PIX_FMT_YUV444P) {
+                (false, 1, 1)
+            } else {
+                return Err("unknown camera format".into());
+            };
+            let (width, height) = (frame.width as usize, frame.height as usize);
+            let plane = |index: usize, rows: usize, least: usize| {
+                let stride = usize::try_from(frame.linesize[index]).unwrap_or(0);
+                if frame.data[index].is_null() || stride < least {
+                    return Err("unexpected picture layout");
+                }
+                Ok((std::slice::from_raw_parts(frame.data[index], stride * rows), stride))
+            };
+            let planes = if packed {
+                let only = plane(0, height, width.div_ceil(2) * 4)?;
+                [only, only, only]
+            } else {
+                let (rows, least) = (height.div_ceil(down), width.div_ceil(right));
+                [plane(0, height, width)?, plane(1, rows, least)?, plane(2, rows, least)?]
+            };
+            let full = frame.color_range == ff::AVColorRange::AVCOL_RANGE_JPEG
+                || is(Format::AV_PIX_FMT_YUVJ422P)
+                || is(Format::AV_PIX_FMT_YUVJ420P)
+                || is(Format::AV_PIX_FMT_YUVJ444P);
+            Ok(Yuv { width, height, planes, packed, right, down, full })
         }
     }
 }

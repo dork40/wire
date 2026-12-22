@@ -166,3 +166,45 @@ async fn nothing_is_captured_before_the_viewer_is_connected() {
     drop(sender);
     assert!(asked.elapsed() < Duration::from_millis(200));
 }
+
+/// One picture, then nothing moves.
+struct Still(MadeUp, bool);
+
+impl Source for Still {
+    fn next(&mut self, limit: Duration) -> Result<Option<Encoded>> {
+        if std::mem::replace(&mut self.1, true) {
+            std::thread::sleep(limit);
+            return Ok(None);
+        }
+        self.0.next(limit)
+    }
+    fn want_keyframe(&mut self) {
+        self.0.want_keyframe();
+        self.1 = false;
+    }
+    fn change(&mut self, settings: Settings) -> Result<()> {
+        self.0.change(settings)
+    }
+    fn settings(&self) -> Settings {
+        self.0.settings()
+    }
+    fn software(&self) -> bool {
+        true
+    }
+    fn cost(&self) -> Duration {
+        self.0.cost()
+    }
+    fn engine(&self) -> &'static str {
+        "still"
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_that_does_not_move_for_long_is_no_reason_to_end_the_share() {
+    let open: OpenSource = Box::new(|settings, _| Ok(Box::new(Still(MadeUp::open(SIZE, settings)?, false))));
+    let pair = pair(open, SMALL).await;
+    wait_for(&pair.watching, |event| matches!(event, Event::Started(_)));
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    let ended = |events: &mpsc::Receiver<Event>| events.try_iter().any(|event| matches!(event, Event::Ended(_)));
+    assert!(!ended(&pair.sending) && !ended(&pair.watching));
+}

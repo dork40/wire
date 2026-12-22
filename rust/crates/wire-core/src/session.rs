@@ -16,7 +16,10 @@ use crate::{Error, MAX_MESSAGE_CHARS, Result, valid_id};
 const MAX_CLOCK_SKEW: u64 = 120;
 const REPLAY_WINDOW: usize = 4096;
 /// Transport features this client really has. `voice-dc` follows with voice (phase 4).
-const CAPS: [&str; 1] = ["file-bin"];
+const CAPS: &[&str] = &["file-bin", CAMERA];
+/// This client knows `/camera`: it shows such an offer as a camera, next to a screen share. Older ones would call it a
+/// screen, so they are not asked.
+pub const CAMERA: &str = "camera";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hello {

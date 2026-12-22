@@ -2,7 +2,8 @@
 //! Run with `cargo test -- --include-ignored` and WIRE_TEST_PYTHON set (see scripts/vectors.py).
 mod common;
 
-use std::time::Duration;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use common::*;
 
@@ -34,7 +35,7 @@ fn share(from: &mut Client, to: &mut Client, options: &str) {
     to.send(&format!("/share accept {code}"));
 }
 
-fn rooms(programs: [Program; 2], work: impl FnOnce(&mut Client, &mut Client, &Server)) {
+fn rooms(programs: [Program; 2], work: impl FnOnce(&mut Client, &mut Client, &Path)) {
     let server = Server::start();
     let (home_a, home_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let mut a = Client::start(programs[0], "ashare1", home_a.path(), &server);
@@ -42,7 +43,7 @@ fn rooms(programs: [Program; 2], work: impl FnOnce(&mut Client, &mut Client, &Se
     a.sign_up();
     b.sign_up();
     open_room(&mut a, &mut b);
-    work(&mut a, &mut b, &server);
+    work(&mut a, &mut b, home_a.path());
 }
 
 #[test]
@@ -111,5 +112,124 @@ fn python_understands_our_signals() {
         code(b);
         a.send("/share stop");
         b.wait("screen share ended by the other person");
+    });
+}
+
+/// True while any program has the made-up camera open, as `fuser` would say of a real one.
+fn camera_on(home: &Path, number: u32) -> bool {
+    let device = home.join(format!("camera{number}"));
+    let programs = std::fs::read_dir("/proc").unwrap().flatten();
+    let mut files =
+        programs.filter_map(|program| std::fs::read_dir(program.path().join("fd")).ok()).flatten().flatten();
+    files.any(|file| std::fs::read_link(file.path()).is_ok_and(|target| target == device))
+}
+
+fn camera_goes_off(home: &Path, limit: Duration) {
+    let start = Instant::now();
+    while camera_on(home, 1) {
+        assert!(start.elapsed() < limit, "the camera is still on");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn offer_camera(from: &mut Client, to: &mut Client) -> String {
+    from.send("/camera on");
+    to.wait(&format!("{} wants to show you their camera", from.name));
+    to.wait("Type /camera accept ");
+    to.next_word()
+}
+
+fn start_camera(from: &mut Client, to: &mut Client) {
+    let code = offer_camera(from, to);
+    to.send(&format!("/camera accept {code}"));
+    from.wait("sees your camera");
+}
+
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON"]
+fn the_camera_is_on_only_between_accepting_and_switching_it_off() {
+    rooms([Program::Rust, Program::Rust], |a, b, home| {
+        assert!(!camera_on(home, 1), "off by default");
+        let code = offer_camera(a, b);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!camera_on(home, 1), "on before the other person has accepted");
+        b.send(&format!("/camera decline {code}"));
+        a.wait("camera declined by the other person");
+        start_camera(a, b);
+        assert!(camera_on(home, 1));
+        moving(b, "watching ashare1's camera");
+        a.send("/camera off");
+        a.wait("camera off");
+        assert!(!camera_on(home, 1), "still on after /camera off");
+        b.wait("camera ended by the other person");
+        // The other camera, and the viewer ends it.
+        a.send("/camera pick 2");
+        a.wait("Test camera 2");
+        start_camera(a, b);
+        assert!(camera_on(home, 2) && !camera_on(home, 1));
+        b.send("/camera leave");
+        a.wait("camera ended by the other person");
+        assert!(!camera_on(home, 2));
+        a.send("/camera on 3");
+        a.wait("no camera with that number");
+    });
+}
+
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON"]
+fn camera_and_screen_run_next_to_each_other() {
+    rooms([Program::Rust, Program::Rust], |a, b, home| {
+        start_camera(a, b);
+        share(a, b, "--res 720p --fps 30");
+        moving(b, "watching ashare1:");
+        moving(b, "watching ashare1's camera:");
+        a.send("/share stop");
+        a.wait("screen share stopped");
+        b.wait("screen share ended by the other person");
+        moving(b, "watching ashare1's camera:");
+        share(a, b, "--res 720p --fps 30");
+        moving(b, "watching ashare1:");
+        a.send("/camera off");
+        a.wait("camera off");
+        assert!(!camera_on(home, 1));
+        b.wait("camera ended by the other person");
+        moving(b, "watching ashare1:");
+    });
+}
+
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON"]
+fn the_camera_goes_off_when_the_room_closes_the_program_ends_or_anyone_crashes() {
+    rooms([Program::Rust, Program::Rust], |a, b, home| {
+        start_camera(a, b);
+        a.send("/exit");
+        a.wait("camera off");
+        assert!(!camera_on(home, 1));
+        b.wait("ashare1 disconnected");
+        open_room(a, b);
+        start_camera(a, b);
+        assert!(camera_on(home, 1));
+        b.crash();
+        camera_goes_off(home, Duration::from_secs(12));
+    });
+    rooms([Program::Rust, Program::Rust], |a, b, home| {
+        start_camera(a, b);
+        a.crash();
+        camera_goes_off(home, Duration::from_secs(1));
+    });
+    rooms([Program::Rust, Program::Rust], |a, b, home| {
+        start_camera(a, b);
+        a.send("/quit");
+        camera_goes_off(home, Duration::from_secs(5));
+    });
+}
+
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON"]
+fn older_clients_are_not_asked_for_the_camera() {
+    rooms([Program::Rust, Program::Python], |a, _, home| {
+        a.send("/camera on");
+        a.wait("bshare2's version of Wire does not support the camera");
+        assert!(!camera_on(home, 1));
     });
 }

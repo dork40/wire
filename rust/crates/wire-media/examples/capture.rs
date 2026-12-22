@@ -2,12 +2,15 @@
 //! capture monitor <name> <fps> <seconds>
 //! capture window <part of the title> <fps> <seconds>
 //! capture camera <device> <seconds>          switches the webcam on for that time
+//!   COLOURS=1 also decodes and prints the average colour. Costs CPU.
 //!
 //! Prints frame rate, CPU use and latency. Encoded frames are counted and thrown away.
 use std::time::Duration;
 
-use wire_media::linux::gpu::{Camera, Decoder, Encoded, Encoder, Gpu, Result, Settings, cpu_us, now_us, render_node};
+use wire_media::desktop::open_camera;
+use wire_media::linux::gpu::{Decoder, Encoded, Encoder, Gpu, Result, Settings, cpu_us, now_us, render_node};
 use wire_media::linux::screen::{Screen, Wanted};
+use wire_media::software::SoftDecoder;
 use wire_media::stamp;
 
 const BITRATE: u32 = 20_000_000;
@@ -149,22 +152,31 @@ fn camera(device: &str, seconds: u32) -> Result<()> {
     if seconds > 10 {
         return Err("at most 10 seconds".into());
     }
-    let gpu = Gpu::open("/dev/dri/renderD128")?;
     let opened = now_us();
-    let mut camera = Camera::open(&gpu, device, "1280x720", 30)?;
-    let (first, _) = camera.picture()?;
-    println!("camera on after {} ms", (now_us() - opened) / 1000);
-    let settings = Settings { width: 1280, height: 720, fps: 30, bitrate: 4_000_000, high_profile: true };
-    let mut encoder = Encoder::for_pictures(&first, &settings)?;
-    drop(first);
-    let (started, cpu) = (now_us(), cpu_us());
-    let mut report = Report::default();
-    while now_us() - started < i64::from(seconds) * 1_000_000 {
-        let (picture, taken) = camera.picture()?;
+    let settings = Settings { width: 1280, height: 720, fps: 30, bitrate: 2_500_000, high_profile: true };
+    let mut camera = open_camera(device, settings, false)?;
+    let mut decoder = SoftDecoder::new()?;
+    let (mut report, mut colours) = (Report::default(), [0; 3]);
+    let (mut started, mut cpu) = (0, 0);
+    while started == 0 || now_us() - started < i64::from(seconds) * 1_000_000 {
         let encode_started = now_us();
-        report.add(taken, encode_started, &encoder.encode_picture(&picture, false, taken)?);
+        let Some(picture) = camera.next(Duration::from_millis(100))? else { continue };
+        if started == 0 {
+            println!("first picture after {} ms, by the {}", (now_us() - opened) / 1000, camera.engine());
+            (started, cpu) = (now_us(), cpu_us());
+        }
+        report.add(picture.taken, encode_started, &picture);
+        // The average colour, to compare the GPU with the CPU. The picture itself is thrown away.
+        if std::env::var_os("COLOURS").is_some()
+            && let Some(decoded) = decoder.decode(&picture.data, None)?
+        {
+            let pixels = decoded.width * decoded.height;
+            colours = [0, 1, 2]
+                .map(|c| decoded.data.iter().skip(c).step_by(4).map(|v| usize::from(*v)).sum::<usize>() / pixels);
+        }
     }
     report.print("camera", started, cpu);
+    println!("average blue, green, red: {colours:?}, {:?}", camera.settings());
     drop(camera);
     println!("camera off");
     Ok(())

@@ -1,4 +1,5 @@
 //! Made-up moving pictures for tests and measurements, so nothing on the screen and no camera is needed.
+use std::fs::File;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -122,6 +123,8 @@ pub struct MadeUp {
     due: i64,
     keyframe: bool,
     cost: Duration,
+    /// Open for as long as the source, like the device of a camera.
+    _device: Option<File>,
 }
 
 impl MadeUp {
@@ -136,7 +139,14 @@ impl MadeUp {
             due: now_us(),
             keyframe: true,
             cost: Duration::ZERO,
+            _device: None,
         })
+    }
+
+    /// Stands in for a camera: keeps `device` open.
+    pub fn camera(device: &str, size: (u32, u32), settings: Settings) -> Result<MadeUp> {
+        let device = File::open(device).map_err(|error| error.to_string())?;
+        Ok(MadeUp { _device: Some(device), ..MadeUp::open(size, settings)? })
     }
 }
 

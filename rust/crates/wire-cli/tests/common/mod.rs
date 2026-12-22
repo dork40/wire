@@ -121,6 +121,9 @@ impl Client {
         std::fs::create_dir_all(&data).unwrap();
         let config = format!(r#"{{"mode": "private", "host": "{}", "port": {}}}"#, server.host, server.port);
         std::fs::write(data.join("server.json"), config).unwrap();
+        for camera in ["camera1", "camera2"] {
+            std::fs::write(home.join(camera), "").unwrap();
+        }
         // A new session has no terminal, so Python's getpass reads the password from stdin.
         let mut command = match network {
             Some(network) => {
@@ -144,7 +147,7 @@ impl Client {
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("PYTHONUNBUFFERED", "1")
             .env("TERM", "dumb")
-            .env("WIRE_TEST_MEDIA", "1") // made-up pictures, no windows
+            .env("WIRE_TEST_MEDIA", home.join("camera")) // made-up pictures, no windows
             .env_remove("WIRE_DIRECTORY_KEY")
             .env_remove("WIRE_TURN_URL")
             .env("WIRE_STUN", if network.is_some() { "stun.l.google.com:19302" } else { "" }) // the lab has its own
@@ -169,6 +172,15 @@ impl Client {
         }
         let input = process.stdin.take().unwrap();
         Client { name, process, input, output, seen: 0 }
+    }
+
+    /// The program ends without a chance to clean up.
+    pub fn crash(&mut self) {
+        // The process we know is `setsid`, waiting for the program.
+        let id = self.process.id();
+        let children = std::fs::read_to_string(format!("/proc/{id}/task/{id}/children")).unwrap();
+        let id = children.split_whitespace().next().map_or(id.to_string(), str::to_owned);
+        assert!(Command::new("kill").args(["-9", &id]).status().unwrap().success());
     }
 
     pub fn send(&mut self, line: &str) {

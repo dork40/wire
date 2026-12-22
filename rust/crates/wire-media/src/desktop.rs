@@ -18,6 +18,16 @@ pub enum Target {
     Window(String),
 }
 
+/// What is asked of a camera. It may send less.
+pub const CAMERA_SIZE: (u32, u32) = (1280, 720);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Camera {
+    /// The device.
+    pub id: String,
+    pub name: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Targets {
     pub monitors: Vec<String>,
@@ -32,6 +42,7 @@ pub fn software_only() -> bool {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
+    use crate::linux::camera::{self, CameraSource};
     use crate::linux::share::{ScreenSource, What, size_of};
     use crate::linux::{screen::Screen, viewer};
 
@@ -61,6 +72,16 @@ mod imp {
         Ok(Box::new(ScreenSource::open(&what(target), settings, software || software_only())?))
     }
 
+    /// The cameras of this computer. None is switched on for this.
+    pub fn cameras() -> Vec<Camera> {
+        camera::list()
+    }
+
+    /// Switches the camera on, until the source is dropped.
+    pub fn open_camera(id: &str, settings: Settings, software: bool) -> Result<Box<dyn Source>> {
+        Ok(Box::new(CameraSource::open(id, settings, software || software_only())?))
+    }
+
     pub fn open_viewer(title: &str, software: bool) -> Result<Box<dyn Viewer>> {
         viewer::open(title, software || software_only())
     }
@@ -86,9 +107,18 @@ mod imp {
         Err(MISSING.into())
     }
 
+    /// The cameras of this computer. None is switched on for this.
+    pub fn cameras() -> Vec<Camera> {
+        Vec::new()
+    }
+
+    pub fn open_camera(_: &str, _: Settings, _: bool) -> Result<Box<dyn Source>> {
+        Err("the camera is not available on this system yet".into())
+    }
+
     pub fn open_viewer(_: &str, _: bool) -> Result<Box<dyn Viewer>> {
         Err(MISSING.into())
     }
 }
 
-pub use imp::{open_source, open_viewer, size, targets};
+pub use imp::{cameras, open_camera, open_source, open_viewer, size, targets};

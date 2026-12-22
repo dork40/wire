@@ -17,6 +17,9 @@ use crate::rate::Rate;
 use crate::video::{Encoded, Result};
 
 const CONNECT_LIMIT: Duration = Duration::from_secs(40);
+/// A viewer that is there says something several times per second, or every few seconds while nothing moves. After
+/// this long without a word it has crashed, and a camera must not stay on. ICE alone takes half a minute.
+const SILENCE: Duration = Duration::from_secs(10);
 /// A lost path may come back (Wi-Fi roaming).
 const RECONNECT_GRACE: Duration = Duration::from_secs(10);
 /// Until a keyframe arrives it is asked for again after this and one and a half round trips. The request or
@@ -162,13 +165,21 @@ struct Driver {
     network: Network,
     connected: bool,
     give_up: Option<Instant>,
+    heard: Instant,
     /// str0m's time, at most a STEP ahead of the real one.
     clock: Instant,
 }
 
 impl Driver {
     fn new(rtc: Rtc, network: Network) -> Driver {
-        Driver { rtc, network, connected: false, give_up: Some(Instant::now() + CONNECT_LIMIT), clock: Instant::now() }
+        Driver {
+            rtc,
+            network,
+            connected: false,
+            give_up: Some(Instant::now() + CONNECT_LIMIT),
+            heard: Instant::now(),
+            clock: Instant::now(),
+        }
     }
 
     fn over(&self) -> bool {
@@ -190,6 +201,7 @@ impl Driver {
         let Ok(contents) = data.as_slice().try_into() else { return Ok(()) };
         let receive = Receive { proto: Protocol::Udp, source, destination: local, contents };
         let now = self.now();
+        self.heard = Instant::now();
         self.rtc.handle_input(Input::Receive(now, receive))
     }
 
@@ -258,7 +270,7 @@ impl Driver {
                     Ok(_) => {}
                 }
             };
-            if self.over() {
+            if self.over() || self.connected && self.heard.elapsed() > SILENCE {
                 return Ok(());
             }
             if self.drop_late(mid, LATE) {

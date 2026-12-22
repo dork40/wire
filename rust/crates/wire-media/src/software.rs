@@ -209,6 +209,46 @@ fn to_pixels(y: &[u8], u: &[u8], v: &[u8], line: &mut [u8]) {
     }
 }
 
+/// A picture from a camera: brightness and colour as BT.601, what webcams send.
+pub struct Yuv<'a> {
+    pub width: usize,
+    pub height: usize,
+    /// Brightness, blue, red, each with its bytes per row.
+    pub planes: [(&'a [u8], usize); 3],
+    /// All three in the first plane: brightness, blue, brightness, red.
+    pub packed: bool,
+    /// One colour value is for this many pixels to the right and down.
+    pub right: usize,
+    pub down: usize,
+    /// 0 to 255 instead of 16 to 235.
+    pub full: bool,
+}
+
+impl Yuv<'_> {
+    /// Four bytes per pixel without gaps, as `Pixels` wants them.
+    pub fn to_pixels(&self, pixels: &mut Vec<u8>) {
+        pixels.resize(self.width * self.height * 4, 0);
+        let (black, bright, [ub, ug, vg, vr]) =
+            if self.full { (0, 256, [454, 88, 183, 359]) } else { (16, 298, [516, 100, 208, 409]) };
+        let [(ys, y_stride), (us, u_stride), (vs, v_stride)] = self.planes;
+        for (row, line) in pixels.chunks_exact_mut(self.width * 4).enumerate() {
+            let y = &ys[row * y_stride..][..y_stride];
+            let u = &us[row / self.down * u_stride..][..u_stride];
+            let v = &vs[row / self.down * v_stride..][..v_stride];
+            for (x, pixel) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let [y, u, v] = if self.packed {
+                    [y[x * 2], u[x / 2 * 4 + 1], v[x / 2 * 4 + 3]]
+                } else {
+                    [y[x], u[x / self.right], v[x / self.right]]
+                };
+                let (y, u, v) = ((i32::from(y) - black) * bright + 128, i32::from(u) - 128, i32::from(v) - 128);
+                let clamp = |value: i32| (value >> 8).clamp(0, 255) as u8;
+                *pixel = [clamp(y + ub * u), clamp(y - ug * u - vg * v), clamp(y + vr * v), 0];
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,5 +303,27 @@ mod tests {
         let mut encoder = SoftEncoder::new(&settings(1280, 720)).unwrap();
         assert!(encoder.encode(pixels(&[0; 1000]), true, 0).is_err());
         assert!(SoftDecoder::new().unwrap().decode(&[0, 0, 0, 1, 0x65, 1, 2, 3], None).is_err());
+    }
+
+    #[test]
+    fn camera_pictures_have_the_right_colours_in_every_layout() {
+        // Red and grey, two pixels each: full range as in JPEG, and limited range in one plane.
+        let y = [76, 76, 128, 128].repeat(2);
+        let (u, v) = ([85, 128].repeat(2), [255, 128].repeat(2));
+        let planes = [(&y[..], 4), (&u[..], 2), (&v[..], 2)];
+        let yuv = |down| Yuv { width: 4, height: 2, planes, packed: false, right: 2, down, full: true };
+        let packed = [81, 90, 81, 240, 126, 128, 126, 128].repeat(2);
+        let one = (&packed[..], 8);
+        let packed = Yuv { width: 4, height: 2, planes: [one; 3], packed: true, right: 2, down: 1, full: false };
+        for picture in [yuv(1), yuv(2), packed] {
+            let mut pixels = Vec::new();
+            picture.to_pixels(&mut pixels);
+            assert_eq!(pixels.len(), 32);
+            for (index, pixel) in pixels.chunks(4).enumerate() {
+                let wanted = if index % 4 < 2 { [0, 0, 254] } else { [128, 128, 128] };
+                let near = pixel.iter().zip(wanted).all(|(a, b): (&u8, i32)| (i32::from(*a) - b).abs() <= 3);
+                assert!(near, "{pixel:?} instead of {wanted:?}");
+            }
+        }
     }
 }

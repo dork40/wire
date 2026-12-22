@@ -1,12 +1,12 @@
 //! `/share`: what the user typed, and the shares that are going on.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use wire_core::share::{ShareKind, ShareOffer, ShareSignal};
 use wire_core::{Error, Result, new_id, printable};
-use wire_media::desktop::{self, Target, Targets};
+use wire_media::desktop::{self, CAMERA_SIZE, Camera, Target, Targets};
 use wire_media::quality::Wish;
 use wire_media::session::{self, Event, Events, OpenSource, OpenViewer, Report, Running};
 use wire_media::synthetic::{Hidden, MadeUp, Seen};
@@ -20,11 +20,17 @@ const USAGE: &str = "use: /share [--window <n|title>] [--monitor <n|name>] [--qu
 const SIZES: [(u32, u32); 7] =
     [(640, 360), (854, 480), (1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)];
 const SPEEDS: [u32; 4] = [15, 24, 30, 60];
+const CAMERA_USAGE: &str = "use: /camera on [n] | off | list | pick <n> | accept|decline <code> | leave | stats";
+/// Enough for 720p30 of a face.
+const CAMERA_BITRATE: u32 = 2_500_000;
+/// Nobody shall be surprised by a camera that goes on because an old offer is accepted.
+const CAMERA_OFFER_LASTS: Duration = Duration::from_secs(90);
 /// The first characters of an id that people type.
 const CODE: usize = 6;
 const MOST_OFFERS: usize = 16;
 /// Titles of our own viewers, which are not offered for sharing.
 const VIEWER_TITLE: &str = "Wire screen share - ";
+const CAMERA_TITLE: &str = "Wire camera - ";
 
 fn invalid(text: impl Into<String>) -> Error {
     Error::Media(text.into())
@@ -129,10 +135,15 @@ fn window<'a>(value: &str, targets: &'a Targets) -> Result<&'a desktop::Window> 
 }
 
 fn shareable(targets: &Targets) -> Vec<&desktop::Window> {
-    targets.windows.iter().filter(|window| !window.title.starts_with(VIEWER_TITLE)).collect()
+    targets.windows.iter().filter(|window| !own(&window.title)).collect()
 }
 
-/// Made-up pictures and no windows, for automated tests.
+fn own(title: &str) -> bool {
+    title.starts_with(VIEWER_TITLE) || title.starts_with(CAMERA_TITLE)
+}
+
+/// Made-up pictures and no windows, for automated tests. The value is the beginning of the names of two files that
+/// stand in for cameras.
 fn made_up() -> bool {
     std::env::var_os("WIRE_TEST_MEDIA").is_some()
 }
@@ -147,18 +158,28 @@ fn targets() -> Result<Targets> {
     desktop::targets().map_err(Error::Media)
 }
 
+fn cameras() -> Vec<Camera> {
+    if let Ok(file) = std::env::var("WIRE_TEST_MEDIA") {
+        let camera = |n: &str| Camera { id: format!("{file}{n}"), name: format!("Test camera {n}") };
+        return vec![camera("1"), camera("2")];
+    }
+    desktop::cameras()
+}
+
 struct Ours {
     id: String,
     peer: String,
     kind: ShareKind,
     size: (u32, u32),
     wish: Wish,
+    offered: Instant,
     waiting: Option<(PendingShare, OpenSource)>,
     running: Option<Running>,
 }
 
 struct Watching {
     peer: String,
+    kind: ShareKind,
     running: Option<Running>,
 }
 
@@ -173,12 +194,14 @@ pub struct Shares {
     /// Offers nobody has answered yet, with who made them.
     offers: Vec<(String, ShareOffer)>,
     watching: HashMap<String, Watching>,
+    /// Which camera to use, by its device. Only for as long as the program runs.
+    camera: Option<String>,
 }
 
 impl Shares {
     pub fn new() -> (Shares, mpsc::UnboundedReceiver<News>) {
         let (news, receiver) = mpsc::unbounded_channel();
-        (Shares { news, ours: Vec::new(), offers: Vec::new(), watching: HashMap::new() }, receiver)
+        (Shares { news, ours: Vec::new(), offers: Vec::new(), watching: HashMap::new(), camera: None }, receiver)
     }
 
     fn events(&self, id: &str) -> Events {
@@ -192,14 +215,10 @@ impl Shares {
         match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
             ["windows"] => list(&targets()?),
             ["accept", code] => self.accept(client, code).await?,
-            ["decline", code] => {
-                let (peer, offer) = self.take_offer(code)?;
-                client.share_signal(&peer, &ShareSignal::Declined { id: offer.id }).await?;
-                println!("screen share declined");
-            }
-            ["stop" | "close"] => self.stop(client).await?,
-            ["leave"] => self.leave(client, None).await?,
-            ["leave", name] => self.leave(client, Some(name)).await?,
+            ["decline", code] => self.decline(client, code).await?,
+            ["stop" | "close"] => self.stop(client, false).await?,
+            ["leave"] => self.leave(client, None, false).await?,
+            ["leave", name] => self.leave(client, Some(name), false).await?,
             ["pause"] => self.pause(true)?,
             ["resume"] => self.pause(false)?,
             ["stats"] => self.stats(),
@@ -212,8 +231,84 @@ impl Shares {
         Ok(())
     }
 
+    /// Everything after `/camera`.
+    pub async fn camera(&mut self, client: &Client, room: Option<&str>, line: &str) -> Result<()> {
+        match words(line).iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["on"] => self.camera_on(client, room).await?,
+            ["on", number] => {
+                self.pick(number)?;
+                self.camera_on(client, room).await?;
+            }
+            ["off"] => self.stop(client, true).await?,
+            ["list"] | ["pick"] => {
+                let cameras = cameras();
+                if cameras.is_empty() {
+                    println!("no camera found");
+                }
+                for (number, camera) in cameras.iter().enumerate() {
+                    let picked = self.camera.as_ref().map_or(number == 0, |id| *id == camera.id);
+                    println!("{} {}. {}", if picked { "*" } else { " " }, number + 1, printable(&camera.name));
+                }
+            }
+            ["pick", number] => {
+                let name = self.pick(number)?;
+                println!("camera: {}", printable(&name));
+                if self.ours.iter().any(|ours| ours.kind == ShareKind::Camera) {
+                    println!("the running camera stays; /camera off and /camera on changes it");
+                }
+            }
+            ["accept", code] => self.accept(client, code).await?,
+            ["decline", code] => self.decline(client, code).await?,
+            ["leave"] => self.leave(client, None, true).await?,
+            ["stats"] => self.stats(),
+            _ => return Err(invalid(CAMERA_USAGE)),
+        }
+        Ok(())
+    }
+
+    fn pick(&mut self, number: &str) -> Result<String> {
+        let cameras = cameras();
+        let camera = number.parse().ok().and_then(|n: usize| cameras.get(n.wrapping_sub(1)));
+        let camera = camera.ok_or(Error::Invalid("no camera with that number; see /camera list"))?;
+        self.camera = Some(camera.id.clone());
+        Ok(camera.name.clone())
+    }
+
+    async fn camera_on(&mut self, client: &Client, room: Option<&str>) -> Result<()> {
+        let peer = room.ok_or(Error::Invalid("open a room with someone first"))?;
+        if self.ours.iter().any(|ours| ours.kind == ShareKind::Camera) {
+            return Err(Error::Invalid("your camera is already on or offered; /camera off ends that"));
+        }
+        let cameras = cameras();
+        let picked = self.camera.as_ref().and_then(|id| cameras.iter().find(|camera| camera.id == *id));
+        if self.camera.is_some() && picked.is_none() {
+            // Not silently another one.
+            return Err(Error::Invalid("the picked camera is gone; see /camera list"));
+        }
+        let id = picked.or(cameras.first()).ok_or(Error::Invalid("no camera found"))?.id.clone();
+        if !client.share_route(peer).await?.camera {
+            return Err(invalid(format!("{peer}'s version of Wire does not support the camera")));
+        }
+        let open: OpenSource = if made_up() {
+            Box::new(move |settings, _| Ok(Box::new(MadeUp::camera(&id, MADE_UP, settings)?)))
+        } else {
+            Box::new(move |settings, software| desktop::open_camera(&id, settings, software))
+        };
+        let wish = Wish { bitrate: Some(CAMERA_BITRATE), ..Wish::default() };
+        self.offer(client, peer, ShareKind::Camera, CAMERA_SIZE, wish, open).await?;
+        println!("camera offered to {peer}; it goes on when they accept");
+        Ok(())
+    }
+
+    async fn decline(&mut self, client: &Client, code: &str) -> Result<()> {
+        let (peer, offer) = self.take_offer(code)?;
+        client.share_signal(&peer, &ShareSignal::Declined { id: offer.id }).await?;
+        println!("{} declined", title(offer.kind));
+        Ok(())
+    }
+
     async fn start(&mut self, client: &Client, peer: &str, words: &[String]) -> Result<()> {
-        if !self.ours.is_empty() {
+        if self.ours.iter().any(|ours| ours.kind != ShareKind::Camera) {
             return Err(Error::Invalid("you are already sharing; /share stop ends that"));
         }
         let targets = targets()?;
@@ -248,11 +343,12 @@ impl Shares {
         let (pending, sdp) = transport::offer(&route.servers, bitrate).await.map_err(Error::Media)?;
         let id = new_id()?;
         let announced = wish.size.map_or(size, |limit| fit(size, limit));
-        let fps = wish.fps.unwrap_or(60);
+        let fps = wish.fps.unwrap_or(if kind == ShareKind::Camera { 30 } else { 60 });
         let offer = ShareOffer { id: id.clone(), sdp, kind, size: announced, fps, bitrate };
         client.share_signal(peer, &ShareSignal::Offer(offer)).await?;
         let waiting = Some((pending, open));
-        self.ours.push(Ours { id, peer: peer.to_owned(), kind, size, wish, waiting, running: None });
+        let offered = Instant::now();
+        self.ours.push(Ours { id, peer: peer.to_owned(), kind, size, wish, offered, waiting, running: None });
         Ok(())
     }
 
@@ -268,53 +364,59 @@ impl Shares {
     async fn accept(&mut self, client: &Client, code: &str) -> Result<()> {
         let (peer, offer) = self.take_offer(code)?;
         let route = client.share_route(&peer).await?;
-        println!("opening encrypted screen-share viewer...");
+        println!("opening encrypted {} viewer...", title(offer.kind));
         let (link, sdp) = transport::answer(&offer.sdp, &route.servers).await.map_err(Error::Media)?;
         client.share_signal(&peer, &ShareSignal::Answer { id: offer.id.clone(), sdp }).await?;
-        let title = format!("{VIEWER_TITLE}{peer}");
+        let camera = offer.kind == ShareKind::Camera;
+        let title = format!("{}{peer}", if camera { CAMERA_TITLE } else { VIEWER_TITLE });
         let open: OpenViewer = if made_up() {
             Box::new(|_| Ok(Box::new(Hidden::open(Arc::new(Mutex::new(Seen::default())))?)))
         } else {
             Box::new(move |software| desktop::open_viewer(&title, software))
         };
         let running = session::watch(link, open, self.events(&offer.id));
-        self.watching.insert(offer.id, Watching { peer, running: Some(running) });
+        self.watching.insert(offer.id, Watching { peer, kind: offer.kind, running: Some(running) });
         Ok(())
     }
 
-    /// Ends only what this side shares.
-    async fn stop(&mut self, client: &Client) -> Result<()> {
-        if self.ours.is_empty() {
-            println!("you are not sharing");
+    /// Ends only what this side shares: the camera, or the screen.
+    async fn stop(&mut self, client: &Client, camera: bool) -> Result<()> {
+        let ours: Vec<Ours> = self.ours.extract_if(.., |ours| (ours.kind == ShareKind::Camera) == camera).collect();
+        if ours.is_empty() {
+            println!("{}", if camera { "your camera is off" } else { "you are not sharing" });
             return Ok(());
         }
-        for Ours { id, peer, running, .. } in std::mem::take(&mut self.ours) {
+        for Ours { id, peer, running, .. } in ours {
             finish(running).await;
             // The room may be closed already.
             let _ = client.share_signal(&peer, &ShareSignal::Stopped { id }).await;
         }
-        println!("screen share stopped");
+        println!("{}", if camera { "camera off" } else { "screen share stopped" });
         Ok(())
     }
 
     /// Stops watching. The other person's share ends, ours goes on.
-    async fn leave(&mut self, client: &Client, name: Option<&str>) -> Result<()> {
-        let fits = |watching: &Watching| name.is_none_or(|name| watching.peer.eq_ignore_ascii_case(name));
+    async fn leave(&mut self, client: &Client, name: Option<&str>, camera: bool) -> Result<()> {
+        let fits = |watching: &Watching| {
+            (watching.kind == ShareKind::Camera) == camera
+                && name.is_none_or(|name| watching.peer.eq_ignore_ascii_case(name))
+        };
         let ids: Vec<String> = self.watching.iter().filter(|(_, w)| fits(w)).map(|(id, _)| id.clone()).collect();
         if ids.is_empty() {
             return Err(Error::Invalid("you are not watching a share"));
         }
         for id in ids {
-            let Some(Watching { peer, running }) = self.watching.remove(&id) else { continue };
+            let Some(Watching { peer, running, .. }) = self.watching.remove(&id) else { continue };
             finish(running).await;
             let _ = client.share_signal(&peer, &ShareSignal::Stopped { id }).await;
-            println!("no longer watching {peer}");
+            println!("no longer watching {peer}{}", if camera { "'s camera" } else { "" });
         }
         Ok(())
     }
 
     fn pause(&self, paused: bool) -> Result<()> {
-        let mut running = self.ours.iter().filter_map(|ours| ours.running.as_ref()).peekable();
+        let screens = self.ours.iter().filter(|ours| ours.kind != ShareKind::Camera);
+        let mut running = screens.filter_map(|ours| ours.running.as_ref()).peekable();
         if running.peek().is_none() {
             return Err(Error::Invalid("you are not sharing"));
         }
@@ -328,25 +430,31 @@ impl Shares {
             println!("no active screen share");
         }
         for ours in &self.ours {
+            let doing = if ours.kind == ShareKind::Camera { "camera for" } else { "sharing with" };
             match &ours.running {
-                Some(running) => println!("sharing with {}: {}", ours.peer, describe(&running.report(), "sent")),
-                None => println!("sharing with {}: waiting for them to accept", ours.peer),
+                Some(running) => println!("{doing} {}: {}", ours.peer, describe(&running.report(), "sent")),
+                None => println!("{doing} {}: waiting for them to accept", ours.peer),
             }
         }
         for watching in self.watching.values() {
             if let Some(running) = &watching.running {
-                println!("watching {}: {}", watching.peer, describe(&running.report(), "shown"));
+                let whose = if watching.kind == ShareKind::Camera { "'s camera" } else { "" };
+                println!("watching {}{whose}: {}", watching.peer, describe(&running.report(), "shown"));
             }
         }
     }
 
     /// Something the other person's client said about a share.
-    pub async fn signal(&mut self, peer: &str, signal: ShareSignal) {
+    pub async fn signal(&mut self, client: &Client, peer: &str, signal: ShareSignal) {
         match signal {
             ShareSignal::Offer(offer) => {
                 let (code, (width, height)) = (&offer.id[..CODE], offer.size);
-                println!("{peer} wants to share their screen ({width}x{height}).");
-                println!("Type /share accept {code} or /share decline {code}");
+                let (doing, command) = match offer.kind {
+                    ShareKind::Camera => ("show you their camera", "camera"),
+                    _ => ("share their screen", "share"),
+                };
+                println!("{peer} wants to {doing} ({width}x{height}).");
+                println!("Type /{command} accept {code} or /{command} decline {code}");
                 self.offers.push((peer.to_owned(), offer));
                 // Nobody can pile them up.
                 if self.offers.len() > MOST_OFFERS {
@@ -359,10 +467,16 @@ impl Shares {
                     return;
                 };
                 let Some((pending, open)) = ours.waiting.take() else { return };
+                if ours.kind == ShareKind::Camera && ours.offered.elapsed() > CAMERA_OFFER_LASTS {
+                    println!("{peer} accepted your camera after a long time, so it stays off; /camera on asks again");
+                    self.ours.retain(|ours| ours.id != id);
+                    let _ = client.share_signal(peer, &ShareSignal::Stopped { id }).await;
+                    return;
+                }
                 match pending.accept(&sdp) {
                     Ok(link) => ours.running = Some(session::send(link, open, ours.wish, ours.size, events)),
                     Err(problem) => {
-                        println!("screen share failed: {problem}");
+                        println!("{} failed: {problem}", title(ours.kind));
                         self.ours.retain(|ours| ours.id != id);
                     }
                 }
@@ -370,22 +484,25 @@ impl Shares {
             ShareSignal::Declined { id } => {
                 if let Some(ours) = self.take_ours(&id, peer) {
                     finish(ours.running).await;
-                    println!("screen share declined by the other person");
+                    println!("{} declined by the other person", title(ours.kind));
                 }
             }
             ShareSignal::Stopped { id } => {
-                let offers = self.offers.len();
-                self.offers.retain(|(from, offer)| offer.id != id || !same(from, peer));
-                let running = match self.take_ours(&id, peer) {
-                    Some(ours) => ours.running,
+                let offer = self.offers.iter().position(|(from, offer)| offer.id == id && same(from, peer));
+                let offer = offer.map(|index| self.offers.remove(index).1);
+                let (kind, running) = match self.take_ours(&id, peer) {
+                    Some(ours) => (ours.kind, ours.running),
                     None if self.watching.get(&id).is_some_and(|watching| same(&watching.peer, peer)) => {
-                        self.watching.remove(&id).and_then(|watching| watching.running)
+                        let Some(watching) = self.watching.remove(&id) else { return };
+                        (watching.kind, watching.running)
                     }
-                    None if self.offers.len() < offers => None,
-                    None => return,
+                    None => match offer {
+                        Some(offer) => (offer.kind, None),
+                        None => return,
+                    },
                 };
                 finish(running).await;
-                println!("screen share ended by the other person");
+                println!("{} ended by the other person", title(kind));
             }
         }
     }
@@ -401,7 +518,7 @@ impl Shares {
         let gone: Vec<Ours> = self.ours.extract_if(.., |ours| same(&ours.peer, peer)).collect();
         for ours in gone {
             finish(ours.running).await;
-            println!("screen share stopped");
+            println!("{}", if ours.kind == ShareKind::Camera { "camera off" } else { "screen share stopped" });
         }
         let gone: Vec<Watching> =
             self.watching.extract_if(|_, watching| same(&watching.peer, peer)).map(|(_, watching)| watching).collect();
@@ -414,23 +531,25 @@ impl Shares {
         match event {
             Event::Started(engine) => {
                 if let Some(ours) = self.ours.iter().find(|ours| ours.id == id) {
-                    println!("screen share: {} sees your {} ({engine})", ours.peer, what(ours.kind));
+                    println!("{}: {} sees your {} ({engine})", title(ours.kind), ours.peer, what(ours.kind));
                 } else if let Some(watching) = self.watching.get(&id) {
-                    println!("screen share: showing {}'s screen ({engine})", watching.peer);
+                    let what = if watching.kind == ShareKind::Camera { "camera" } else { "screen" };
+                    println!("{}: showing {}'s {what} ({engine})", title(watching.kind), watching.peer);
                 }
             }
             Event::Changed(settings) => {
-                println!("screen share: now {}x{} at {} fps", settings.width, settings.height, settings.fps);
+                let kind = self.ours.iter().find(|ours| ours.id == id).map_or(ShareKind::Screen, |ours| ours.kind);
+                println!("{}: now {}x{} at {} fps", title(kind), settings.width, settings.height, settings.fps);
             }
             Event::Ended(reason) => {
                 let ours = self.ours.iter().position(|ours| ours.id == id).map(|index| self.ours.remove(index));
-                let peer = match (ours, self.watching.remove(&id)) {
-                    (Some(ours), _) => ours.peer,
-                    (None, Some(watching)) => watching.peer,
+                let (peer, kind) = match (ours, self.watching.remove(&id)) {
+                    (Some(ours), _) => (ours.peer, ours.kind),
+                    (None, Some(watching)) => (watching.peer, watching.kind),
                     (None, None) => return, // Already ended by a command or by the other side's message.
                 };
                 let _ = client.share_signal(&peer, &ShareSignal::Stopped { id }).await;
-                println!("screen share ended{}", reason.map(|reason| format!(": {reason}")).unwrap_or_default());
+                println!("{} ended{}", title(kind), reason.map(|reason| format!(": {reason}")).unwrap_or_default());
             }
         }
     }
@@ -452,6 +571,10 @@ fn what(kind: ShareKind) -> &'static str {
         ShareKind::Window => "window",
         ShareKind::Camera => "camera",
     }
+}
+
+fn title(kind: ShareKind) -> &'static str {
+    if kind == ShareKind::Camera { "camera" } else { "screen share" }
 }
 
 fn list(targets: &Targets) {

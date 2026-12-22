@@ -240,3 +240,20 @@ that is what the measured steps in `quality.rs` are for, and it was not tried on
 - The colours assume BT.709. The Python client does not say what it sends, so its colours may be slightly off here.
 - Capture still needs a compositor with `ext-image-copy-capture` (Hyprland, Sway, other wlroots). **Older computers often run
   GNOME, KDE or X11; those need the portal with PipeWire or X11 capture, which is not written.** Watching needs Wayland.
+
+## 10. Camera (2026-12-21)
+
+- A camera is an ordinary share offer with `"source": "camera"` on a connection of its own, so it runs next to a screen share and
+  each ends without the other. Same encoder, transport and viewer. 720p30, at most 2.5 Mbit/s.
+- **Capability `camera`** in the hello. Released clients have never heard of it and would show a camera as a screen, so they are not
+  asked; the user reads that the other version does not support it.
+- **Off unless asked for.** Only `/camera on` offers it. The device is opened after the other person has accepted and the connection
+  stands. An offer accepted after more than 90 s does not switch it on. A picked camera that is gone is not replaced by another one.
+- **Released** on `/camera off`, when the viewer leaves, the room closes, the program quits or is killed, and 10 s after the other
+  side fell silent. A test found that the last case took more than 20 s with ICE's own timeout. Reading never blocks, so a stuck camera
+  cannot keep the device open either.
+- V4L2 through FFmpeg (already needed), JPEG first, any other format on the CPU. GPU decoding with a fallback to the CPU.
+
+Measured with the laptop's webcam, next to a 1080p60 window share at 58 fps shown: 10 pictures per second, longest gap 109 ms, 0.8 Mbit/s.
+The camera itself only delivered 10 per second; the picture was almost black, and webcams expose longer in the dark. **30 fps and
+the colours of a real picture are therefore not checked.** The colour conversion has a test with made-up values.

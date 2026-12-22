@@ -14,7 +14,7 @@ use wire_core::directory::{
 use wire_core::frame::{Decoder, Frame, encode_json};
 use wire_core::identity::{Account, Unlocked};
 use wire_core::room::{Received, Room, RoomEvent};
-use wire_core::session::{Handshake, Hello, Session};
+use wire_core::session::{CAMERA, Handshake, Hello, Session};
 use wire_core::share::ShareSignal;
 use wire_core::store::{DataDir, History, Record};
 use wire_core::{Error, MAX_MESSAGE_CHARS, Result, new_id};
@@ -706,7 +706,7 @@ impl State {
             Ok(history) => history,
             Err(error) => return self.notice(error.to_string()).await,
         };
-        let camera = session.has_cap("camera");
+        let camera = session.has_cap(CAMERA);
         let room = Room::new(me.identity.name(), session, history);
         if link.relayed {
             let text = "no direct path to {}; using the encrypted TURN relay (it cannot read your messages)";

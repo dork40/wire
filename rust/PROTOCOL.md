@@ -244,7 +244,8 @@ after the handshake. Messages are whole JSON packets of at most 8 KiB **without*
 ```
 
 `signature` covers `"wire-peer-hello-v3\0" || lower(name) || "\0" || public || sign_public || ephemeral ||
-nonce || i64 timestamp`. The clock may differ by at most 120 s. `caps` is not signed.
+nonce || i64 timestamp`. The clock may differ by at most 120 s. `caps` is not signed. The Rust client adds `camera`: it
+shows offers with `"source": "camera"` as a camera next to a screen share (not known to Python 1.8.1).
 
 Checks: name as expected, signature, `ephemeral` present (older clients are refused), identity equal to the
 stored one in `contacts` or stored now, X25519 key equal to the one from the directory.

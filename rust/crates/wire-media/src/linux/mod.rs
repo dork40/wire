@@ -1,4 +1,5 @@
 //! Linux: ext-image-copy-capture, VA-API through FFmpeg, and a Wayland window.
+pub mod camera;
 pub mod gpu;
 pub mod screen;
 pub mod share;

@@ -34,6 +34,11 @@ login <name>                           sign in
 /share stop                            end your share, not the one you watch
 /share leave                           stop watching
 /share pause | resume | stats
+/camera list | pick <number>           choose a camera
+/camera on                             offer your camera; it goes on when they accept
+/camera off                            switch it off
+/camera accept|decline <code>          answer someone else's camera
+/camera leave                          stop watching it
 /quit                                  leave Wire
 Inside a room, everything without / is sent as a message.";
 
@@ -151,14 +156,17 @@ impl App {
         if line.starts_with("/group") {
             return self.group_command(&words.skip(1).collect::<Vec<_>>()).await;
         }
-        if words.clone().next() == Some("share") {
+        if let Some(command @ ("share" | "camera")) = words.clone().next() {
             let (client, _) = self.client.as_ref().ok_or(Error::Invalid("sign in first; /help shows the commands"))?;
             let room = match &self.room {
                 Some(Place::Person(name)) => Some(name.as_str()),
                 _ => None,
             };
-            let rest = line.trim_start_matches('/').trim_start_matches("share");
-            return self.shares.command(client, room, rest).await;
+            let rest = line.trim_start_matches('/').strip_prefix(command).unwrap_or_default();
+            return match command {
+                "camera" => self.shares.camera(client, room, rest).await,
+                _ => self.shares.command(client, room, rest).await,
+            };
         }
         let words = (words.next().unwrap_or_default(), words.next(), words.next());
         match words {
@@ -300,7 +308,11 @@ impl App {
                 RoomEvent::Declined(what) => {
                     println!("{peer} offered a {what}; this version cannot do that yet, declined")
                 }
-                RoomEvent::Share(signal) => self.shares.signal(&peer, signal).await,
+                RoomEvent::Share(signal) => {
+                    if let Some((client, _)) = &self.client {
+                        self.shares.signal(client, &peer, signal).await;
+                    }
+                }
                 RoomEvent::Typing | RoomEvent::GroupMessage { .. } => {}
             },
             ClientEvent::Groups(groups) => {
