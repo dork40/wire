@@ -8,6 +8,8 @@ const MEMORY: i64 = 2_000_000;
 const IN_TIME: usize = 95;
 /// More delay than this disturbs more than a stutter.
 const LONGEST_WAIT: i64 = 60_000;
+/// A picture this much behind its time is still better than none.
+const LATE: i64 = 12_000;
 
 #[derive(Default)]
 pub struct Playout {
@@ -62,8 +64,9 @@ impl<T> Queue<T> {
     /// one would cost one of them. Waiting for the compositor to be ready is no use here: it reports that only
     /// after the GPU has finished the last picture, and falls behind.
     pub fn take(&mut self, now: i64, refresh: i64) -> Option<(u64, T)> {
-        // Of several that are due only the newest would be seen.
-        while self.waiting.get(1).is_some_and(|(due, ..)| *due <= now) {
+        // Of several that are due only the newest is worth showing, unless the monitor is so fast that the next one can
+        // follow and still is hardly late.
+        while self.waiting.get(1).is_some_and(|(due, ..)| *due <= now && now + refresh - *due > LATE) {
             self.waiting.pop_front();
             self.replaced += 1;
         }
@@ -124,10 +127,29 @@ mod tests {
         assert_eq!((queue.take(0, 10), queue.due(0)), (None, None));
         queue.add(1000, 2000, "a");
         queue.add(1100, 2100, "b");
-        assert_eq!((queue.take(2100, 6000), queue.replaced()), (Some((1, "b")), 1));
+        assert_eq!((queue.take(2100, 16_000), queue.replaced()), (Some((1, "b")), 1));
         queue.add(1200, 2200, "c");
-        assert_eq!((queue.take(2200, 6000), queue.due(2200)), (None, Some(5900)));
-        assert_eq!(queue.take(8100, 6000), Some((2, "c")));
+        assert_eq!((queue.take(2200, 16_000), queue.due(2200)), (None, Some(15_900)));
+        assert_eq!(queue.take(18_100, 16_000), Some((2, "c")));
+    }
+
+    #[test]
+    fn a_fast_monitor_shows_late_pictures_one_after_the_other() {
+        // Two due pictures, the newer one since 3 ms.
+        let shown = |refresh| {
+            let mut queue = Queue::default();
+            queue.add(0, 0, "a");
+            queue.add(0, 0, "b");
+            queue.waiting[0].0 = 1000;
+            queue.waiting[1].0 = 17_000;
+            let first = queue.take(20_000, refresh).map(|(_, picture)| picture);
+            (first, queue.take(20_000 + refresh, refresh).map(|(_, picture)| picture))
+        };
+        assert_eq!(shown(6060), (Some("a"), Some("b")), "165 Hz has room for both");
+        assert_eq!(shown(16_667), (Some("b"), None), "60 Hz would stay behind");
+        let mut queue = Queue::default();
+        (0..10).for_each(|number| queue.add(0, 0, number));
+        assert_eq!(queue.take(50_000, 6060), Some((9, 9)), "after a real interruption only the newest");
     }
 
     #[test]

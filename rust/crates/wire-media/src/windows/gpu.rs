@@ -520,7 +520,8 @@ fn set(codec: &ICodecAPI, what: &GUID, value: impl Into<VARIANT>) -> Win<()> {
 }
 
 fn set_bitrate(codec: &ICodecAPI, bitrate: u32) -> Win<()> {
-    let _ = set(codec, &CODECAPI_AVEncCommonBufferSize, bitrate / 10);
+    // In bytes: 50 ms. This limits keyframes. With 400 ms one took as long as nine pictures, and everything behind it came late.
+    let _ = set(codec, &CODECAPI_AVEncCommonBufferSize, bitrate / 160);
     let _ = set(codec, &CODECAPI_AVEncCommonMaxBitRate, bitrate);
     set(codec, &CODECAPI_AVEncCommonMeanBitRate, bitrate)
 }
@@ -757,6 +758,7 @@ fn choose_nv12(transform: &IMFTransform) -> Win<(u32, u32)> {
 mod tests {
     use super::*;
     use crate::software::{SoftDecoder, SoftEncoder};
+    use crate::synthetic::Scenery;
 
     const SIZE: (usize, usize) = (1920, 1080);
     const COLOURS: [[u8; 4]; 4] = [[200, 40, 30, 0], [30, 200, 60, 0], [40, 60, 220, 0], [235, 235, 235, 0]];
@@ -765,6 +767,10 @@ mod tests {
         let mut pixels: Vec<u8> = (0..SIZE.0 * SIZE.1).flat_map(|i| COLOURS[i % SIZE.0 * 4 / SIZE.0]).collect();
         stamp::draw(&mut pixels, SIZE.0 * 4, value);
         pixels
+    }
+
+    fn pixels(data: &[u8]) -> Pixels<'_> {
+        Pixels { data, stride: SIZE.0 * 4, width: SIZE.0, height: SIZE.1 }
     }
 
     fn check(pixels: Pixels<'_>, stamp: u32) {
@@ -798,9 +804,7 @@ mod tests {
             let mut encoder = Encoder::new(&gpu, original.size, &settings(width, height)).unwrap();
             let mut decoder = SoftDecoder::new().unwrap();
             for number in 0..200 {
-                let data = picture(number);
-                let pixels = Pixels { data: &data, stride: SIZE.0 * 4, width: SIZE.0, height: SIZE.1 };
-                gpu.fill(&original, pixels).unwrap();
+                gpu.fill(&original, pixels(&picture(number))).unwrap();
                 if number == 50 {
                     assert!(encoder.bitrate(3_000_000));
                 }
@@ -815,6 +819,27 @@ mod tests {
         }
     }
 
+    /// A large keyframe holds up everything behind it.
+    #[test]
+    fn a_keyframe_is_not_larger_than_a_few_pictures() {
+        let Some(gpu) = gpu() else { return };
+        let original = gpu.picture((1920, 1080)).unwrap();
+        let scenery = Scenery::new(1920, 1080);
+        let settings = Settings { bitrate: 20_000_000, ..settings(1920, 1080) };
+        let mut encoder = Encoder::new(&gpu, original.size, &settings).unwrap();
+        let mut sizes = Vec::new();
+        for number in 0..240 {
+            gpu.fill(&original, pixels(scenery.at(number * 6))).unwrap();
+            let coded = encoder.encode(&original, number % 60 == 0, number as i64 * 16_667).unwrap().unwrap();
+            sizes.push(coded.data.len());
+        }
+        let usual = 20_000_000 / 8 / 60;
+        let keyframes: Vec<usize> = sizes.iter().copied().step_by(60).collect();
+        let all: usize = sizes.iter().sum();
+        println!("keyframes {keyframes:?}, a picture's share is {usual}, all {} kbit/s", all * 8 / 4 / 1000);
+        assert!(keyframes.iter().all(|size| *size < usual * 5), "{keyframes:?}");
+    }
+
     #[test]
     fn the_engine_decodes_streams_of_other_encoders_without_delay() {
         let Some(gpu) = gpu() else { return };
@@ -826,9 +851,10 @@ mod tests {
             let screen = gpu.picture((1920, 1080)).unwrap();
             let mut held = Vec::new();
             for number in 0..40 {
-                let data = picture(number);
-                let pixels = Pixels { data: &data, stride: SIZE.0 * 4, width: SIZE.0, height: SIZE.1 };
-                let coded = encoder.encode(pixels, false, i64::from(number) * 16_667).unwrap().expect("not left out");
+                let coded = encoder
+                    .encode(pixels(&picture(number)), false, i64::from(number) * 16_667)
+                    .unwrap()
+                    .expect("not left out");
                 let decoded = decoder.decode(&coded.data).unwrap().expect("one in, one out");
                 assert_eq!(decoded.size, (width, height));
                 converter.run(&decoded, &screen).unwrap();

@@ -2,5 +2,6 @@
 pub mod capture;
 pub mod gpu;
 pub mod share;
+pub mod timers;
 pub mod viewer;
 pub mod window;

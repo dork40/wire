@@ -5,7 +5,9 @@
 //!
 //!     share clock <own port> <address:port of the other computer>
 //!
-//! The last one tells how much the other clock is ahead, in ms. Run it on both sides at once, and give the
+//!     share path <own port> <address:port> <Mbit/s> <seconds>   what the network does to plain packets
+//!
+//! `clock` tells how much the other clock is ahead, in ms. Run it on both sides at once, and give the
 //! viewer the number it printed as CLOCK, or its "drawn to shown" compares two clocks. WIDTH and HEIGHT limit the picture.
 //!
 //! With the testcard as the shared window the viewer reports what was really on the screen.
@@ -52,6 +54,7 @@ fn main() -> Result<()> {
             send(&runtime, &what, numbers, Path::new(folder))
         }
         ["clock", port, other] => clock(port, other),
+        ["path", port, other, mbit, seconds] => path(port, other, number(mbit), number(seconds)),
         ["view", folder] => view(&runtime, Path::new(folder)),
         _ => Err("see the top of examples/share.rs".into()),
     }
@@ -124,6 +127,13 @@ fn send(runtime: &tokio::runtime::Runtime, what: &Target, [fps, mbit, seconds]: 
     Ok(())
 }
 
+fn slow(what: &str, begin: i64) {
+    let took = (now_us() - begin) / 1000;
+    if took > 30 {
+        eprintln!("{} {what} took {took} ms", now_us() / 1000);
+    }
+}
+
 /// Both sides ask and answer. The answer with the shortest way tells the most about the other clock.
 fn clock(port: &str, other: &str) -> Result<()> {
     let text = |error: std::io::Error| error.to_string();
@@ -149,6 +159,60 @@ fn clock(port: &str, other: &str) -> Result<()> {
     Ok(())
 }
 
+fn number(word: &str) -> u32 {
+    word.parse().expect("a number")
+}
+
+/// Sends packets evenly and looks at what comes from the other side: loss, and how much longer than usual they take.
+fn path(port: &str, other: &str, mbit: u32, seconds: u32) -> Result<()> {
+    const SIZE: usize = 1200;
+    let text = |error: std::io::Error| error.to_string();
+    let socket = std::net::UdpSocket::bind(format!("0.0.0.0:{port}")).map_err(text)?;
+    let (receiver, begin) = (socket.try_clone().map_err(text)?, now_us());
+    receiver.set_read_timeout(Some(Duration::from_millis(20))).map_err(text)?;
+    let end = begin + i64::from(seconds) * 1_000_000;
+    let reading = std::thread::spawn(move || {
+        let (mut data, mut seen) = ([0; SIZE], Vec::new());
+        while now_us() < end + 300_000 {
+            if receiver.recv(&mut data).is_ok_and(|length| length == SIZE) {
+                let number = |at: usize| i64::from_be_bytes(data[at..at + 8].try_into().unwrap());
+                seen.push((number(0), now_us() - number(8), now_us()));
+            }
+        }
+        seen
+    });
+    let mut sent = 0_i64;
+    while now_us() < end {
+        while sent < (now_us() - begin) * i64::from(mbit) / 8 / SIZE as i64 {
+            let mut data = [0; SIZE];
+            data[..8].copy_from_slice(&sent.to_be_bytes());
+            data[8..16].copy_from_slice(&now_us().to_be_bytes());
+            let _ = socket.send_to(&data, other);
+            sent += 1;
+        }
+        std::thread::sleep(Duration::from_micros(300));
+    }
+    let seen = reading.join().map_err(|_| "reading failed")?;
+    let first = seen.iter().map(|(number, ..)| *number).min().unwrap_or(0);
+    let last = seen.iter().map(|(number, ..)| *number).max().unwrap_or(0);
+    let mut late: Vec<f64> = seen.iter().map(|(_, delay, _)| *delay as f64 / 1000.0).collect();
+    late.sort_by(f64::total_cmp);
+    let usual = percentile(&late, 5);
+    let mut gaps: Vec<f64> = seen.windows(2).map(|pair| (pair[1].2 - pair[0].2) as f64 / 1000.0).collect();
+    gaps.sort_by(f64::total_cmp);
+    println!(
+        "received {}, lost {}, later than usual: median {:.1} ms, p99 {:.1}, worst {:.1}; gaps worst {:.1} ms, over 50 ms: {}",
+        seen.len(),
+        last - first + 1 - seen.len() as i64,
+        percentile(&late, 50) - usual,
+        percentile(&late, 99) - usual,
+        percentile(&late, 100) - usual,
+        percentile(&gaps, 100),
+        gaps.iter().filter(|gap| **gap > 50.0).count()
+    );
+    Ok(())
+}
+
 fn percentile(sorted: &[f64], share: usize) -> f64 {
     sorted.get(sorted.len().saturating_sub(1) * share / 100).copied().unwrap_or(0.0)
 }
@@ -168,6 +232,7 @@ fn view(runtime: &tokio::runtime::Runtime, folder: &Path) -> Result<()> {
     let (mut link, answer) = runtime.block_on(transport::answer(&offer, &IceServers::default()))?;
     write(folder.join("answer"), &answer);
     let mut shown = Vec::new();
+    let mut times = [Vec::new(), Vec::new()];
     let mut started = None;
     let mut cpu = 0;
     while !viewer.closed() {
@@ -178,17 +243,28 @@ fn view(runtime: &tokio::runtime::Runtime, folder: &Path) -> Result<()> {
                     cpu = cpu_us();
                     now_us()
                 });
+                let begin = now_us();
                 viewer.add(&picture)?;
+                slow("decoding", begin);
+                times[0].push((now_us() - begin) as f64 / 1000.0);
             }
             Ok(None) => break,
             Err(_) => {}
         }
+        let begin = now_us();
         viewer.idle(Duration::ZERO)?;
+        slow("showing", begin);
+        times[1].push((now_us() - begin) as f64 / 1000.0);
         shown.extend(viewer.shown());
     }
     let mut stats = transport::Stats::default();
     while let Ok(latest) = link.stats.try_recv() {
         stats = latest;
+    }
+    for (what, mut times) in ["decoding", "showing"].into_iter().zip(times) {
+        times.sort_by(f64::total_cmp);
+        let at = |share| percentile(&times, share);
+        println!("viewer: {what} median {:.1} ms, p95 {:.1}, worst {:.1}", at(50), at(95), at(100));
     }
     let started = started.ok_or("no picture arrived")?;
     let cpu = (cpu_us() - cpu) as f64 / 1e4 / ((now_us() - started) as f64 / 1e6);
