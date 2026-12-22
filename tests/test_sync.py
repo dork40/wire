@@ -593,6 +593,176 @@ class FirstSyncTests(unittest.TestCase):
         self.assertEqual((app.settings["voice_input"], app.settings["voice_mode"]), (3, "ptt"))
         self.assertEqual((self.stored, self.puts(app)), (before, []))
 
+    # Volumes go out a moment later, several quick changes together.
+
+    def signed_in(self, delay=0.05):
+        patcher = mock.patch.object(wire, "SYNC_SOON_SECONDS", delay, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        app = self.used_device()
+        self.sign_in(app)
+        self.fetch(app)
+        return app
+
+    def wait_for(self, condition):
+        end = time.monotonic() + 5
+        while not condition() and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertTrue(condition())
+
+    def test_volume_reaches_the_other_devices(self):
+        app = self.signed_in()
+        app.voice_command("volume bob 40", None)
+        self.wait_for(lambda: self.synced()["settings"]["voice_volumes"] == {"bob": 40})
+        app.voice_command("volume carol 70", None)  # and again after the first one went out
+        self.wait_for(lambda: self.synced()["settings"]["voice_volumes"] == {"bob": 40, "carol": 70})
+
+    def test_quick_volume_steps_are_sent_together(self):
+        app = self.signed_in(0.5)
+        for percent in range(100, 160):
+            app.voice_command(f"volume bob {percent}", None)
+        self.assertEqual(self.on_disk()["voice_volumes"], {"bob": 159})  # saved at once
+        self.wait_for(lambda: self.puts(app))
+        time.sleep(0.7)
+        self.assertEqual(self.synced()["settings"]["voice_volumes"], {"bob": 159})
+        self.assertLess(len(self.puts(app)), 5)
+
+    def test_volume_goes_along_with_another_change(self):
+        app = self.signed_in(0.2)
+        app.voice_command("volume bob 40", None)
+        app.set_setting("notifications", "off")
+        self.assertEqual(self.synced()["settings"]["voice_volumes"], {"bob": 40})
+        time.sleep(0.5)
+        self.assertEqual(len(self.puts(app)), 1)
+
+    def test_volume_changed_just_before_leaving(self):
+        app = self.signed_in(30)
+        app.voice_command("volume bob 40", None)
+        app.server = mock.Mock()
+        app.close()
+        self.assertEqual(self.synced()["settings"]["voice_volumes"], {"bob": 40})
+        self.assertEqual(len(self.puts(app)), 1)
+
+    def test_volume_is_not_sent_to_the_next_account(self):
+        app = self.signed_in(0.1)
+        app.voice_command("volume bob 40", None)
+        app.name = "bob"
+        before = self.stored
+        time.sleep(0.4)
+        self.assertEqual((self.stored, self.puts(app)), (before, []))
+        app = self.start()
+        self.sign_in(app)
+        self.fetch(app)
+        self.assertEqual(self.synced()["settings"]["voice_volumes"], {"bob": 40})
+
+    # A change in the same instant as the synced copy.
+
+    def during_save(self, app, action):
+        """Run `action` on another thread between a change and its save."""
+        save, threads = wire.save_settings, []
+
+        def slow_save(*args):
+            if not threads:
+                threads.append(threading.Thread(target=action))
+                threads[0].start()
+                threads[0].join(0.3)  # it may have to wait for this change
+            return save(*args)
+
+        patcher = mock.patch.object(wire, "save_settings", slow_save)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return lambda: (threads[0].join(5), self.assertFalse(threads[0].is_alive()))
+
+    def racing_changes(self):
+        def menu(app):
+            app.voice_devices, app.share_windows, app.monitor_count = lambda _direction: [], lambda: [], lambda: 1
+            with mock.patch.object(wire, "read_menu_key", side_effect=["right", "escape"]), mock.patch("builtins.print"):
+                app.settings_menu()
+
+        def microphone(app):
+            sound = mock.Mock()
+            sound.query_devices.return_value = {"name": "My mic", "max_input_channels": 1}
+            with mock.patch.object(wire, "_sd", return_value=sound):
+                app.set_voice_device("input", "3")
+
+        return (("notifications", False, lambda app: app.set_setting("notifications", "off")),
+                ("notifications", False, menu),
+                ("voice_mode", "ptt", lambda app: app.set_voice_mode("ptt")),
+                ("voice_noise", 0, lambda app: app.set_voice_effects("off")),
+                ("voice_ptt_key", "f9", lambda app: app.voice_command("ptt f9", None)),
+                ("voice_volumes", {"carol": 30, "bob": 40}, lambda app: app.voice_command("volume bob 40", None)),
+                ("voice_input", 3, microphone))
+
+    def test_change_while_the_synced_copy_is_merged(self):
+        for signed_in_before in (False, True):
+            for key, value, change in self.racing_changes():
+                with self.subTest(key=key, signed_in_before=signed_in_before):
+                    wire.SETTINGS_FILE.unlink(missing_ok=True)
+                    app = self.used_device() if signed_in_before else self.start()
+                    self.store(600, voice_mode="open", stream_fps=1, do_not_disturb=True, voice_volumes={"carol": 30})
+                    self.sign_in(app)
+                    done = self.during_save(app, lambda: self.fetch(app))
+                    change(app)
+                    done()
+                    places = [app.settings, self.on_disk()]
+                    if key != "voice_input":  # stays on this machine
+                        self.wait_for(lambda: self.synced()["settings"][key] == value)
+                        places.append(self.synced()["settings"])
+                    for settings in places:
+                        self.assertEqual(settings[key], value)
+                        self.assertEqual((settings["stream_fps"], settings["do_not_disturb"]), (1, True))
+
+    def test_nothing_is_sent_while_the_settings_are_locked(self):
+        """A slow connection must not hold up the next change."""
+        app = self.used_device()
+        app.set_setting("notifications", "off")
+        self.sign_in(app)
+        free = []
+
+        def send(packet):
+            def attempt():
+                free.append(wire.SETTINGS_LOCK.acquire(timeout=0.3))
+                if free[-1]:
+                    wire.SETTINGS_LOCK.release()
+            worker = threading.Thread(target=attempt)
+            worker.start()
+            worker.join()
+            self.server_send(app, packet)
+
+        app.server_send = send
+        self.fetch(app)
+        app.set_voice_mode("open")
+        self.assertEqual({packet["type"] for packet in app.sent}, {"sync_put_settings", "preferences"})
+        self.assertEqual(set(free), {True})
+
+    def test_an_older_copy_is_never_sent_last(self):
+        app = self.signed_in()
+        workers = []
+
+        def send(packet):
+            if not workers:  # the first copy is held up while the next change is made
+                workers.append(threading.Thread(target=app.set_voice_mode, args=("ptt",)))
+                workers[0].start()
+                workers[0].join(0.3)
+            self.server_send(app, packet)
+
+        app.server_send = send
+        app.set_setting("notifications", "off")
+        workers[0].join(5)
+        self.assertEqual(self.synced()["settings"]["voice_mode"], "ptt")
+        self.assertEqual(self.synced()["updated"], app.settings["_sync_updated"])
+
+    def test_a_running_call_sees_the_synced_settings(self):
+        """The voice engine keeps the settings object it was started with."""
+        app = self.used_device()
+        in_call = app.settings
+        self.store(600, voice_mode="ptt")
+        self.sign_in(app)
+        self.fetch(app)
+        self.assertEqual(in_call["voice_mode"], "ptt")
+        app.set_voice_mode("open")
+        self.assertEqual(in_call["voice_mode"], "open")
+
 
 @unittest.skipIf(_os.name == "nt", "passwords cannot be typed through a pipe on Windows")
 class TwoDevicesTests(unittest.TestCase):
@@ -661,6 +831,34 @@ class TwoDevicesTests(unittest.TestCase):
             settings = self.saved(home)
             self.assertEqual((settings["voice_volumes"], settings["voice_ptt_key"], settings["voice_mode"]),
                              ({"bob": 40}, "f9", "ptt"))
+
+    def test_volume_reaches_the_second_device(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        first, second = Path(tmp.name) / "first", Path(tmp.name) / "second"
+        first.mkdir()
+        self.server = harness.Server(state_dir=tmp.name).start()
+        self.addCleanup(self.server.stop)
+        one = self.device(first)
+        one.signup()
+        one.cmd("/voice open", "voice is always on")
+        one.cmd("/friends", "FRIENDS")
+        one.stop()
+        shutil.copytree(first, second)
+
+        one = self.sign_in(first)
+        for percent in range(41, 61):
+            one.send(f"/voice volume bob {percent}")
+        one.wait("60%")
+        time.sleep(2)
+        one.proc.kill()  # nothing is sent on the way out
+        one.proc.wait(5)
+        two = self.sign_in(second)
+        self.assertEqual(self.saved(second)["voice_volumes"], {"bob": 60})
+        two.cmd("/voice volume bob 90", "90%")
+        two.stop()  # leaving at once still sends it
+        self.sign_in(first).stop()
+        self.assertEqual(self.saved(first)["voice_volumes"], {"bob": 90})
 
 
 if __name__ == "__main__":
