@@ -331,7 +331,13 @@ tested.
 - **Slow lines:** a keyframe that is being sent is finished before another one is made. Before, every request of the viewer threw
   the half-sent one away. The bitrate at most doubles per step and remembers for 6 to 12 s what was too much. Held at 3 Mbit/s
   (made-up pictures, CPU encoder): worst freeze after the first one 392 to 785 ms, with the old steps 677 to 2161 ms. The first
-  freeze stays at 1.2 to 1.6 s, and full bitrate takes up to 30 s to come back in some runs. Not good yet.
+  freeze stays at 0.9 to 1.6 s, and full bitrate takes up to 30 s to come back in some runs. Not good yet.
+- **Where that freeze comes from** (logged picture by picture, 2026-12-22): it does not begin with the limit but with the next picture in which
+  everything changes. On the CPU such a picture has 0.7 to 1.3 Mbit at 720p, up to a second at this bitrate; OpenH264 does not make it
+  smaller however low the bitrate is. Tried without a gain: keeping the size when the bitrate falls (9 runs), no keyframes at changes
+  of scene (one picture then had 2.5 Mbit), lowering the bitrate of a running encoder (nothing at all for up to 4 s), raising it that way
+  (costs a keyframe too). None of this is in the code. The VA-API encoder has a limit of 100 ms of bitrate for its buffer, so with a GPU
+  this may be better; not measured.
 - **Hostile input:** proptest for frames, a whole room with an authenticated but malicious peer, signals, sound packets and SDP.
   The third-party decoders (H.264, WebP, PNG) were not fuzzed.
 
