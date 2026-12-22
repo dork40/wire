@@ -104,11 +104,15 @@ need the portal with PipeWire, which is not written.
 
 Wire has to run well on old and weak machines, so nothing may depend on a GPU except fast video.
 
-- Release builds target baseline x86-64. Libraries that use AVX2 or AES instructions must detect them while running.
-- Encoder, decoder and viewer sit behind interfaces in `wire-media` (`video.rs`). VA-API is one implementation;
-  a software implementation shall be chosen by itself when no hardware encoder or decoder works, or when the GPU
-  cannot take the compositor's images. It shall start low (720p30 or 540p30) and step by measured encoding time.
-  **Not written yet**; only the interfaces exist. Baseline release builds have not been set up or tested either.
+- Release builds target baseline x86-64, which is what `cargo build --release` does without `target-cpu`. Checked in
+  the finished program: every function with AVX instructions belongs to a library that detects the CPU first
+  (aes, sha2, curve25519-dalek, chacha20, rand_chacha, memchr). Not run on a CPU without AVX. The program needs glibc 2.34
+  when built on this laptop; older distributions need a build in an older container.
+- **Problem to solve before a release:** the program is linked to FFmpeg's libraries of one exact major version, and does
+  not start without them, not even for chat. They have to be loaded when needed or shipped along.
+- Libraries that use AVX2 or AES instructions must detect them while running.
+- Encoder, decoder and viewer sit behind interfaces in `wire-media` (`video.rs`), with a GPU and a CPU version. The
+  CPU version (section 9) is used by itself when the video driver does not work.
 - Chat, files and voice never load `wire-media`'s GPU code.
 
 ## 8. Screen share transport (2026-12-21)
@@ -143,8 +147,38 @@ What made the difference, each found by measuring:
   later, and cost 10 pictures per second.
 - Changing the bitrate restarts the VA-API encoder and costs a keyframe, so `rate.rs` ignores small changes.
 
-Still open: more than 60 fps, a real Wi-Fi link, two shares at once, H.264 above 1080p with old viewers, and all of
-section 7 for video.
+- **Throw away what is late.** When packets wait longer than 250 ms to be sent, the path has become narrower. The
+  sender then drops everything unsent (`StreamTx::drop_unsent`, numbers are used again so there is no gap), halves the
+  bitrate and starts with a keyframe. The receiver asks for a lost packet for 300 ms plus two round trips at most.
+
+Bandwidth limit: 30 Mbit/s, then 3 Mbit/s (`tc tbf` with a queue of 100 ms, 5 ms delay), automatic quality, through
+`wire-rs` itself:
+
+| | before | now |
+|---|---|---|
+| picture stands still when the limit begins | 13.5 s and 11.6 s | 1.5 s, then 0.5 s once |
+| after that, at 3 Mbit/s | 720p30 | 720p60 at 2.4 Mbit/s, 56 shown per second, gaps under 70 ms |
+| back at 20 Mbit/s | 5 s to the first better level | 20 s to the first better level (900p60) |
+
+Going up again is slow because the estimate only grows with what is sent. The 1.5 s are the time str0m's estimate
+needs to notice.
+
+### Both directions at once (2026-12-21)
+
+Two `wire-rs` clients on this laptop, each sharing the 1080p60 test window at 20 Mbit/s and watching the other
+(`/share stats`, pictures the compositor reports as shown, 15 to 20 s):
+
+| loss | shown per second, a / b | longest gap, a / b |
+|---|---|---|
+| 0 % | 53.9 / 53.8 | 42 / 42 ms |
+| 2 % | 50.7 / 50.5 | 48 / 48 ms |
+| 2 %, another run | 23.1 / 23.5 | 133 / 133 ms |
+
+Hyprland alone uses 95 % of a core then: it copies two windows and shows two viewers. The senders themselves only got
+51 to 54 pictures per second. The run with 23 was not explained and did not come back. A test with two
+computers is needed to say what each side can do. `/share stop` of one side left the other share running every time.
+
+Still open: more than 60 fps, a real Wi-Fi link, H.264 above 1080p with old viewers.
 
 ### With the Python client (2026-12-21)
 
@@ -174,3 +208,35 @@ delay each way, everything on one laptop, 15 to 20 s per run.
 - Showing damaged pictures instead of waiting was tried and gave no improvement, so it is not in the code.
 - With Python's window open the Rust sender itself falls to about 42 per second. Hyprland used up to 94 % of a core
   then. Whether that is only because both ends share one laptop needs two computers.
+
+## 9. H.264 on the CPU: OpenH264 (2026-12-21)
+
+| | OpenH264 (crate `openh264` 0.9, built from source) | x264 |
+|---|---|---|
+| Licence | BSD-2-Clause, library and Rust wrapper; fits Wire's MIT licence | GPL-2.0-or-later: a program shipped with it has to be GPL as a whole |
+| Needs | a C++ compiler, and `nasm` for speed, only when building | |
+| Works on Windows too | yes, the same code | |
+
+**OpenH264**, for encoding and decoding. Its licence text has to be shipped with the program. **Patents are a separate
+question:** H.264 is licensed through a patent pool. Cisco pays only for the binary it distributes itself, not for builds
+from source. This is no different from the x264 and FFmpeg builds the Python client uses today, but it is dorki's decision whether to
+load Cisco's binary instead (the crate can do that with its `libloading` feature).
+
+Measured on two cores of the Ryzen 7735HS, scaling and colour conversion included:
+
+| | encode, median (p95) | decode, median (p95) |
+|---|---|---|
+| 1280x720 | 8.6 ms (9.4) | 3.0 ms (3.7) |
+| 1920x1080 | 8.8 ms (10.9) | 6.7 ms (7.9) |
+
+Hardware video switched off, two cores for each program, through `wire-rs`: starts at 540p30, goes to 720p30 after about
+6 s, then 30.0 shown per second with a longest gap of 48 to 75 ms; 29.4 and 133 ms counted from the start. With a video driver that
+cannot be loaded the same path is taken without any setting. An old CPU is several times slower than these cores;
+that is what the measured steps in `quality.rs` are for, and it was not tried on one.
+
+- The encoder leaves pictures out when it cannot keep the bitrate. Its mode for screens compresses scrolling better, but takes
+  up to three times as long for difficult pictures.
+- `WIRE_SOFTWARE_VIDEO=1` forces this path.
+- The colours assume BT.709. The Python client does not say what it sends, so its colours may be slightly off here.
+- Capture still needs a compositor with `ext-image-copy-capture` (Hyprland, Sway, other wlroots). **Older computers often run
+  GNOME, KDE or X11; those need the portal with PipeWire or X11 capture, which is not written.** Watching needs Wayland.
