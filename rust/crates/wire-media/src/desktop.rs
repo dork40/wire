@@ -87,8 +87,26 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
 mod imp {
+    pub use super::missing::{cameras, open_camera, open_viewer};
+    use super::*;
+    use crate::windows::ScreenSource;
+    pub use crate::windows::{size, targets};
+
+    /// Encodes on the CPU until the video engine is supported here.
+    pub fn open_source(target: &Target, settings: Settings, _: bool) -> Result<Box<dyn Source>> {
+        Ok(Box::new(ScreenSource::open(target, settings)?))
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+use missing as imp;
+
+/// What a system cannot do yet.
+#[cfg(not(target_os = "linux"))]
+#[cfg_attr(windows, allow(dead_code))]
+mod missing {
     use super::*;
 
     const MISSING: &str = "screen sharing is not available on this system yet";

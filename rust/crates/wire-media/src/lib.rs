@@ -12,6 +12,8 @@ pub mod stamp;
 pub mod synthetic;
 pub mod transport;
 pub mod video;
+#[cfg(windows)]
+pub mod windows;
 
 /// Something for finding problems, not for users. Goes to stderr when WIRE_DEBUG is set.
 fn note(text: &str) {
