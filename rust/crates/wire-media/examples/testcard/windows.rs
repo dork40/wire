@@ -1,0 +1,43 @@
+use std::time::Duration;
+
+use wire_media::clock::now_us;
+use wire_media::software::Pixels;
+use wire_media::stamp;
+use wire_media::video::Result;
+use wire_media::windows::gpu::Gpu;
+use wire_media::windows::window::{Screen, Window};
+
+use super::{HEIGHT, STRIDE, WIDTH};
+
+/// Always draws by its own clock, 60 times a second when nothing else is asked for.
+pub fn run(title: &str, free: Option<i64>, scenery: &[u8]) -> Result<()> {
+    let interval = 1_000_000 / free.unwrap_or(60);
+    let window = Window::open(title, (WIDTH as u32, HEIGHT as u32))?;
+    let gpu = Gpu::open()?;
+    let mut screen = Screen::new(&gpu, &window)?;
+    // The scenery is handed over once and only moved, so the test does not slow down the desktop.
+    let high = gpu.picture((WIDTH as u32, HEIGHT as u32 * 3))?;
+    gpu.fill(&high, Pixels { data: scenery, stride: STRIDE, width: WIDTH, height: HEIGHT * 3 })?;
+    let small = gpu.picture((stamp::WIDTH as u32, stamp::ROWS as u32))?;
+    let mut pixels = vec![0; stamp::WIDTH * 4 * stamp::ROWS];
+    let (mut due, mut count) = (now_us(), 0);
+    let (mut shown, mut said) = (0, now_us());
+    while !window.closed() {
+        due = (due + interval).max(now_us() - interval);
+        std::thread::sleep(Duration::from_micros((due - now_us()).max(0) as u64));
+        shown += usize::from(screen.shown().is_some());
+        if now_us() - said > 5_000_000 {
+            println!("{:.1} per second on the screen", shown as f64 / 5.0);
+            (shown, said) = (0, now_us());
+        }
+        let Some((buffer, size)) = screen.buffer(&window)? else { continue };
+        stamp::draw(&mut pixels, stamp::WIDTH * 4, (now_us() / 1000) as u32);
+        gpu.fill(&small, Pixels { data: &pixels, stride: stamp::WIDTH * 4, width: stamp::WIDTH, height: stamp::ROWS })?;
+        gpu.copy_rows(&high.texture, (count * 6 % (HEIGHT * 2)) as u32, &buffer, size);
+        gpu.copy_rows(&small.texture, 0, &buffer, small.size);
+        drop(buffer);
+        screen.present(count as u64)?;
+        count += 1;
+    }
+    Ok(())
+}

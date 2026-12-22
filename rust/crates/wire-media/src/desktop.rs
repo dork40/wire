@@ -86,6 +86,11 @@ mod imp {
         viewer::open(title, software || software_only())
     }
 
+    /// See `viewer::open_measuring`.
+    pub fn open_measuring_viewer(title: &str, tell: impl FnMut(u64, u32) + 'static) -> Result<Box<dyn Viewer>> {
+        viewer::open_measuring(title, software_only(), tell)
+    }
+
     /// Why this computer can only encode and decode on the CPU, if that is certain and can be changed.
     pub fn engine_problem() -> Option<String> {
         crate::linux::video_libraries().err()
@@ -94,14 +99,23 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    pub use super::missing::{cameras, engine_problem, open_camera, open_viewer};
+    pub use super::missing::{cameras, engine_problem, open_camera};
     use super::*;
-    use crate::windows::ScreenSource;
-    pub use crate::windows::{size, targets};
+    pub use crate::windows::capture::{size, targets};
+    use crate::windows::share::ScreenSource;
+    use crate::windows::viewer;
 
-    /// Encodes on the CPU until the video engine is supported here.
-    pub fn open_source(target: &Target, settings: Settings, _: bool) -> Result<Box<dyn Source>> {
-        Ok(Box::new(ScreenSource::open(target, settings)?))
+    pub fn open_source(target: &Target, settings: Settings, software: bool) -> Result<Box<dyn Source>> {
+        Ok(Box::new(ScreenSource::open(target, settings, software || software_only())?))
+    }
+
+    pub fn open_viewer(title: &str, software: bool) -> Result<Box<dyn Viewer>> {
+        viewer::open(title, software || software_only())
+    }
+
+    /// See `viewer::open_measuring`.
+    pub fn open_measuring_viewer(title: &str, tell: impl FnMut(u64, u32) + 'static) -> Result<Box<dyn Viewer>> {
+        viewer::open_measuring(title, software_only(), tell)
     }
 }
 
@@ -149,4 +163,6 @@ mod missing {
     }
 }
 
+#[cfg(any(target_os = "linux", windows))]
+pub use imp::open_measuring_viewer;
 pub use imp::{cameras, engine_problem, open_camera, open_source, open_viewer, size, targets};

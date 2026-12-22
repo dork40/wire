@@ -3,6 +3,11 @@
 //!     share send window|monitor <name> <fps> <Mbit/s> <seconds> <folder>
 //!     share view <folder>
 //!
+//!     share clock <own port> <address:port of the other computer>
+//!
+//! The last one tells how much the other clock is ahead, in ms. Run it on both sides at once, and give the
+//! viewer the number it printed as CLOCK, or its "drawn to shown" compares two clocks. WIDTH and HEIGHT limit the picture.
+//!
 //! With the testcard as the shared window the viewer reports what was really on the screen.
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -10,12 +15,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use wire_media::linux::gpu::{cpu_us, now_us};
-use wire_media::linux::share::{ScreenSource, What};
-use wire_media::linux::viewer::{GpuViewer, SoftViewer};
-use wire_media::stamp;
+use wire_media::clock::{cpu_us, now_us};
+use wire_media::desktop::{self, Target};
 use wire_media::transport::{self, Request};
-use wire_media::video::{Result, Settings, Source, Viewer};
+use wire_media::video::{Result, Settings};
 use wire_p2p::network::IceServers;
 
 fn read(path: PathBuf) -> String {
@@ -44,26 +47,37 @@ fn main() -> Result<()> {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     match words[..] {
         ["send", kind, name, fps, mbit, seconds, folder] => {
-            let what = if kind == "window" { What::Window(name.into()) } else { What::Monitor(name.into()) };
+            let what = target(kind, name)?;
             let numbers = [fps, mbit, seconds].map(|word| word.parse().expect("a number"));
             send(&runtime, &what, numbers, Path::new(folder))
         }
+        ["clock", port, other] => clock(port, other),
         ["view", folder] => view(&runtime, Path::new(folder)),
         _ => Err("see the top of examples/share.rs".into()),
     }
 }
 
-fn send(runtime: &tokio::runtime::Runtime, what: &What, [fps, mbit, seconds]: [u32; 3], folder: &Path) -> Result<()> {
+fn target(kind: &str, name: &str) -> Result<Target> {
+    let targets = desktop::targets()?;
+    if kind == "monitor" {
+        let monitor = targets.monitors.into_iter().find(|monitor| monitor == name);
+        return monitor.map(Target::Monitor).ok_or("no such monitor".into());
+    }
+    let window = targets.windows.into_iter().find(|window| window.title.contains(name));
+    window.map(|window| Target::Window(window.id)).ok_or("no such window".into())
+}
+
+fn send(runtime: &tokio::runtime::Runtime, what: &Target, [fps, mbit, seconds]: [u32; 3], folder: &Path) -> Result<()> {
     let bitrate = mbit * 1_000_000;
     let (pending, offer) = runtime.block_on(transport::offer(&IceServers::default(), bitrate))?;
     write(folder.join("offer"), &offer);
     let answer = read(folder.join("answer"));
     let mut link = runtime.block_on(async { pending.accept(&answer) })?;
-    let mut source = ScreenSource::open(
-        what,
-        Settings { width: 1920, height: 1200, fps, bitrate, high_profile: link.high_profile },
-        std::env::var_os("WIRE_SOFTWARE_VIDEO").is_some(),
-    )?;
+    let side = |name, usual| std::env::var(name).map_or(usual, |side| side.parse().expect("a number"));
+    let (width, height) = (side("WIDTH", 1920), side("HEIGHT", 1200));
+    let settings = Settings { width, height, fps, bitrate, high_profile: link.high_profile };
+    let mut source = desktop::open_source(what, settings, false)?;
+    println!("sender: {} {:?}", source.engine(), source.settings());
     if link.requests.blocking_recv() != Some(Request::Connected) {
         return Err("no connection".into());
     }
@@ -110,6 +124,31 @@ fn send(runtime: &tokio::runtime::Runtime, what: &What, [fps, mbit, seconds]: [u
     Ok(())
 }
 
+/// Both sides ask and answer. The answer with the shortest way tells the most about the other clock.
+fn clock(port: &str, other: &str) -> Result<()> {
+    let text = |error: std::io::Error| error.to_string();
+    let socket = std::net::UdpSocket::bind(format!("0.0.0.0:{port}")).map_err(text)?;
+    socket.set_read_timeout(Some(Duration::from_millis(5))).map_err(text)?;
+    let (mut best, mut asked, begin) = ((i64::MAX, 0), 0, now_us());
+    let mut data = [0; 24];
+    while now_us() - begin < 6_000_000 {
+        if now_us() - asked > 10_000 {
+            asked = now_us();
+            let _ = socket.send_to(&[asked.to_be_bytes(), [0; 8]].concat(), other);
+        }
+        let Ok((length, from)) = socket.recv_from(&mut data) else { continue };
+        let number = |at: usize| i64::from_be_bytes(data[at..at + 8].try_into().unwrap());
+        if length == 16 {
+            let _ = socket.send_to(&[number(0).to_be_bytes(), now_us().to_be_bytes(), [0; 8]].concat(), from);
+        } else if length == 24 {
+            let trip = now_us() - number(0);
+            best = best.min((trip, number(8) - number(0) - trip / 2));
+        }
+    }
+    println!("{:.2} (round trip {:.2} ms)", best.1 as f64 / 1000.0, best.0 as f64 / 1000.0);
+    Ok(())
+}
+
 fn percentile(sorted: &[f64], share: usize) -> f64 {
     sorted.get(sorted.len().saturating_sub(1) * share / 100).copied().unwrap_or(0.0)
 }
@@ -118,31 +157,13 @@ fn view(runtime: &tokio::runtime::Runtime, folder: &Path) -> Result<()> {
     let offer = read(folder.join("offer"));
     let title = std::env::var("WIRE_VIEW_TITLE").unwrap_or("wire-rs share".into());
     let stamps = Rc::new(RefCell::new(HashMap::new()));
-    let plain = std::env::var_os("WIRE_VIEW_PLAIN").is_some();
     let seen = stamps.clone();
-    let mut viewer: Box<dyn Viewer> = if std::env::var_os("WIRE_SOFTWARE_VIDEO").is_some() {
-        let mut viewer = SoftViewer::open(&title)?;
-        viewer.inspect(Box::new(move |picture, number| {
-            let rows = picture.data.iter().take(picture.width * 4 * stamp::ROWS);
-            let green: Vec<u8> = rows.skip(1).step_by(4).copied().collect();
-            if let Some(value) = stamp::read(&green, picture.width, picture.width) {
-                seen.borrow_mut().insert(number, value);
-            }
-        }));
-        Box::new(viewer)
+    let mut viewer = if std::env::var_os("WIRE_VIEW_PLAIN").is_some() {
+        desktop::open_viewer(&title, false)?
     } else {
-        let mut viewer = GpuViewer::open(&title)?;
-        if !plain {
-            // Costs CPU: the picture is copied out of the GPU to read the stamp.
-            viewer.inspect(Box::new(move |frame, number| {
-                if let Ok((brightness, stride)) = frame.brightness(stamp::ROWS)
-                    && let Some(value) = stamp::read(&brightness, stride, frame.size().0 as usize)
-                {
-                    seen.borrow_mut().insert(number, value);
-                }
-            }));
-        }
-        Box::new(viewer)
+        desktop::open_measuring_viewer(&title, move |number, stamp| {
+            seen.borrow_mut().insert(number, stamp);
+        })?
     };
     let (mut link, answer) = runtime.block_on(transport::answer(&offer, &IceServers::default()))?;
     write(folder.join("answer"), &answer);
@@ -195,7 +216,8 @@ fn view(runtime: &tokio::runtime::Runtime, folder: &Path) -> Result<()> {
         list
     };
     let gaps = sorted(news.windows(2).map(|pair| (pair[1].1 - pair[0].1) as f64 / 1000.0).collect());
-    let ages = sorted(news.iter().map(|(stamp, at)| *at as f64 / 1000.0 - f64::from(*stamp)).collect());
+    let ahead: f64 = std::env::var("CLOCK").map_or(0.0, |ms| ms.parse().expect("a number"));
+    let ages = sorted(news.iter().map(|(stamp, at)| *at as f64 / 1000.0 - f64::from(*stamp) + ahead).collect());
     println!(
         "viewer: {:.1} different pictures shown per second, gaps p99 {:.0} ms, longest {:.0} ms, over 100 ms: {}, \
          drawn to shown {:.0} ms (p95 {:.0}), CPU {cpu:.1} % of a core, {stats:?}",

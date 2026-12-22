@@ -11,6 +11,7 @@ use super::memory_file;
 use super::window::Window;
 use crate::playout::Queue;
 use crate::software::{Decoded, SoftDecoder};
+use crate::stamp;
 use crate::video::{Encoded, Result, Shown, Viewer};
 
 /// The best viewer this computer can run. `software` skips the GPU.
@@ -22,6 +23,32 @@ pub fn open(title: &str, software: bool) -> Result<Box<dyn Viewer>> {
         }
     }
     Ok(Box::new(SoftViewer::open(title)?))
+}
+
+/// A viewer that reads the stamp of every picture (see `stamp`) and tells it with the number of the picture. Costs CPU.
+pub fn open_measuring(
+    title: &str,
+    software: bool,
+    mut tell: impl FnMut(u64, u32) + 'static,
+) -> Result<Box<dyn Viewer>> {
+    if software {
+        let mut viewer = SoftViewer::open(title)?;
+        viewer.inspect(Box::new(move |picture, number| {
+            if let Some(stamp) = stamp::read_pixels(&picture.data, picture.width * 4, picture.width) {
+                tell(number, stamp);
+            }
+        }));
+        return Ok(Box::new(viewer));
+    }
+    let mut viewer = GpuViewer::open(title)?;
+    viewer.inspect(Box::new(move |frame, number| {
+        if let Ok((brightness, stride)) = frame.brightness(stamp::ROWS)
+            && let Some(stamp) = stamp::read(&brightness, stride, frame.size().0 as usize)
+        {
+            tell(number, stamp);
+        }
+    }));
+    Ok(Box::new(viewer))
 }
 
 pub struct GpuViewer {

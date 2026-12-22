@@ -1,10 +1,3 @@
-//! capture list
-//! capture monitor <name> <fps> <seconds>
-//! capture window <part of the title> <fps> <seconds>
-//! capture camera <device> <seconds>          switches the webcam on for that time
-//!   COLOURS=1 also decodes and prints the average colour. Costs CPU.
-//!
-//! Prints frame rate, CPU use and latency. Encoded frames are counted and thrown away.
 use std::time::Duration;
 
 use wire_media::desktop::open_camera;
@@ -15,7 +8,7 @@ use wire_media::stamp;
 
 const BITRATE: u32 = 20_000_000;
 
-fn main() {
+pub fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let result = match words[..] {

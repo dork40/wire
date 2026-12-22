@@ -36,6 +36,12 @@ pub fn read(brightness: &[u8], stride: usize, width: usize) -> Option<u32> {
     (word(value) == word_read).then_some(value)
 }
 
+/// The same from the top rows of a picture with 4 bytes per pixel.
+pub fn read_pixels(pixels: &[u8], stride: usize, width: usize) -> Option<u32> {
+    let green: Vec<u8> = pixels.iter().take(stride * ROWS).skip(1).step_by(4).copied().collect();
+    read(&green, stride / 4, width)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
