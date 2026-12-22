@@ -22,7 +22,7 @@ Test files are in `crates/wire-cli/tests/`. All of this is Linux; Windows is not
 | /share with its options, stats, pause, resume, stop, leave | done | share.rs, made-up pictures |
 | /share --audio, --no-audio | done | voice.rs, both directions with Python, virtual devices; Linux only |
 | /camera | done | share.rs, made-up camera |
-| /group list, create, open, members, accept, invite, kick, admin, member, leave | done | python_chat.rs, commands.rs; invite and member only by hand-off to the same request as Python |
+| /group list, create, open, members, accept, invite, kick, admin, member, leave | done | python_chat.rs, commands.rs |
 | /group pin, unpin, pins, jump | done | commands.rs pins_and_members_of_a_group |
 | /discover, /friends, /friend | done | commands.rs, python_chat.rs |
 | /block, /unblock, /blocked | done | commands.rs people_and_security |

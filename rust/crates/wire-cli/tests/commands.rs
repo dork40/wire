@@ -213,6 +213,14 @@ fn pins_and_members_of_a_group() {
     ask_until(&mut a, "/group members duo", "btest2 [online admin]");
     a.send("/group kick duo btest2");
     b.wait("you were removed from that group");
+    a.send("/group invite duo btest2");
+    b.wait("invited you to group duo");
+    b.send("/group accept duo");
+    ask_until(&mut a, "/group members duo", "btest2 [online]");
+    a.send("/group admin duo btest2");
+    ask_until(&mut a, "/group members duo", "btest2 [online admin]");
+    a.send("/group member duo btest2");
+    ask_until(&mut a, "/group members duo", "btest2 [online]");
     a.send("/group leave duo");
     a.wait("left group duo");
     a.send("/group pins duo");
