@@ -64,6 +64,10 @@
   Before, Wire said "room open" but went on sending what you typed to the old chat.
   If you go on writing there before they connect, you stay, and Wire says
   `/room <name>` switches.
+- When `/connect`, `/open` or `/accept` fails, Wire no longer waits for that person.
+  Before, a much later connection from them still switched the chat.
+- `/voice ptt <key>` also refuses a key that does not exist where Wire cannot read
+  the keyboard. Before, a typo was saved there and sent to your other devices.
 - Opening a room with someone from a group who had just restarted Wire or lost the
   network could end in a dead room, or in "could not reach", until `/open` was typed
   again. A screen share from them was then refused.
