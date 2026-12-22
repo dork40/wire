@@ -22,6 +22,12 @@ pub struct NackRegister {
 
     /// Range of seq numbers considered NACK reporting.
     active: Option<Range<SeqNo>>,
+
+    /// Wire: packets the sender keeps for repeating. Older ones are not worth asking for.
+    history: Option<u64>,
+
+    /// Wire: smoothed time from a request to its answer.
+    round_trip: Option<Duration>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -65,6 +71,8 @@ struct NackIterator<'a> {
     reg: &'a mut NackRegister,
     next: u64,
     end: u64,
+    /// Wire: the oldest packet the sender still has.
+    oldest: u64,
     now: Instant,
     retry_interval: Duration,
 }
@@ -73,7 +81,7 @@ impl<'a> Iterator for NackIterator<'a> {
     type Item = NackEntry;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.next = (self.next..=self.end).find(|s| {
+        self.next = (self.next.max(self.oldest)..=self.end).find(|s| {
             self.reg
                 .packet((*s).into())
                 .is_nack_due(self.now, self.retry_interval)
@@ -108,6 +116,8 @@ impl NackRegister {
         let mut n = NackRegister {
             packets: vec![PacketStatus::default(); BUFFER_SIZE as usize],
             active: None,
+            history: None,
+            round_trip: None,
         };
 
         if let Some(seq) = max_seq_no {
@@ -115,6 +125,31 @@ impl NackRegister {
         }
 
         n
+    }
+
+    pub fn set_history(&mut self, packets: Option<u64>) {
+        self.history = packets;
+    }
+
+    /// The oldest packet the sender can still repeat.
+    fn oldest(&self, end: u64) -> u64 {
+        self.history.map_or(0, |packets| (end + 1).saturating_sub(packets))
+    }
+
+    /// Called before `update` with every packet, to measure how long an answer takes.
+    pub fn repaired(&mut self, seq: SeqNo, now: Instant) {
+        if !self.active.as_ref().is_some_and(|active| (active.start..=active.end).contains(&seq)) {
+            return;
+        }
+        let packet = self.packet(seq);
+        if let (false, 1, Some(asked)) = (packet.received, packet.nack_count, packet.last_nack_at) {
+            let sample = now.saturating_duration_since(asked);
+            self.round_trip = Some(self.round_trip.map_or(sample, |old| (old * 7 + sample) / 8));
+        }
+    }
+
+    pub fn round_trip(&self) -> Option<Duration> {
+        self.round_trip
     }
 
     pub fn accepts(&self, seq: SeqNo) -> bool {
@@ -199,7 +234,8 @@ impl NackRegister {
             return false;
         };
 
-        (*active.start..=*active.end).any(|seq| self.packet(seq.into()).needs_nack())
+        let start = (*active.start).max(self.oldest(*active.end));
+        (start..=*active.end).any(|seq| self.packet(seq.into()).needs_nack())
     }
 
     /// Create NACK reports for packets whose requests are due.
@@ -213,14 +249,16 @@ impl NackRegister {
     ) -> Option<impl Iterator<Item = Nack>> {
         let retry_interval = rtt.unwrap_or(DEFAULT_RTT).saturating_add(NACK_RETRY_MARGIN);
         let Range { start, end } = self.active.clone()?;
+        let oldest = self.oldest(*end);
         let start =
-            (*start..=*end).find(|s| self.packet((*s).into()).is_nack_due(now, retry_interval))?;
+            ((*start).max(oldest)..=*end).find(|s| self.packet((*s).into()).is_nack_due(now, retry_interval))?;
 
         Some(
             ReportList::lists_from_iter(NackIterator {
                 reg: self,
                 next: start,
                 end: *end,
+                oldest,
                 now,
                 retry_interval,
             })
@@ -248,10 +286,21 @@ impl NackRegister {
         let Some(active) = &self.active else {
             return fallback;
         };
+        let oldest = self.oldest(*active.end);
+        let answer = rtt.unwrap_or(DEFAULT_RTT).saturating_add(NACK_RETRY_MARGIN);
         let mut deadline = None;
         for seq in *range.start.max(active.start)..*range.end.min(active.end) {
             let packet = self.packet(seq.into());
             if packet.received {
+                continue;
+            }
+            if seq < oldest {
+                // Forgotten by the sender. Only an answer already on its way can help.
+                let at = match packet.last_nack_at {
+                    Some(asked) => asked.checked_add(answer)?,
+                    None => candidate_received.checked_add(NACK_RETRY_MARGIN)?,
+                };
+                deadline = Some(deadline.map_or(at, |previous: Instant| previous.max(at)));
                 continue;
             }
             if packet.needs_nack() {
@@ -995,5 +1044,68 @@ mod test {
             reports[1].blp, 0,
             "No missing packets in blp bits following 19"
         );
+    }
+}
+
+/// Changes for Wire, see WIRE.md.
+#[cfg(test)]
+mod wire_test {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    fn asked(reg: &mut NackRegister, now: Instant) -> usize {
+        reg.nack_reports(now, None).into_iter().flatten().count()
+    }
+
+    #[test]
+    fn a_packet_the_sender_has_forgotten_is_not_asked_for() {
+        let mut reg = NackRegister::new(None);
+        reg.set_history(Some(128));
+        reg.update(10.into());
+        reg.update(12.into());
+        let start = Instant::now();
+        assert_eq!(asked(&mut reg, start), 1);
+        reg.update(138.into());
+        for seq in 13..138 {
+            reg.update(seq.into());
+        }
+        assert_eq!(asked(&mut reg, start + 100 * MS), 1, "127 packets ago");
+        reg.update(139.into());
+        assert_eq!(asked(&mut reg, start + 200 * MS), 0, "128 packets ago");
+        assert!(!reg.has_pending_nacks());
+        // The answer to the last request may still be on its way, no longer than a round trip.
+        let deadline = reg.recovery_deadline(10.into()..12.into(), start, Some(10 * MS));
+        assert_eq!(deadline, Some(start + 100 * MS + 15 * MS));
+    }
+
+    #[test]
+    fn a_packet_that_was_never_in_reach_is_given_up_at_once() {
+        let mut reg = NackRegister::new(None);
+        reg.set_history(Some(128));
+        reg.update(10.into());
+        reg.update(300.into());
+        let start = Instant::now();
+        let deadline = reg.recovery_deadline(10.into()..12.into(), start, None);
+        assert_eq!(deadline, Some(start + 5 * MS));
+    }
+
+    #[test]
+    fn repeats_measure_the_round_trip() {
+        let mut reg = NackRegister::new(None);
+        reg.update(10.into());
+        reg.update(12.into());
+        let start = Instant::now();
+        assert_eq!(reg.round_trip(), None);
+        assert_eq!(asked(&mut reg, start), 1);
+        reg.repaired(11.into(), start + 12 * MS);
+        reg.update(11.into());
+        assert_eq!(reg.round_trip(), Some(12 * MS));
+        // After two requests nobody knows which one was answered.
+        reg.update(14.into());
+        assert_eq!(asked(&mut reg, start + 20 * MS), 1);
+        assert_eq!(asked(&mut reg, start + 100 * MS), 1);
+        reg.repaired(13.into(), start + 101 * MS);
+        assert_eq!(reg.round_trip(), Some(12 * MS));
     }
 }

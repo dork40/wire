@@ -18,8 +18,13 @@ use crate::video::{Encoded, Result};
 const CONNECT_LIMIT: Duration = Duration::from_secs(40);
 /// A lost path may come back (Wi-Fi roaming).
 const RECONNECT_GRACE: Duration = Duration::from_secs(10);
-/// Until a keyframe arrives it is asked for again this often. The request or the answer can get lost.
-const KEYFRAME_RETRY: Duration = Duration::from_millis(150);
+/// Until a keyframe arrives it is asked for again after this and one and a half round trips. The request or
+/// the answer can get lost. The time is what a sender needs to encode and send one.
+const KEYFRAME_RETRY: Duration = Duration::from_millis(50);
+/// The Python client keeps this many packets for repeating (`RTP_HISTORY_SIZE` in aiortc).
+const PYTHON_HISTORY: u64 = 128;
+/// Until it is measured.
+const FIRST_ROUND_TRIP: Duration = Duration::from_millis(60);
 /// Timers wake us up to a millisecond late, but packets are paced in much smaller steps. What is due
 /// within this time is therefore done at once.
 const STEP: Duration = Duration::from_millis(1);
@@ -125,12 +130,18 @@ pub async fn answer(offer: &str, servers: &IceServers) -> Result<(Incoming, Stri
     let network = Network::open(servers).await.map_err(text)?;
     let mut rtc = builder().build(Instant::now());
     network.add_candidates(&mut rtc);
+    let repeats_apart = has_rtx(&offer.to_sdp_string());
     let answer = rtc.sdp_api().accept_offer(offer).map_err(text)?;
     // Enough for a hiccup of the decoder. When it falls further behind, pictures are dropped.
     let (to_decoder, pictures) = mpsc::channel(8);
     let (stats_out, stats) = mpsc::unbounded_channel();
-    tokio::spawn(Driver::new(rtc, network).receive(to_decoder, stats_out));
+    tokio::spawn(Driver::new(rtc, network).receive(to_decoder, stats_out, repeats_apart));
     Ok((Incoming { pictures, stats }, answer.to_sdp_string()))
+}
+
+/// Whether the sender repeats packets in a stream of their own.
+fn has_rtx(offer: &str) -> bool {
+    offer.lines().any(|line| line.starts_with("a=rtpmap:") && line.to_ascii_lowercase().contains(" rtx/"))
 }
 
 struct Driver {
@@ -258,6 +269,7 @@ impl Driver {
         mut self,
         pictures: mpsc::Sender<Encoded>,
         out: mpsc::UnboundedSender<Stats>,
+        repeats_apart: bool,
     ) -> std::result::Result<(), RtcError> {
         self.tick()?;
         let mut stats = Stats::default();
@@ -275,6 +287,7 @@ impl Driver {
                         // client offers none, but repeats packets in the main stream.
                         if let Some(stream) = self.rtc.direct_api().stream_rx_by_mid(added.mid, None) {
                             stream.suppress_nack(false);
+                            stream.set_repeat_history((!repeats_apart).then_some(PYTHON_HISTORY));
                         }
                     }
                     Ok(Event::MediaData(data)) => {
@@ -312,7 +325,9 @@ impl Driver {
                 && let Some(mid) = video
             {
                 let now = Instant::now();
-                if asked.is_none_or(|at| at + KEYFRAME_RETRY <= now) {
+                let round_trip = self.rtc.direct_api().stream_rx_by_mid(mid, None).and_then(|rx| rx.round_trip());
+                let retry = KEYFRAME_RETRY + round_trip.unwrap_or(FIRST_ROUND_TRIP) * 3 / 2;
+                if asked.is_none_or(|at| at + retry <= now) {
                     asked = Some(now);
                     if let Some(mut writer) = self.rtc.writer(mid)
                         && writer.request_keyframe(None, KeyframeRequestKind::Pli).is_ok()
@@ -321,7 +336,7 @@ impl Driver {
                     }
                     continue;
                 }
-                deadline = deadline.min(asked.unwrap_or(now) + KEYFRAME_RETRY);
+                deadline = deadline.min(asked.unwrap_or(now) + retry);
             }
             tokio::select! {
                 datagram = self.network.receive() => self.arrived(datagram)?,
@@ -332,5 +347,17 @@ impl Driver {
                 () = sleep_until(deadline.into()) => self.tick()?,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn our_own_offer_has_a_stream_for_repeats_and_the_python_one_does_not() {
+        let (_, ours) = offer(&IceServers::default(), 1_000_000).await.unwrap();
+        assert!(has_rtx(&ours));
+        assert!(!has_rtx("v=0\r\na=rtpmap:99 H264/90000\r\na=fmtp:99 packetization-mode=1\r\n"));
     }
 }

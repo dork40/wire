@@ -100,6 +100,7 @@ impl ReceiverRegister {
             self.first = Some(seq);
         }
 
+        self.nack.repaired(seq, arrival);
         let new = self.nack.update(seq);
 
         if new {
@@ -111,6 +112,14 @@ impl ReceiverRegister {
         }
 
         new
+    }
+
+    pub fn set_history(&mut self, packets: Option<u64>) {
+        self.nack.set_history(packets);
+    }
+
+    pub fn round_trip(&self) -> Option<Duration> {
+        self.nack.round_trip()
     }
 
     pub fn recovery_deadline(

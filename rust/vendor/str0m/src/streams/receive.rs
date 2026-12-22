@@ -58,6 +58,9 @@ pub struct StreamRx {
     /// Defaults to false.
     suppress_nack: bool,
 
+    /// Wire: packets the sender keeps for repeating, when that is known to be few.
+    repeat_history: Option<u64>,
+
     /// Timestamp when we got some indication of remote using this stream.
     last_used: Instant,
 
@@ -169,6 +172,7 @@ impl StreamRx {
             midrid,
             cname: None,
             suppress_nack,
+            repeat_history: None,
             last_used: already_happened(),
             last_clock_rate: None,
             sender_info: None,
@@ -255,6 +259,19 @@ impl StreamRx {
     /// desirable to manually suppress NACK sending regardless of RTX setting.
     pub fn suppress_nack(&mut self, suppress: bool) {
         self.suppress_nack = suppress;
+    }
+
+    /// Wire: how many packets the sender keeps for repeating. A lost packet is given up when
+    /// that many newer ones have arrived, instead of after all requests.
+    pub fn set_repeat_history(&mut self, packets: Option<u64>) {
+        self.repeat_history = packets;
+    }
+
+    /// Wire: the round trip time, from reports or else from answered repeat requests.
+    pub fn round_trip(&self) -> Option<Duration> {
+        self.stats
+            .rtt
+            .or_else(|| self.register.as_ref().and_then(|register| register.round_trip()))
     }
 
     fn is_audio(&self) -> bool {
@@ -805,7 +822,7 @@ impl StreamRx {
     ) -> Option<Instant> {
         if !self.suppress_nack {
             if let Some(register) = &self.register {
-                return register.recovery_deadline(range, received, self.stats.rtt);
+                return register.recovery_deadline(range, received, self.round_trip());
             }
         }
         let rtt = self.stats.rtt.unwrap_or(super::register_nack::DEFAULT_RTT);
@@ -843,10 +860,11 @@ impl StreamRx {
             return None;
         }
 
-        let nacks = self
-            .register
-            .as_mut()
-            .and_then(|r| r.nack_report(now, self.stats.rtt))?;
+        let rtt = self.round_trip();
+        let nacks = self.register.as_mut().and_then(|r| {
+            r.set_history(self.repeat_history);
+            r.nack_report(now, rtt)
+        })?;
 
         for mut nack in nacks {
             nack.sender_ssrc = sender_ssrc;

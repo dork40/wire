@@ -1,6 +1,6 @@
 # Changed copy of str0m 0.26.0
 
-From crates.io, without examples and tests. Four constants differ, everything else is the original:
+From crates.io, without examples and tests. Four constants differ:
 
 | | original | here |
 |---|---|---|
@@ -13,5 +13,12 @@ A lost packet is asked for again only while it is among the last `MAX_MISORDER` 
 sends about 1200 packets a second, so 100 packets are 80 ms: often less than one repeat request takes. After that
 the picture is given up and the share stands still until a keyframe arrives. Measurements: DECISIONS.md, section 8.
 
-To update: copy the new version, apply the four changes, run the share benchmark with loss. If str0m makes them
+Added, marked `Wire:` in the source (`register_nack.rs`, `register.rs`, `receive.rs`), tested by `scripts/test_str0m.sh`:
+
+- `StreamRx::set_repeat_history`: the sender keeps only so many packets for repeating. A lost packet is given up once
+  that many newer ones have arrived. aiortc keeps 128; without this, a gap was noticed 0.57 s late.
+- `StreamRx::round_trip`: the round trip time measured from answered repeat requests when the other side sends no
+  reports for it (aiortc does not). Retries then come after 15 ms instead of 45 ms on a 10 ms path.
+
+To update: copy the new version, apply the changes, run the share benchmark with loss. If str0m makes them
 configurable, delete this folder and the `[patch]` in `rust/Cargo.toml`.

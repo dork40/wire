@@ -153,18 +153,24 @@ delay each way, everything on one laptop, 15 to 20 s per run.
 
 | direction | loss | per second | longest gap | counted |
 |---|---|---|---|---|
-| Python -> Rust | 0 % | 60.0 | 36 ms | on the screen |
-| Python -> Rust | 2 % | 36.4 (repeat: 41.6, 40.2) | 1442 ms | on the screen |
-| Python -> Rust | 5 % | 17.8 (repeat: 25.5, 18.0) | 2054 ms | on the screen |
+| Python -> Rust | 0 % | 59.7 | 36 ms | on the screen |
+| Python -> Rust | 2 %, three runs of 30 s | 56.2, 56.2, 55.8 | 303, 194, 188 ms | on the screen |
+| Python -> Rust | 5 %, 30 s | 55.7 | 315 ms | on the screen |
+| the same before the change below | 2 / 5 % | 36 to 42 / 18 to 26 | 1.3 to 2.1 s | on the screen |
 | Rust -> Python, its window open | 0 % | 32.0 (42.3 decoded) | 67 ms | captured from its window |
 | Rust -> Python, no window | 0 % | 55.9 | 62 ms | decoded only |
 | Rust -> Python, no window | 2 % | 53.5 | 474 ms | decoded only |
 | Python -> Python, no window | 0 / 2 / 5 % | 58.3 / 55.4 / 50.5 | 505 / 541 / 1829 ms | decoded only |
 
-- **With loss, Python -> Rust is not good enough.** aiortc offers no RTX, so str0m asked for no repeats at all; now it
-  does (3.4 -> about 40 per second at 2 %). aiortc keeps only 128 packets for repeating, about 0.1 s, which may be the
-  remaining limit; not proven. Rust drops pictures until the next keyframe, aiortc may decode damaged ones, so the
-  Python -> Python row does not compare directly.
+- **Python -> Rust with loss.** Every repeat request was logged inside the Python sender. All losses in ordinary
+  pictures (about 16 packets) are repaired, mostly by the first request, 15 ms after sending. What cannot be repaired
+  are the keyframes: every 2 s the Python client's VA-API encoder makes one of 400 to 500 packets, sent within 8 to 17 ms,
+  while aiortc remembers 128 packets, 3 ms of that. All but a few of the packets that were never repeated belonged to such pictures (the
+  others were sent just before one). At 2 % loss a picture of 500 packets practically never arrives whole.
+- The receiver can only notice that sooner. It waited for ten requests, 0.57 s, before it asked for a new keyframe. Now
+  it gives a packet up once 128 newer ones have arrived, measures the round trip from answered requests, and asks for
+  keyframes every 50 ms plus 1.5 round trips. The gaps of 100 to 300 ms at those keyframes that remain are **the
+  sender's limit** (4 to 5 in 10 s); smaller keyframes or a longer memory would need a change in the Python client.
 - Showing damaged pictures instead of waiting was tried and gave no improvement, so it is not in the code.
 - With Python's window open the Rust sender itself falls to about 42 per second. Hyprland used up to 94 % of a core
   then. Whether that is only because both ends share one laptop needs two computers.
