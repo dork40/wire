@@ -115,7 +115,11 @@ impl Files {
                 );
             }
             TransferEvent::Paused { id, name } => {
-                println!("{} is not complete: open a room with {peer} again and type /file resume {}", printable(&name), &id[..CODE]);
+                println!(
+                    "{} is not complete: open a room with {peer} again and type /file resume {}",
+                    printable(&name),
+                    &id[..CODE]
+                );
                 self.paused.insert(id, peer.to_owned());
             }
             TransferEvent::Failed { name, why } => println!("{}: {why}", printable(&name)),
@@ -163,7 +167,9 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("a b.txt");
         std::fs::write(&file, "").unwrap();
-        for text in [format!("{}", file.display()), format!(" \"{}\" ", file.display()), format!("'{}'", file.display())] {
+        for text in
+            [format!("{}", file.display()), format!(" \"{}\" ", file.display()), format!("'{}'", file.display())]
+        {
             assert_eq!(path_from(&text).unwrap(), file);
         }
         assert!(path_from("~/").is_ok() && path_from("/no/such/file").is_err());

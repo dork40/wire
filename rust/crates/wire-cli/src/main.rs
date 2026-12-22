@@ -135,7 +135,17 @@ async fn main() {
     let (calls, call_news) = Calls::new();
     calls.listen_for_keys();
     let lines = Lines::new();
-    let mut app = App { lines, client: None, room: None, show_groups: false, shares, news, calls, files: Files::default(), call_news };
+    let mut app = App {
+        lines,
+        client: None,
+        room: None,
+        show_groups: false,
+        shares,
+        news,
+        calls,
+        files: Files::default(),
+        call_news,
+    };
     while let Some(input) = app.next().await {
         match input {
             Input::Event(event) => app.show(event).await,

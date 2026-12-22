@@ -14,10 +14,10 @@ use wire_core::directory::{
 use wire_core::frame::{Decoder, Frame, encode_json};
 use wire_core::identity::{Account, Unlocked};
 use wire_core::room::{Received, Room, RoomEvent, SharedTransfers, TransferOrder};
-use wire_core::transfer::Transfers;
 use wire_core::session::{CAMERA, Handshake, Hello, Session, VOICE_CHANNEL};
 use wire_core::share::ShareSignal;
 use wire_core::store::{DataDir, History, Record};
+use wire_core::transfer::Transfers;
 use wire_core::voice::VoiceSignal;
 use wire_core::{Error, MAX_MESSAGE_CHARS, Result, new_id};
 
@@ -101,6 +101,10 @@ enum Command {
     Share {
         peer: String,
         signal: Value,
+    },
+    Transfer {
+        peer: String,
+        order: TransferOrder,
     },
     Voice {
         peer: String,

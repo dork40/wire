@@ -102,7 +102,7 @@ impl Room {
 
     /// The next piece of a file that is being sent.
     pub fn next_piece(&mut self) -> Result<Received> {
-        let outcome = self.transfers().next();
+        let outcome = self.transfers().next_piece();
         self.outcome(outcome)
     }
 
@@ -257,7 +257,11 @@ impl Room {
                     })?;
                 changed.then_some(RoomEvent::Reacted { id, reaction })
             }
-            "file_offer" | "file_relay_accept" | "file_relay_decline" | "file_relay_complete" | "file_relay_abort"
+            "file_offer"
+            | "file_relay_accept"
+            | "file_relay_decline"
+            | "file_relay_complete"
+            | "file_relay_abort"
             | "image_abort" => {
                 let outcome = self.transfers().control(control);
                 return self.outcome(outcome);
@@ -298,16 +302,19 @@ mod tests {
         let (ha, hb) = (Handshake::start(&a, 1000).unwrap(), Handshake::start(&b, 1000).unwrap());
         let (hello_a, hello_b) = (ha.hello().clone(), hb.hello().clone());
         let (data, vault) = (DataDir::new(folder), Vault::new(&[9; 32]));
+        let transfers = |name: &str| Arc::new(Mutex::new(Transfers::new(folder.join("downloads").join(name))));
         (
             Room::new(
                 "alice",
                 ha.finish(&a, &hello_b, "bob", 1000).unwrap(),
                 data.history("alice", "bob", &vault).unwrap(),
+                transfers("alice"),
             ),
             Room::new(
                 "bob",
                 hb.finish(&b, &hello_a, "alice", 1000).unwrap(),
                 data.history("bob", "alice", &vault).unwrap(),
+                transfers("bob"),
             ),
         )
     }
@@ -375,19 +382,12 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let (mut a, mut b) = rooms(folder.path());
         let id = "a".repeat(32);
-        for (channel, offer, answer) in [
-            (
-                Kind::Control,
-                json!({"kind": "webrtc_offer", "id": id, "offer": {}}),
-                json!({"kind": "webrtc_decline", "id": id}),
-            ),
-        ] {
-            let wire = a.session.seal_json(channel, &offer).unwrap();
-            let received = deliver(&mut b, &wire);
-            assert!(matches!(received.event, Some(RoomEvent::Declined(_))));
-            let mut decoder = Decoder::default();
-            decoder.push(&received.reply.unwrap());
-            assert_eq!(a.session.open(&decoder.next().unwrap().unwrap()).unwrap().json().unwrap(), answer);
-        }
+        let offer = json!({"kind": "webrtc_offer", "id": id, "offer": {}});
+        let received = deliver(&mut b, &a.session.seal_json(Kind::Control, &offer).unwrap());
+        assert!(matches!(received.event, Some(RoomEvent::Declined(_))));
+        let mut decoder = Decoder::default();
+        decoder.push(&received.reply.unwrap());
+        let answer = a.session.open(&decoder.next().unwrap().unwrap()).unwrap().json().unwrap();
+        assert_eq!(answer, json!({"kind": "webrtc_decline", "id": id}));
     }
 }

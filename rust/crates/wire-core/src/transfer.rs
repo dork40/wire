@@ -1,9 +1,9 @@
 //! Files and images: offers, sending in pieces, receiving with checks (PROTOCOL.md, section 8).
 //!
 //! `Transfers` belongs to a person, not to a connection. What was interrupted goes on in the next room with them.
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -34,15 +34,40 @@ pub enum What {
 
 #[derive(Debug, PartialEq)]
 pub enum TransferEvent {
-    Offered { id: String, what: What, name: String, size: u64, contents: Vec<String> },
-    Declined { name: String },
+    Offered {
+        id: String,
+        what: What,
+        name: String,
+        size: u64,
+        contents: Vec<String>,
+    },
+    Declined {
+        name: String,
+    },
     /// They have it, complete and checked. Images are not confirmed: they are only sent.
-    Sent { name: String },
-    Received { what: What, path: PathBuf },
-    Progress { sending: bool, name: String, done: u64, size: u64, bytes_per_second: f64 },
+    Sent {
+        name: String,
+    },
+    Received {
+        what: What,
+        path: PathBuf,
+    },
+    Progress {
+        sending: bool,
+        name: String,
+        done: u64,
+        size: u64,
+        bytes_per_second: f64,
+    },
     /// `/file resume` goes on with it.
-    Paused { id: String, name: String },
-    Failed { name: String, why: String },
+    Paused {
+        id: String,
+        name: String,
+    },
+    Failed {
+        name: String,
+        why: String,
+    },
 }
 
 /// Something to send, encrypted by `seal`.
@@ -96,7 +121,10 @@ impl Prepared {
         if !path.is_file() {
             return Err(Error::Invalid("there is no such file or folder"));
         }
-        let name = path.file_name().and_then(|name| name.to_str()).ok_or(Error::Invalid("the name of the file is not text"))?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(Error::Invalid("the name of the file is not text"))?;
         let name = name.to_owned();
         let what = if is_image(&name) { What::Image } else { What::File };
         let mut file = File::open(&path)?;
@@ -106,14 +134,25 @@ impl Prepared {
             What::File if size > MAX_FILE => return Err(Error::Invalid("files can have 2 GB at most")),
             _ => {}
         }
-        let mut hash = Sha256::new();
-        std::io::copy(&mut file, &mut hash)?;
+        let sha256 = digest(&mut file)?;
         let contents = if extension(&name) == "zip" { contents(&path) } else { Vec::new() };
-        Ok(Prepared { path, name, size, sha256: hex::encode(hash.finalize()), what, contents, temporary })
+        Ok(Prepared { path, name, size, sha256, what, contents, temporary })
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+}
+
+fn digest(file: &mut File) -> std::io::Result<String> {
+    let mut hash = Sha256::new();
+    let mut piece = vec![0; 1 << 20];
+    loop {
+        let read = file.read(&mut piece)?;
+        if read == 0 {
+            return Ok(hex::encode(hash.finalize()));
+        }
+        hash.update(&piece[..read]);
     }
 }
 
@@ -130,7 +169,8 @@ fn contents(path: &Path) -> Vec<String> {
     let Some(archive) = File::open(path).ok().and_then(|file| zip::ZipArchive::new(file).ok()) else {
         return vec!["[Could not read ZIP contents]".into()];
     };
-    archive.file_names().filter(|name| !name.ends_with('/')).take(MOST_CONTENTS).map(str::to_owned).collect()
+    let names = archive.file_names().filter_map(|name| Some(name.ok()?.into_owned()));
+    names.filter(|name| !name.ends_with('/')).take(MOST_CONTENTS).collect()
 }
 
 fn pack(folder: &Path, scratch: &Path) -> Result<PathBuf> {
@@ -264,10 +304,19 @@ impl Transfers {
     pub fn answer(&mut self, code: &str, what: What, accept: bool) -> Result<TransferFrame> {
         let ids = self.offers.iter().filter(|(_, offer)| offer.what == what).map(|(id, _)| id);
         let id = only(ids, code).ok_or(Error::Invalid("nothing with that code is offered"))?;
-        let Some(offer) = self.offers.remove(&id) else { return Err(Error::Invalid("nothing with that code is offered")) };
+        let Some(offer) = self.offers.remove(&id) else {
+            return Err(Error::Invalid("nothing with that code is offered"));
+        };
         if accept {
             let folder = if what == What::Image { self.downloads.clone() } else { self.downloads.join("Files") };
-            self.incoming.insert(id.clone(), Download::new(&folder, &id, offer)?);
+            // Without a place to write it, the offer stays and can still be declined.
+            match Download::new(&folder, &id, offer) {
+                Ok(download) => drop(self.incoming.insert(id.clone(), download)),
+                Err((offer, error)) => {
+                    self.offers.insert(id, offer);
+                    return Err(error);
+                }
+            }
         }
         Ok(match (what, accept) {
             (What::File, true) => control("file_relay_accept", &id),
@@ -282,7 +331,9 @@ impl Transfers {
     pub fn resume(&mut self, code: &str) -> Result<TransferFrame> {
         let ids = self.incoming.iter().filter(|(_, download)| download.paused).map(|(id, _)| id);
         let id = only(ids, code).ok_or(Error::Invalid("no paused transfer with that code"))?;
-        let Some(download) = self.incoming.get_mut(&id) else { return Err(Error::Invalid("no paused transfer with that code")) };
+        let Some(download) = self.incoming.get_mut(&id) else {
+            return Err(Error::Invalid("no paused transfer with that code"));
+        };
         download.paused = false;
         download.pace = Pace::new(download.written);
         let accept = json!({"kind": "file_relay_accept", "id": id, "offset": download.written});
@@ -294,7 +345,7 @@ impl Transfers {
     }
 
     /// The next piece of whatever is being sent.
-    pub fn next(&mut self) -> Outcome {
+    pub fn next_piece(&mut self) -> Outcome {
         let Some(id) = self.running.pop_front() else { return (None, None) };
         let Some(upload) = self.uploads.get_mut(&id) else { return (None, None) };
         let what = upload.prepared.what;
@@ -371,7 +422,8 @@ impl Transfers {
             ("decline", What::Image) => return self.declined(id, What::Image),
             _ => {}
         }
-        let Some(download) = self.incoming.get_mut(id).filter(|download| download.offer.what == what && !download.paused)
+        let Some(download) =
+            self.incoming.get_mut(id).filter(|download| download.offer.what == what && !download.paused)
         else {
             return (None, None);
         };
@@ -401,7 +453,8 @@ impl Transfers {
             let name = offer["name"].as_str().filter(|name| !name.is_empty() && name.len() < 1000)?;
             let limit = if what == What::Image { MAX_IMAGE } else { MAX_FILE };
             let size = offer["size"].as_u64().filter(|size| *size <= limit)?;
-            let is_hash = |text: &&str| text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            let is_hash =
+                |text: &&str| text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
             let sha256 = offer["sha256"].as_str().filter(is_hash)?.to_owned();
             (what == What::File || is_image(name)).then(|| Offer { what, name: name.to_owned(), size, sha256 })
         };
@@ -417,7 +470,8 @@ impl Transfers {
         };
         let contents = offer["contents"].as_array().into_iter().flatten().take(20);
         let contents = contents.filter_map(|name| Some(name.as_str()?.chars().take(200).collect())).collect();
-        let event = TransferEvent::Offered { id: id.to_owned(), what, name: safe_name(&good.name), size: good.size, contents };
+        let event =
+            TransferEvent::Offered { id: id.to_owned(), what, name: safe_name(&good.name), size: good.size, contents };
         self.offers.insert(id.to_owned(), good);
         (Some(event), None)
     }
@@ -526,11 +580,14 @@ impl Upload {
 }
 
 impl Download {
-    fn new(folder: &Path, id: &str, offer: Offer) -> Result<Download> {
-        fs::create_dir_all(folder)?;
+    /// Gives the offer back when it cannot be written, so that it can be answered again.
+    fn new(folder: &Path, id: &str, offer: Offer) -> std::result::Result<Download, (Offer, Error)> {
         let name = safe_name(&offer.name);
         let part = folder.join(format!(".{id}.part"));
-        let file = File::create_new(&part)?;
+        let file = match fs::create_dir_all(folder).and_then(|()| File::create_new(&part)) {
+            Ok(file) => file,
+            Err(error) => return Err((offer, error.into())),
+        };
         Ok(Download {
             target: folder.join(name),
             part,
@@ -595,7 +652,11 @@ impl Download {
         let name = safe_name(&self.offer.name);
         let complete = self.written == self.offer.size && hex::encode(self.hash.finalize()) == self.offer.sha256;
         drop(self.file);
-        let moved = if complete { place(&self.part, &self.target) } else { Err(Error::Invalid("the file did not arrive correctly")) };
+        let moved = if complete {
+            place(&self.part, &self.target)
+        } else {
+            Err(Error::Invalid("the file did not arrive correctly"))
+        };
         moved.map_err(|error| {
             let _ = fs::remove_file(&self.part);
             (name, error)
@@ -608,14 +669,18 @@ fn place(part: &Path, target: &Path) -> Result<PathBuf> {
     let text = |part: Option<&std::ffi::OsStr>| part.map(|part| part.to_string_lossy().into_owned());
     let (stem, end) = (text(target.file_stem()).unwrap_or_default(), text(target.extension()));
     let end = end.map(|end| format!(".{end}")).unwrap_or_default();
-    let names = std::iter::once(target.to_owned()).chain((2..10_000).map(|n| target.with_file_name(format!("{stem} ({n}){end}"))));
-    let used: HashSet<std::ffi::OsString> =
-        fs::read_dir(target.parent().unwrap_or(target))?.filter_map(|entry| Some(entry.ok()?.file_name())).collect();
+    let names = std::iter::once(target.to_owned())
+        .chain((2..10_000).map(|n| target.with_file_name(format!("{stem} ({n}){end}"))));
     for path in names {
-        if path.file_name().is_some_and(|name| used.contains(name)) {
-            continue;
+        // Takes the name first: this fails for everything that exists, links included. Then nobody else can get it.
+        match File::create_new(&path) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            taken => drop(taken?),
         }
-        fs::rename(part, &path)?;
+        if let Err(error) = fs::rename(part, &path) {
+            let _ = fs::remove_file(&path);
+            return Err(error.into());
+        }
         return Ok(path);
     }
     Err(Error::Invalid("there are too many files with that name"))
@@ -624,7 +689,10 @@ fn place(part: &Path, target: &Path) -> Result<PathBuf> {
 /// A plain file name from what somebody else wrote: no folders, nothing invisible, nothing Windows stumbles over.
 fn safe_name(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let allowed = |c: &char| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let allowed = |c: &char| {
+        !c.is_control()
+            && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
     let mut name: String = last.chars().filter(allowed).collect();
     let end = extension(&name);
     while name.len() > LONGEST_NAME {
@@ -636,7 +704,8 @@ fn safe_name(name: &str) -> String {
     // Hidden files and "..", and Windows drops dots and spaces at the end.
     let name = name.trim_start_matches(['.', ' ']).trim_end_matches(['.', ' ']);
     let stem = name.split('.').next().unwrap_or_default().trim().to_uppercase();
-    let numbered = |word: &str| stem.strip_prefix(word).is_some_and(|rest| rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit());
+    let numbered =
+        |word: &str| stem.strip_prefix(word).is_some_and(|rest| rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit());
     let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str()) || numbered("COM") || numbered("LPT");
     match name {
         "" => "file".into(),
@@ -665,7 +734,11 @@ mod tests {
             TransferFrame::Json(kind, value) => to.received(*kind, value, None),
             TransferFrame::Piece { id, offset, data } => {
                 let hash = hex::encode(Sha256::digest(data));
-                to.received(Kind::File, &json!({"kind": "chunk", "id": id, "offset": offset, "sha256": hash}), Some(data))
+                to.received(
+                    Kind::File,
+                    &json!({"kind": "chunk", "id": id, "offset": offset, "sha256": hash}),
+                    Some(data),
+                )
             }
         }
     }
@@ -682,7 +755,7 @@ mod tests {
     /// Sends until nothing is left or `pieces` are over. Returns the last event of the receiver.
     fn send(from: &mut Side, to: &mut Side, pieces: usize) -> Option<TransferEvent> {
         for _ in 0..pieces {
-            let (_, Some(frame)) = from.transfers.next() else { return None };
+            let (_, Some(frame)) = from.transfers.next_piece() else { return None };
             let (event, reply) = give(&mut to.transfers, &frame);
             if let Some(reply) = reply {
                 assert!(matches!(give(&mut from.transfers, &reply).0, Some(TransferEvent::Sent { .. })));
@@ -700,14 +773,17 @@ mod tests {
 
     fn leftovers(side: &Side) -> usize {
         let folder = side.folder.path().join("got/Files");
-        let is_part = |entry: std::io::Result<fs::DirEntry>| entry.unwrap().file_name().to_string_lossy().ends_with(".part");
+        let is_part =
+            |entry: std::io::Result<fs::DirEntry>| entry.unwrap().file_name().to_string_lossy().ends_with(".part");
         fs::read_dir(folder).map_or(0, |entries| entries.filter_map(|entry| is_part(entry).then_some(())).count())
     }
 
     #[test]
     fn files_and_images_arrive_and_replace_nothing() {
         let (mut a, mut b) = (side(), side());
-        for (name, what, size) in [("notes.txt", What::File, 300_000), ("cat.PNG", What::Image, 100_000), ("empty.bin", What::File, 0)] {
+        for (name, what, size) in
+            [("notes.txt", What::File, 300_000), ("cat.PNG", What::Image, 100_000), ("empty.bin", What::File, 0)]
+        {
             for number in [1, 2] {
                 let id = offer(&mut a, &mut b, name, &data(size));
                 let accept = b.transfers.answer(&id[..6], what, true).unwrap();
@@ -730,7 +806,7 @@ mod tests {
         give(&mut b.transfers, &start);
         assert_eq!(send(&mut a, &mut b, 3), None);
         // A fourth piece is on its way when the connection breaks.
-        a.transfers.next();
+        a.transfers.next_piece();
         a.transfers.disconnected();
         assert!(matches!(&b.transfers.disconnected()[..], [TransferEvent::Paused { .. }]));
         assert!(!a.transfers.sending());
@@ -768,10 +844,15 @@ mod tests {
             assert_eq!(leftovers(&b), 0);
         }
         let mut b = side();
-        for (field, value) in [("size", json!(MAX_FILE + 1)), ("size", json!(-1)), ("sha256", json!("x")), ("name", json!(""))] {
+        for (field, value) in
+            [("size", json!(MAX_FILE + 1)), ("size", json!(-1)), ("sha256", json!("x")), ("name", json!(""))]
+        {
             let mut offer = json!({"id": id, "name": "x.bin", "size": 5, "sha256": hash});
             offer[field] = value;
-            assert!(matches!(b.transfers.control(&json!({"kind": "file_offer", "offer": offer})), (None, Some(_))), "{field}");
+            assert!(
+                matches!(b.transfers.control(&json!({"kind": "file_offer", "offer": offer})), (None, Some(_))),
+                "{field}"
+            );
         }
     }
 
@@ -791,6 +872,36 @@ mod tests {
         }
         let long = safe_name(&format!("{}.tar.gz", "ä".repeat(500)));
         assert!(long.len() < 220 && long.ends_with(".gz"), "{long}");
+    }
+
+    #[test]
+    fn files_that_arrive_at_the_same_moment_do_not_replace_each_other() {
+        let folder = tempfile::tempdir().unwrap();
+        let target = folder.path().join("same.txt");
+        // Nothing may be written through a link, not even one that leads nowhere yet.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(folder.path().join("elsewhere"), &target).unwrap();
+        let place = |number: usize| {
+            let part = folder.path().join(format!(".{number}.part"));
+            fs::write(&part, number.to_string()).unwrap();
+            place(&part, &target).unwrap()
+        };
+        let mut found: Vec<String> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..40).map(|number| scope.spawn(move || place(number))).collect();
+            threads.into_iter().map(|thread| fs::read_to_string(thread.join().unwrap()).unwrap()).collect()
+        });
+        found.sort_by_key(|text| text.parse::<usize>().unwrap());
+        assert_eq!(found, (0..40).map(|number| number.to_string()).collect::<Vec<_>>());
+        assert!(!folder.path().join("elsewhere").exists());
+    }
+
+    #[test]
+    fn an_offer_that_cannot_be_written_can_still_be_declined() {
+        let (mut a, mut b) = (side(), side());
+        let id = offer(&mut a, &mut b, "x.txt", b"x");
+        fs::write(b.folder.path().join("got"), "a file where the folder should be").unwrap();
+        assert!(b.transfers.answer(&id, What::File, true).is_err());
+        assert!(b.transfers.answer(&id, What::File, false).is_ok());
     }
 
     #[test]
@@ -819,7 +930,7 @@ mod tests {
         let accept = b.transfers.answer(&id, What::File, true).unwrap();
         let start = give(&mut a.transfers, &accept).1.unwrap();
         give(&mut b.transfers, &start);
-        let (Some(TransferEvent::Failed { .. }), Some(abort)) = a.transfers.next() else { panic!() };
+        let (Some(TransferEvent::Failed { .. }), Some(abort)) = a.transfers.next_piece() else { panic!() };
         assert!(matches!(give(&mut b.transfers, &abort).0, Some(TransferEvent::Failed { .. })));
         assert_eq!(leftovers(&b), 0);
     }
