@@ -18,7 +18,7 @@ use crate::crypto::{self, Key, b64, unb64, unb64_array};
 use crate::frame;
 use crate::identity::{Account, Identity, Recovery};
 use crate::store::DataDir;
-use crate::{Error, PROTOCOL_VERSION, Result};
+use crate::{Error, PROTOCOL_VERSION, Result, harmless_name};
 
 const STEP: Duration = Duration::from_secs(10);
 
@@ -65,6 +65,10 @@ impl SignedIdentity {
     }
 
     pub fn verify(&self, directory: &Key) -> Result<PeerIdentity> {
+        // The server would have to be malicious or broken, but it is not to write into our files even then.
+        if !harmless_name(&self.name) {
+            return Err(Error::Invalid("the directory sent an impossible username"));
+        }
         let (public, sign_public) = (unb64_array(&self.public)?, unb64_array(&self.sign_public)?);
         let signed = crypto::directory_identity_bytes(&self.name, &public, &sign_public);
         crypto::verify(directory, &signed, &unb64(&self.identity_signature)?)?;

@@ -5,7 +5,7 @@ use wire_core::directory::Group;
 use wire_core::room::RoomEvent;
 use wire_core::store::Record;
 use wire_core::transfer::TransferEvent;
-use wire_core::{Result, printable};
+use wire_core::{Result, printable, printable_line, printable_message};
 use wire_p2p::client::ClientEvent;
 
 use crate::{App, Connected, Place, SignedIn, TYPING_LASTS, notify};
@@ -17,7 +17,7 @@ const MOST_REACTIONS: usize = 12;
 
 /// One message of the history. `ids` shows the codes for /reply and the like.
 pub fn render(record: &Record, ids: bool) -> String {
-    let text = if record.deleted { "[deleted]".to_owned() } else { printable(&record.text) };
+    let text = if record.deleted { "[deleted]".to_owned() } else { printable_message(&record.text) };
     let mut line = format!("{} > {text}", printable(&record.from));
     if ids && !record.id.is_empty() {
         line += &format!("  ({})", code(&record.id));
@@ -31,7 +31,7 @@ pub fn render(record: &Record, ids: bool) -> String {
         (_, true) => "  delivered",
         _ => "",
     };
-    let reactions: Vec<String> = record.reactions.iter().filter_map(|r| Some(printable(r.as_str()?))).collect();
+    let reactions: Vec<String> = record.reactions.iter().filter_map(|r| Some(printable_line(r.as_str()?))).collect();
     if !reactions.is_empty() {
         line += &format!("  {}", reactions[..reactions.len().min(MOST_REACTIONS)].join(" "));
     }
@@ -80,7 +80,8 @@ impl App {
                 }
             };
             for record in history.records().iter().filter(|record| record.text.to_lowercase().contains(&words)) {
-                let (at, from, text) = (printable(&record.at), printable(&record.from), printable(&record.text));
+                let (at, from, text) =
+                    (printable(&record.at), printable(&record.from), printable_message(&record.text));
                 say!("[{}] {at} {from} > {text}", printable(&name));
                 found += 1;
                 if found >= MOST_FOUND {
@@ -229,7 +230,7 @@ impl App {
             }
             ClientEvent::GroupMessage { group, from, text } => {
                 let group = printable(&group);
-                say!("[{group}] {from} > {}", printable(&text));
+                say!("[{group}] {from} > {}", printable_message(&text));
                 notify::toast(&format!("new group message in {group} from {from}"));
             }
             ClientEvent::Notice(text) => say!("{}", printable(&text)),
@@ -250,7 +251,9 @@ impl App {
             }
             RoomEvent::Edited { id, .. } => say!("{peer} edited message {}", code(&id)),
             RoomEvent::Deleted { id } => say!("{peer} deleted message {}", code(&id)),
-            RoomEvent::Reacted { id, reaction } => say!("{peer} reacted {} to {}", printable(&reaction), code(&id)),
+            RoomEvent::Reacted { id, reaction } => {
+                say!("{peer} reacted {} to {}", printable_line(&reaction), code(&id))
+            }
             RoomEvent::Declined(what) => {
                 say!("{peer} offered a {what}; this version cannot do that yet, declined");
             }

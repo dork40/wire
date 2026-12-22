@@ -350,3 +350,18 @@ tested.
 - **Groups are confirmed after every login.** One we were removed from while offline is forgotten with the second list, about 1 s later.
   Its members get no answers, and so no addresses, any more.
 - **A failed download tells the sender** with `file_relay_abort` or `image_abort`. Python knows these only from the sender and ignores them.
+
+## 14. Security review of the Rust client (2026-12-22)
+
+Read: handshake, frames, session, storage, signalling, transfers, limits, notifications, codec, installer. `cargo audit`: no known
+problem in 374 crates. Found and fixed, each with a test unless it says otherwise:
+
+- **Names from the server became file names.** A malicious or broken server could sign a user or name a group `../../x`, and the client
+  would have written its (encrypted) history there. Such names are refused now, also with control characters or spaces.
+- **Several lines in one message could look like somebody else's words** (`hi`, then `bob > yes` on the next line). Further lines are moved
+  to the right. Names in ZIP lists and reactions stay on one line.
+- **Characters that turn the direction of text** are removed from what others write, as they already were from file names.
+- The limits of section 13.
+
+Known and left as they are, because the protocol would have to change: PROTOCOL.md, section 11. Not reviewed: str0m, OpenH264 and FFmpeg
+themselves, the Windows code. The third-party picture decoders were not fuzzed.

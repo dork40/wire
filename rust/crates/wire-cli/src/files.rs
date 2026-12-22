@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use wire_core::room::TransferOrder;
 use wire_core::store::DataDir;
 use wire_core::transfer::{Prepared, TransferEvent, What};
-use wire_core::{Error, Result, printable};
+use wire_core::{Error, Result, printable, printable_line};
 use wire_p2p::client::Client;
 
 /// The first characters of an id that people type.
@@ -141,7 +141,7 @@ impl Files {
                     say!("{peer} wants to send {name} ({size} KB). Type /image accept {code} or /image decline {code}");
                 } else {
                     say!("{peer} wants to send {name} ({})", size_text(size));
-                    contents.iter().for_each(|name| say!("  {}", printable(name)));
+                    contents.iter().for_each(|name| say!("  {}", printable_line(name)));
                     say!("Type /file accept {code} or /file decline {code}");
                 }
                 self.offers.insert(id, (peer.to_owned(), what));

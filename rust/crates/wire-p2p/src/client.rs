@@ -19,7 +19,7 @@ use wire_core::share::ShareSignal;
 use wire_core::store::{Contacts, DataDir, History, Record};
 use wire_core::transfer::Transfers;
 use wire_core::voice::VoiceSignal;
-use wire_core::{Error, MAX_MESSAGE_CHARS, Result, new_id, valid_user_name};
+use wire_core::{Error, MAX_MESSAGE_CHARS, Result, harmless_name, new_id, valid_user_name};
 
 use crate::link::{self, Connecting, Link, PendingOffer};
 use crate::network::IceServers;
@@ -819,7 +819,7 @@ impl State {
             }
             ServerPacket::P2pSignal { from, id, kind, sdp } => self.signal(from, id, &kind, &sdp).await,
             ServerPacket::GroupList { groups } => {
-                for group in groups {
+                for group in groups.into_iter().filter(|group| harmless_name(&group.name)) {
                     let key = group.name.to_lowercase();
                     self.old_groups.remove(&key);
                     self.groups.insert(key, group);

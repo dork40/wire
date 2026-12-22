@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::crypto::{self, Key, Vault, b64};
 use crate::identity::Account;
 use crate::settings::Settings;
-use crate::{Error, Result};
+use crate::{Error, Result, harmless_name};
 
 const MAX_HISTORY: usize = 500;
 
@@ -170,6 +170,9 @@ impl DataDir {
     }
 
     pub fn history(&self, me: &str, peer: &str, vault: &Vault) -> Result<History> {
+        if !harmless_name(peer) {
+            return Err(Error::Invalid("there is no such name"));
+        }
         let path = self.0.join("history").join(history_file_name(me, peer));
         let records = match read_optional(&path)? {
             None => Vec::new(),
