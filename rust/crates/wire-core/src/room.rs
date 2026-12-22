@@ -95,9 +95,18 @@ impl Room {
         }
         let id = opened.id.map_or_else(new_id, Ok)?;
         let peer = self.session.peer_name().to_owned();
-        self.history.add(Record::new(id.clone(), &peer, &text, opened.reply_to.clone()))?;
+        let known = self.history.records().iter().find(|record| record.id == id).map(|record| record.from == peer);
+        if known == Some(false) {
+            return Ok(Received::default());
+        }
+        let event = if known.is_none() {
+            self.history.add(Record::new(id.clone(), &peer, &text, opened.reply_to.clone()))?;
+            Some(RoomEvent::Message { id: id.clone(), text, reply_to: opened.reply_to })
+        } else {
+            None // Sent again because our receipt was lost: confirm, but do not show it twice.
+        };
         let reply = self.session.seal_json(Kind::Control, &json!({"kind": "message_read", "id": id}))?;
-        Ok(Received { event: Some(RoomEvent::Message { id, text, reply_to: opened.reply_to }), reply: Some(reply) })
+        Ok(Received { event, reply: Some(reply) })
     }
 
     fn control(&mut self, control: &Value) -> Result<Received> {
@@ -217,6 +226,22 @@ mod tests {
         let receipt = deliver(&mut a, &received.reply.unwrap());
         assert_eq!(receipt.event, Some(RoomEvent::Read { id }));
         assert!(a.history()[0].read && a.history()[0].delivered);
+    }
+
+    #[test]
+    fn a_resent_message_is_confirmed_again_but_shown_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut a, mut b) = rooms(folder.path());
+        let id = "e".repeat(32);
+        let first = a.session.seal_message("once", &id, None).unwrap();
+        let again = a.session.seal_message("once", &id, None).unwrap();
+        assert!(deliver(&mut b, &first).event.is_some());
+        let second = deliver(&mut b, &again);
+        assert_eq!((second.event, second.reply.is_some(), b.history().len()), (None, true, 1));
+        // An id of our own message is not a resend; it must not be confirmed or stored.
+        let (own, _) = b.send("mine", None).unwrap();
+        let forged = deliver(&mut b, &a.session.seal_message("forged", &own, None).unwrap());
+        assert_eq!((forged.event, forged.reply, b.history().len()), (None, None, 2));
     }
 
     #[test]

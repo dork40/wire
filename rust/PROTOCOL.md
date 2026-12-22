@@ -116,6 +116,26 @@ S {"type":"ready","name","version","turn"?:{"urls":[..],"username","credential",
 - Login steps time out after 15 s on the server. After `ready` there is no timeout and no keepalive.
 - More than 500 commands in 10 s drops the connection. 32 connections per address, 256 in total.
 
+### Dead sessions
+
+The server keeps a session until its socket fails. There is no ping timeout and no TCP keepalive, so after a
+network drop the old session stays online until the server next writes to it, and the owner is refused with
+`username is already online`. This check runs **before** the login proof. Seen on a phone (ledger section 11).
+
+Clients can only retry with backoff today. Proposal for the server, **not implemented**:
+
+1. Turn on TCP keepalive (about 15 s idle, 3 probes 5 s apart) so dead sockets go away by themselves.
+2. Move the online check after the proof. Whoever passes the proof owns the account keys, so nobody else can
+   use a takeover to throw a user out.
+3. The client may send `"device"`, a random id per installation. If the online session has the same id,
+   replace it at once: it is the same client coming back.
+4. Another or no id: refuse as today, unless `prove` contains `"takeover":true`, sent only after the user
+   confirmed it. The replaced client gets `{"type":"session_replaced"}` and must not reconnect by itself.
+
+Replacing without points 3 and 4 is unsafe: two computers signed in to one account would keep throwing each
+other out, because current clients reconnect automatically. The clean-up in `handle` already compares the
+socket, so ending the old session cannot remove the new one.
+
 After `ready` the client sends `sync_fetch`, `preferences` and `identity_backup`.
 
 `signed identity` below means `{"name","public","sign_public","identity_signature"}`, where the server signs
@@ -197,6 +217,10 @@ blocked. Timeouts: 30 s for the answer, 40 s when dialling, 45 s for the room, 2
 ICE servers: `stun.l.google.com:19302`, plus `WIRE_TURN_URL`/`_USERNAME`/`_CREDENTIAL` or the `turn` object
 from `ready` (1 to 4 urls, `turn:` or `turns:`, UDP or TCP).
 
+**NOTE** The offer can be lost: the Python answerer handles `accepted` on a worker thread and drops offers that
+arrive before that thread has noted the expected peer. A fast offerer loses this race (seen in the Rust tests),
+so repeat the same offer (same `id` and `sdp`) until an answer comes.
+
 **NOTE** aiortc uses only the first STUN and the first TURN url and never offers 127.0.0.1 or ::1. An answer
 may carry a candidate whose address differs from the one the peer finally uses (peer reflexive).
 
@@ -257,6 +281,9 @@ add. Opus is negotiated per call (`codecs`), not here. There is no flag for the 
 | binary frame | `wire-v1-file-bin` | body = `nonce(12) \|\| AES-GCM(u16 header length \|\| header JSON \|\| bytes)` |
 
 `msg` also has `id` (32 hex) and `reply_to` (id or null) **outside** the encryption.
+
+**NOTE** The Android app resends messages whose `message_read` never arrived, with the same `id`. A receiver
+should confirm a known id again but not show it twice. The Python client shows it twice.
 
 Replay: the nonce must be the canonical base64 of 12 bytes and not among the last 4096 received ones.
 A frame that fails to decrypt is dropped; the room stays open. Nonces are random and one key serves both
