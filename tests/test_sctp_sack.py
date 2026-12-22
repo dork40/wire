@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+from unittest import mock
 
 import os as _os
 import sys as _sys
@@ -49,8 +50,10 @@ class DelayedSackTests(unittest.TestCase):
         self.assertTrue(RTCSctpTransport._wire_delayed_sack)
 
     def test_one_sack_per_two_packets(self):
-        for _ in range(6):
-            self.receive(self.transport)
+        # A slow machine must not reach the delay between two packets.
+        with mock.patch.object(wire_p2p, "SACK_DELAY", 60):
+            for _ in range(6):
+                self.receive(self.transport)
         self.assertEqual(self.transport.sent, 3)
 
     def test_lone_packet_is_acked_after_short_delay(self):

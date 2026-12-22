@@ -63,6 +63,7 @@ class Client:
         self.home = Path(home or tempfile.mkdtemp(prefix=f"wire-{name}-"))
         self.password = password
         self.env = env or {}
+        self.command = [PY, str(self.root / "wire.py")]
         self.lines = []
         self.q = queue.Queue()
         self.proc = None
@@ -72,7 +73,7 @@ class Client:
                    HOME=str(self.home), PYTHONUNBUFFERED="1", WIRE_NO_UPDATE_CHECK="1",
                    PULSE_SINK="wire_test_null")
         env.update(self.env)
-        self.proc = subprocess.Popen([PY, str(self.root / "wire.py")], env=env, cwd=self.home,
+        self.proc = subprocess.Popen(self.command, env=env, cwd=self.home,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True, bufsize=1, start_new_session=True)
         threading.Thread(target=self._reader, daemon=True).start()

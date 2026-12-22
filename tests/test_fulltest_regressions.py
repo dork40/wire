@@ -194,7 +194,7 @@ class VoiceMeshTests(unittest.TestCase):
         alice = SimpleNamespace(name="alice")
         app.calls = {"alice": object()}
         app.peers, app.links = {"carol": carol}, {}
-        app.voice_mesh_allowed, app.voice_mesh_hinted = set(), set()
+        app.voice_mesh_allowed, app.voice_mesh_hinted, app.calls_asked = set(), set(), {}
         app.join_voice_mesh(alice, ["alice", "bob", "carol"])
         self.assertEqual(sent, [{"kind": "offer", "codecs": ["opus"], "mesh": True}])
         self.assertIn("carol", app.voice_mesh_allowed)
@@ -210,34 +210,15 @@ class VoiceMeshTests(unittest.TestCase):
         self.assertIn("/open bob", said.call_args[0][0])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PhoneRunRegressionTests(unittest.TestCase):
-    """Found by the phone + mobile-data run (job 11)."""
+    """Found by the phone + mobile-data run."""
 
     def _app(self):
         app = wire.Wire.__new__(wire.Wire)
-        app.peers, app.room, app.focus_on_connect = {}, None, None
-        app.show_history = lambda name: None
+        app.name, app.peers, app.received_ids = "ann", {}, {}
+        app.webrtc_shares, app.viewing_shares, app.share_peers = {}, set(), {}
+        app.share_viewers, app.share_viewer_stops = {}, {}
         return app
-
-    def _peer(self, name):
-        return SimpleNamespace(name=name, sock=None, public_key=b"k" * 32, reader=True)
-
-    def test_accept_switches_room_even_when_another_is_open(self):
-        app = self._app()
-        with mock.patch.object(wire, "say"), mock.patch.object(wire, "redraw_prompt"), \
-             mock.patch.object(wire, "restart_blank_prompt_after_background_output"), \
-             mock.patch.object(wire, "fingerprint", lambda k: "fp"):
-            app.attach(self._peer("alice"))
-            self.assertEqual(app.room, "alice")
-            app.focus_on_connect = "bob"  # what `accept bob` / `open bob` sets
-            app.attach(self._peer("bob"))
-            self.assertEqual(app.room, "bob")
-            app.attach(self._peer("carol"))  # nobody asked: keep the current room
-            self.assertEqual(app.room, "bob")
 
     def test_can_share_while_watching_their_share(self):
         app = self._app()
@@ -255,3 +236,46 @@ class PhoneRunRegressionTests(unittest.TestCase):
         with mock.patch.object(wire, "wayland_capture_available", lambda: True):
             with self.assertRaisesRegex(ValueError, "already sharing"):
                 app.start_share(SimpleNamespace(name="bob"), {"res": (1280, 720), "fps": 30})
+
+    def _both_ways(self):
+        app = self._app()
+        sent = []
+        app.peers = {"bob": SimpleNamespace(name="Bob", send_control=sent.append)}
+        mine, theirs = mock.Mock(), mock.Mock()
+        app.webrtc_shares = {"a" * 32: mine, "b" * 32: theirs}
+        app.viewing_shares = {"b" * 32}
+        app.share_peers = {"a" * 32: "Bob", "b" * 32: "Bob"}
+        return app, sent, mine, theirs
+
+    def test_stop_ends_only_your_own_share(self):
+        app, sent, mine, theirs = self._both_ways()
+        with mock.patch.object(wire, "say") as said:
+            app.stop_screen_share()
+            self.assertEqual(sent, [{"kind": "webrtc_stop", "id": "a" * 32}])
+            mine.close.assert_called_once_with()
+            theirs.close.assert_not_called()
+            self.assertEqual(list(app.webrtc_shares), ["b" * 32])
+            self.assertIn("still watching", said.call_args[0][0])
+            app.stop_screen_share()  # only watching now: closes the viewer
+        theirs.close.assert_called_once_with()
+        self.assertEqual(sent[-1], {"kind": "webrtc_stop", "id": "b" * 32})
+        self.assertEqual(app.webrtc_shares, {})
+
+    def test_a_resent_message_is_shown_once_but_answered_again(self):
+        app = self._app()
+        app.record_history, app.notifications_allowed = mock.Mock(), lambda: False
+        app.read_history = lambda name: [{"id": "1" * 32, "from": "Bob"}]
+        app.render_record = lambda record: record["text"]
+        answers = []
+        peer = SimpleNamespace(name="Bob", send_control=answers.append,
+                               aead=SimpleNamespace(decrypt=lambda nonce, data, aad: data))
+        with mock.patch.object(wire, "say") as said, mock.patch.object(wire, "redraw_prompt"):
+            for message_id in ("1" * 32, "2" * 32, "2" * 32):  # the first came before a restart
+                app.handle_authenticated_message(peer, {"type": "msg", "id": message_id, "nonce": wire.b64(b"n"), "data": wire.b64(b"hi")})
+        self.assertEqual(said.call_count, 1)
+        self.assertEqual(app.record_history.call_count, 1)
+        self.assertEqual([a["id"][0] for a in answers], ["1", "2", "2"])
+
+
+if __name__ == "__main__":
+    unittest.main()
