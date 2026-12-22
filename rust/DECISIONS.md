@@ -257,3 +257,17 @@ that is what the measured steps in `quality.rs` are for, and it was not tried on
 Measured with the laptop's webcam, next to a 1080p60 window share at 58 fps shown: 10 pictures per second, longest gap 109 ms, 0.8 Mbit/s.
 The camera itself only delivered 10 per second; the picture was almost black, and webcams expose longer in the dark. **30 fps and
 the colours of a real picture are therefore not checked.** The colour conversion has a test with made-up values.
+
+## 11. Windows, first steps (2026-12-21)
+
+- The whole workspace builds on Windows 10.0.26300 with Rust 1.100 and Visual Studio Build Tools. On Windows it needs
+  no FFmpeg. `nasm` is needed for a fast OpenH264.
+- **Capture: `windows-capture` 2 (MIT)**, a wrapper around Windows Graphics Capture, so there is no `unsafe` of our own for it. Monitor
+  or one window; a new window size is followed without a new capture. Windows draws its coloured border around what is shared.
+- Encoding is on the CPU for now. **Missing on Windows:** the video engine (Media Foundation or NVENC), a viewer window, the camera.
+  The client does not announce `camera` there.
+
+Measured on the PC (i9-12900K) with a test window of 962x572: 30.2 pictures per second at 30 fps wanted, longest gap 50 ms,
+1.1 ms CPU each, colours right after decoding. PC to laptop over the real network through `wire-rs`: 38.1 per second shown,
+longest gap 61 ms, the PC sent 42 to 45. The test window's own timer may be the limit; that was not checked. 1080p60 from the PC is not
+tested.
