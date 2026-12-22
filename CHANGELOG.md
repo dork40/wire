@@ -24,6 +24,15 @@
 - A setting changed at the very moment your synced settings arrive is no longer
   lost. During a call, settings that arrive from another device no longer cut the
   call off from later changes to your voice settings.
+- Holding an arrow key in `/settings` sends the changes together, about once a
+  second and when you close the menu. With a fast key repeat the directory used to
+  drop the connection.
+- Voice settings that arrive from another device during a call (noise removal, echo
+  cancellation, auto volume, a person's volume, the push-to-talk key) now apply to
+  that call.
+- Changing the push-to-talk key while holding the old one no longer leaves the
+  microphone on, and changing voice processing during a call keeps the measured
+  sound delay that echo cancellation needs.
 - Two people connecting at the same moment could lose one saved safety key.
 - A room request from someone whose key changed no longer drops the directory
   connection.
