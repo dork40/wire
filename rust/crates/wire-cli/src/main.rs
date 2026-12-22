@@ -121,6 +121,19 @@ async fn told_to_stop() {
             return;
         }
     }
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_close, ctrl_logoff, ctrl_shutdown};
+        // After this Windows waits about five seconds at most.
+        if let (Ok(mut closed), Ok(mut left), Ok(mut off)) = (ctrl_close(), ctrl_logoff(), ctrl_shutdown()) {
+            tokio::select! {
+                _ = closed.recv() => {}
+                _ = left.recv() => {}
+                _ = off.recv() => {}
+            }
+            return;
+        }
+    }
     std::future::pending().await
 }
 

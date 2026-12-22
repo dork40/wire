@@ -1,0 +1,7 @@
+# Some distributions have a shared AWS-LC, and the program would not start anywhere else.
+[env]
+AWS_LC_SYS_USE_SYSTEM = "0"
+
+# The program for Windows runs without Microsoft's runtime package.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -569,6 +569,25 @@ fn show_devices(list: &device::List) {
     }
 }
 
+/// `wire-rs talk on|off|toggle`, for a key binding: one letter for the running program.
+fn letter(word: &str) -> Result<u8> {
+    match word {
+        "on" => Ok(b'1'),
+        "off" => Ok(b'0'),
+        "toggle" => Ok(b't'),
+        _ => Err(Error::Invalid("use: wire-rs talk on|off|toggle")),
+    }
+}
+
+fn order(letter: &[u8]) -> Option<News> {
+    match letter {
+        b"1" => Some(News::Talk(Some(true))),
+        b"0" => Some(News::Talk(Some(false))),
+        b"t" => Some(News::Talk(None)),
+        _ => None,
+    }
+}
+
 #[cfg(unix)]
 mod remote {
     use std::os::unix::net::UnixDatagram;
@@ -583,16 +602,10 @@ mod remote {
         Ok(PathBuf::from(folder).join("wire-rs-talk"))
     }
 
-    /// `wire-rs talk on|off|toggle`, for a key binding.
     pub fn talk(word: &str) -> Result<()> {
-        let byte = match word {
-            "on" => b'1',
-            "off" => b'0',
-            "toggle" => b't',
-            _ => return Err(Error::Invalid("use: wire-rs talk on|off|toggle")),
-        };
+        let letter = letter(word)?;
         let socket = UnixDatagram::unbound()?;
-        socket.send_to(&[byte], path()?).map_err(|_| Error::Invalid("wire-rs is not running"))?;
+        socket.send_to(&[letter], path()?).map_err(|_| Error::Invalid("wire-rs is not running"))?;
         Ok(())
     }
 
@@ -604,13 +617,7 @@ mod remote {
         std::thread::spawn(move || {
             let mut data = [0; 8];
             while let Ok(length) = socket.recv(&mut data) {
-                let on = match &data[..length] {
-                    b"1" => Some(true),
-                    b"0" => Some(false),
-                    b"t" => None,
-                    _ => continue,
-                };
-                if news.send(News::Talk(on)).is_err() {
+                if order(&data[..length]).is_some_and(|order| news.send(order).is_err()) {
                     return;
                 }
             }
@@ -619,16 +626,60 @@ mod remote {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 mod remote {
+    use std::io::Write;
+
+    use tokio::io::AsyncReadExt;
+    use tokio::net::windows::named_pipe::ServerOptions;
+
     use super::*;
 
-    pub fn talk(_: &str) -> Result<()> {
-        Err(Error::Invalid("this does not work on this system yet"))
+    /// Windows lets only the user who made a pipe (and administrators) write to it, and nobody from the network with
+    /// tokio's settings.
+    fn path() -> String {
+        format!(r"\\.\pipe\wire-rs-talk-{}", std::env::var("USERNAME").unwrap_or_default())
     }
 
-    pub fn listen(_: mpsc::UnboundedSender<News>) -> Result<()> {
+    pub fn talk(word: &str) -> Result<()> {
+        let letter = letter(word)?;
+        let pipe = std::fs::OpenOptions::new().write(true).open(path());
+        pipe.and_then(|mut pipe| pipe.write_all(&[letter])).map_err(|_| Error::Invalid("wire-rs is not running"))
+    }
+
+    /// The program started first gets the keys. Needs the runtime.
+    pub fn listen(news: mpsc::UnboundedSender<News>) -> Result<()> {
+        let mut pipe = ServerOptions::new().access_outbound(false).first_pipe_instance(true).create(path())?;
+        tokio::spawn(async move {
+            while pipe.connect().await.is_ok() {
+                let mut data = [0; 1];
+                let read = pipe.read(&mut data).await.unwrap_or(0);
+                if order(&data[..read]).is_some_and(|order| news.send(order).is_err()) || pipe.disconnect().is_err() {
+                    return;
+                }
+            }
+        });
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn keys_reach_the_running_program() {
+            assert!(talk("on").is_err(), "nobody listens yet");
+            let (news, mut received) = mpsc::unbounded_channel();
+            listen(news).unwrap();
+            for (word, wanted) in [("on", Some(true)), ("off", Some(false)), ("toggle", None)] {
+                // Between two keys the pipe is busy for a moment.
+                while talk(word).is_err() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                assert!(matches!(received.recv().await, Some(News::Talk(on)) if on == wanted), "{word}");
+            }
+            assert!(talk("nonsense").is_err());
+        }
     }
 }
 

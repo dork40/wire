@@ -1,5 +1,6 @@
 //! The real programs against each other, on the loopback interface.
 //! Run with `cargo test -- --include-ignored` and WIRE_TEST_PYTHON set (see scripts/vectors.py).
+#![cfg_attr(windows, allow(dead_code, unused_imports))] // the tests with Python need Unix
 mod common;
 
 use std::thread::sleep;
@@ -7,12 +8,14 @@ use std::time::{Duration, Instant};
 
 use common::*;
 
+#[cfg(unix)]
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]
 fn rust_offers_python_answers() {
     friends_and_chat(Program::Rust, Program::Python);
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]
 fn python_offers_rust_answers() {
@@ -26,6 +29,7 @@ fn rust_offers_rust_answers() {
 }
 
 /// One data folder used by both programs in turn: account, stored identities and history.
+#[cfg(unix)]
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]
 fn both_programs_share_an_account_and_its_history() {
@@ -119,12 +123,14 @@ fn group_chat(programs: [Program; 3]) {
     chat(&mut first[0], &mut rest[0]);
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]
 fn group_of_two_rust_and_one_python() {
     group_chat([Program::Rust, Program::Python, Program::Rust]);
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]
 fn group_of_two_python_and_one_rust() {

@@ -1,17 +1,15 @@
 //! Voice calls. `engine` turns microphone sound into packets for every call partner and their packets back into sound; it knows
-//! neither sockets nor sound cards. `device` connects it to the real ones. The packets are those of the Python client.
+//! neither sockets nor sound cards. `device` connects it to the real ones, through the `backend` of the system. The packets are those of the Python client.
+#[cfg_attr(target_os = "linux", path = "pulse.rs")]
+#[cfg_attr(windows, path = "wasapi.rs")]
+#[cfg_attr(not(any(target_os = "linux", windows)), path = "no_sound.rs")]
+mod backend;
 pub mod device;
 pub mod engine;
 pub mod jitter;
 pub mod mixer;
 pub mod packet;
-#[cfg(target_os = "linux")]
-mod pulse;
 pub mod speech;
-#[cfg(target_os = "linux")]
-pub mod system;
-#[cfg(not(target_os = "linux"))]
-#[path = "system_missing.rs"]
 pub mod system;
 
 pub const RATE: usize = 48_000;

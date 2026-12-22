@@ -20,8 +20,9 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
 };
+use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::Variant::VARIANT;
-use windows::core::{Error, GUID, Interface, Result as Win};
+use windows::core::{Error, GUID, Interface, Result as Win, w};
 
 use crate::software::Pixels;
 use crate::stamp;
@@ -40,14 +41,27 @@ fn nothing() -> Error {
     Error::new(E_FAIL, "Windows returned nothing")
 }
 
-/// COM for this thread, Media Foundation for the program. Neither is ever switched off again.
+/// COM for this thread. Never switched off again.
+pub fn com() {
+    // SAFETY: plain call. An answer that COM is already there in another mode is fine too.
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+}
+
+/// COM for this thread, Media Foundation for the program. Has to come before anything else of Media Foundation: the editions
+/// of Windows with an N do not have it, so it is loaded only here (see wire-cli/build.rs), and calling it would end the program.
 pub fn start() -> Win<()> {
     static STARTED: OnceLock<Win<()>> = OnceLock::new();
-    // SAFETY: plain calls. An answer that COM is already there in another mode is fine too.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        STARTED.get_or_init(|| MFStartup(MF_VERSION, MFSTARTUP_LITE)).clone()
-    }
+    com();
+    let begin = || {
+        for library in [w!("mfplat.dll"), w!("mf.dll"), w!("mfreadwrite.dll")] {
+            // SAFETY: a constant name, looked for in Windows' own folder only.
+            unsafe { LoadLibraryExW(library, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                .map_err(|error| Error::new(error.code(), "this edition of Windows has no Media Feature Pack"))?;
+        }
+        // SAFETY: plain call.
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) }
+    };
+    STARTED.get_or_init(begin).clone()
 }
 
 #[derive(Clone)]
@@ -59,7 +73,7 @@ pub struct Gpu {
 impl Gpu {
     /// The GPU, or Windows' own replacement for one, which can copy pictures but not convert or encode them.
     pub fn open() -> Result<Gpu> {
-        start().map_err(text)?;
+        com();
         let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         let create = |kind, flags| {
             let (mut device, mut context) = (None, None);
@@ -334,11 +348,11 @@ pub fn middle(from: (u32, u32), to: (u32, u32)) -> RECT {
     RECT { left, top, right, bottom }
 }
 
-fn pair(high: u32, low: u32) -> u64 {
+pub(super) fn pair(high: u32, low: u32) -> u64 {
     u64::from(high) << 32 | u64::from(low)
 }
 
-fn kind(subtype: &GUID) -> Win<IMFMediaType> {
+pub(super) fn kind(subtype: &GUID) -> Win<IMFMediaType> {
     // SAFETY: plain calls with pointers to constants and locals.
     unsafe {
         let kind = MFCreateMediaType()?;
@@ -366,6 +380,7 @@ pub struct Encoder {
 impl Encoder {
     /// `from` is the size of the original.
     pub fn new(gpu: &Gpu, from: (u32, u32), settings: &Settings) -> Result<Encoder> {
+        start().map_err(text)?;
         let converter = Converter::new(gpu, from, (settings.width, settings.height))?;
         let bind = D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0;
         let ring = (0..RING).map(|_| {
@@ -635,6 +650,7 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn new(gpu: &Gpu) -> Result<Decoder> {
+        start().map_err(text)?;
         let create = || -> Win<IMFTransform> {
             // SAFETY: plain calls; pointers are to constants and locals.
             unsafe {
@@ -789,11 +805,11 @@ mod tests {
 
     /// A computer without a video engine has nothing to test here.
     fn gpu() -> Option<Gpu> {
-        let gpu = Gpu::open().unwrap();
-        Encoder::new(&gpu, (1920, 1080), &settings(1920, 1080))
-            .map_err(|problem| eprintln!("skipped: {problem}"))
-            .ok()?;
-        Some(gpu)
+        let gpu = Gpu::open().and_then(|gpu| {
+            Encoder::new(&gpu, (1920, 1080), &settings(1920, 1080))?;
+            Ok(gpu)
+        });
+        gpu.map_err(|problem| eprintln!("skipped: {problem}")).ok()
     }
 
     #[test]

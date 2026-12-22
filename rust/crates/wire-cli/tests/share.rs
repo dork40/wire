@@ -1,5 +1,6 @@
 //! `/share` between the real programs, with made-up pictures and without windows.
 //! Run with `cargo test -- --include-ignored` and WIRE_TEST_PYTHON set (see scripts/vectors.py).
+#![cfg_attr(windows, allow(dead_code, unused_imports))] // the tests with Python need Unix
 mod common;
 
 use std::path::Path;
@@ -123,6 +124,7 @@ fn the_outline_can_be_asked_for_and_the_status_never_hides_a_share() {
 }
 
 /// Python asks for a share, sees ours, and its own /share stop is understood.
+#[cfg(unix)]
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]
 fn python_understands_our_signals() {
@@ -139,6 +141,7 @@ fn python_understands_our_signals() {
 }
 
 /// True while any program has the made-up camera open, as `fuser` would say of a real one.
+#[cfg(unix)]
 fn camera_on(home: &Path, number: u32) -> bool {
     let device = home.join(format!("camera{number}"));
     let programs = std::fs::read_dir("/proc").unwrap().flatten();
@@ -147,6 +150,7 @@ fn camera_on(home: &Path, number: u32) -> bool {
     files.any(|file| std::fs::read_link(file.path()).is_ok_and(|target| target == device))
 }
 
+#[cfg(unix)]
 fn camera_goes_off(home: &Path, limit: Duration) {
     let start = Instant::now();
     while camera_on(home, 1) {
@@ -155,6 +159,7 @@ fn camera_goes_off(home: &Path, limit: Duration) {
     }
 }
 
+#[cfg(unix)]
 fn offer_camera(from: &mut Client, to: &mut Client) -> String {
     from.send("/camera on");
     to.wait(&format!("{} wants to show you their camera", from.name));
@@ -162,12 +167,14 @@ fn offer_camera(from: &mut Client, to: &mut Client) -> String {
     to.next_word()
 }
 
+#[cfg(unix)]
 fn start_camera(from: &mut Client, to: &mut Client) {
     let code = offer_camera(from, to);
     to.send(&format!("/camera accept {code}"));
     from.wait("sees your camera");
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]
 fn the_camera_is_on_only_between_accepting_and_switching_it_off() {
@@ -198,6 +205,7 @@ fn the_camera_is_on_only_between_accepting_and_switching_it_off() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]
 fn camera_and_screen_run_next_to_each_other() {
@@ -220,6 +228,7 @@ fn camera_and_screen_run_next_to_each_other() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]
 fn the_camera_goes_off_when_the_room_closes_the_program_ends_or_anyone_crashes() {
@@ -247,6 +256,7 @@ fn the_camera_goes_off_when_the_room_closes_the_program_ends_or_anyone_crashes()
     });
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]
 fn older_clients_are_not_asked_for_the_camera() {

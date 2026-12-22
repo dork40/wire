@@ -5,19 +5,20 @@ use super::capture::{Capture, size};
 use super::gpu::{Encoder, Gpu, Picture};
 use crate::clock::now_us;
 use crate::desktop::Target;
-use crate::software::SoftEncoder;
+use crate::software::{Pixels, SoftEncoder};
 use crate::video::{Encoded, Result, Settings, Source, fit};
 
 /// A still picture is sent this many more times. The first one is coarse, since it has to fit the bitrate.
 const SHARPEN: u32 = 8;
 
-enum Engine {
+/// Who encodes: also for the camera.
+pub(super) enum Engine {
     Gpu(Box<Encoder>),
     Cpu { encoder: Box<SoftEncoder>, cost: Duration },
 }
 
 impl Engine {
-    fn open(gpu: &Gpu, from: (u32, u32), settings: &Settings, software: bool) -> Result<Engine> {
+    pub(super) fn open(gpu: &Gpu, from: (u32, u32), settings: &Settings, software: bool) -> Result<Engine> {
         let on_the_gpu = if software { Err("switched off".into()) } else { Encoder::new(gpu, from, settings) };
         match on_the_gpu {
             Ok(encoder) => Ok(Engine::Gpu(Box::new(encoder))),
@@ -28,8 +29,53 @@ impl Engine {
         }
     }
 
-    fn software(&self) -> bool {
+    /// `picture` has the size the engine was opened for. `None` when it was left out.
+    pub(super) fn encode(
+        &mut self,
+        gpu: &Gpu,
+        picture: &Picture,
+        keyframe: bool,
+        taken: i64,
+    ) -> Result<Option<Encoded>> {
+        match self {
+            Engine::Gpu(encoder) => encoder.encode(picture, keyframe, taken),
+            Engine::Cpu { .. } => gpu.read(picture, |pixels| self.encode_here(pixels, keyframe, taken))?,
+        }
+    }
+
+    /// Only for the CPU: pictures that are in ordinary memory already.
+    pub(super) fn encode_here(&mut self, pixels: Pixels<'_>, keyframe: bool, taken: i64) -> Result<Option<Encoded>> {
+        let Engine::Cpu { encoder, cost } = self else { return Err("the picture is in the wrong place".into()) };
+        let started = Instant::now();
+        let coded = encoder.encode(pixels, keyframe, taken)?;
+        *cost = if cost.is_zero() { started.elapsed() } else { (*cost * 7 + started.elapsed()) / 8 };
+        Ok(coded)
+    }
+
+    pub(super) fn software(&self) -> bool {
         matches!(self, Engine::Cpu { .. })
+    }
+
+    pub(super) fn cost(&self) -> Duration {
+        match self {
+            Engine::Gpu(_) => Duration::ZERO,
+            Engine::Cpu { cost, .. } => *cost,
+        }
+    }
+
+    pub(super) fn name(&self) -> &'static str {
+        match self {
+            Engine::Gpu(_) => "GPU (Media Foundation)",
+            Engine::Cpu { .. } => "CPU (OpenH264)",
+        }
+    }
+
+    /// Another bitrate without a new engine. False when that does not work here.
+    pub(super) fn bitrate(&mut self, bitrate: u32) -> bool {
+        match self {
+            Engine::Gpu(encoder) => encoder.bitrate(bitrate),
+            Engine::Cpu { .. } => false,
+        }
     }
 }
 
@@ -73,15 +119,7 @@ impl ScreenSource {
 
     fn encode(&mut self, taken: i64) -> Result<Option<Encoded>> {
         let Some(picture) = &self.picture else { return Ok(None) };
-        let coded = match &mut self.engine {
-            Engine::Gpu(encoder) => encoder.encode(picture, self.keyframe, taken)?,
-            Engine::Cpu { encoder, cost } => {
-                let started = Instant::now();
-                let coded = self.gpu.read(picture, |pixels| encoder.encode(pixels, self.keyframe, taken))??;
-                *cost = if cost.is_zero() { started.elapsed() } else { (*cost * 7 + started.elapsed()) / 8 };
-                coded
-            }
-        };
+        let coded = self.engine.encode(&self.gpu, picture, self.keyframe, taken)?;
         self.keyframe &= coded.is_none();
         Ok(coded)
     }
@@ -148,16 +186,10 @@ impl Source for ScreenSource {
     }
 
     fn cost(&self) -> Duration {
-        match self.engine {
-            Engine::Gpu(_) => Duration::ZERO,
-            Engine::Cpu { cost, .. } => cost,
-        }
+        self.engine.cost()
     }
 
     fn engine(&self) -> &'static str {
-        match self.engine {
-            Engine::Gpu(_) => "GPU (Media Foundation)",
-            Engine::Cpu { .. } => "CPU (OpenH264)",
-        }
+        self.engine.name()
     }
 }

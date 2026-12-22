@@ -3,7 +3,6 @@
 #![allow(dead_code)] // each test file uses a part of this
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -111,19 +110,24 @@ pub fn prepare(command: &mut Command, home: &Path, server: &Server) {
     for camera in ["camera1", "camera2"] {
         std::fs::write(home.join(camera), "").unwrap();
     }
-    // Notifications go into a file instead of onto the desktop of whoever runs the tests.
-    let programs = home.join("bin");
-    std::fs::create_dir_all(&programs).unwrap();
-    let note = format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", home.join("notifications").display());
-    std::fs::write(programs.join("notify-send"), note).unwrap();
-    std::fs::set_permissions(programs.join("notify-send"), PermissionsExt::from_mode(0o755)).unwrap();
-    let path = format!("{}:{}", programs.display(), std::env::var("PATH").unwrap());
+    #[cfg(unix)]
+    {
+        // Notifications go into a file instead of onto the desktop of whoever runs the tests.
+        use std::os::unix::fs::PermissionsExt;
+        let programs = home.join("bin");
+        std::fs::create_dir_all(&programs).unwrap();
+        let note = format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", home.join("notifications").display());
+        std::fs::write(programs.join("notify-send"), note).unwrap();
+        std::fs::set_permissions(programs.join("notify-send"), PermissionsExt::from_mode(0o755)).unwrap();
+        command.env("PATH", format!("{}:{}", programs.display(), std::env::var("PATH").unwrap()));
+    }
     if Path::new(TEST_ROOT).exists() {
         command.env("SSL_CERT_FILE", TEST_ROOT);
     }
     command
         .env("HOME", home)
-        .env("PATH", path)
+        .env("USERPROFILE", home)
+        .env("LOCALAPPDATA", home.join("data"))
         .env("WIRE_NO_UPDATE_CHECK", "1")
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_CONFIG_HOME", home.join("config"))
@@ -163,22 +167,18 @@ impl Client {
         server: &Server,
     ) -> Client {
         // A new session has no terminal, so Python's getpass reads the password from stdin.
-        let mut command = match network {
-            Some(network) => {
-                let mut command = Command::new("ip");
-                command.args(["netns", "exec", network, "setsid", "--wait"]);
-                command
-            }
-            None => {
-                let mut command = Command::new("setsid");
-                command.arg("--wait");
-                command
-            }
+        let mut words = match network {
+            Some(network) => ["ip", "netns", "exec", network, "setsid", "--wait"].map(str::to_owned).to_vec(),
+            None if cfg!(unix) => ["setsid", "--wait"].map(str::to_owned).to_vec(),
+            // getpass reads the keys of the console there, so Python cannot be tested this way.
+            None => Vec::new(),
         };
-        match program {
-            Program::Rust => command.arg(env!("CARGO_BIN_EXE_wire-rs")),
-            Program::Python => command.arg(python()).arg(checkout("wire.py")),
-        };
+        words.extend(match program {
+            Program::Rust => vec![env!("CARGO_BIN_EXE_wire-rs").to_owned()],
+            Program::Python => vec![python(), checkout("wire.py").to_str().unwrap().to_owned()],
+        });
+        let mut command = Command::new(&words[0]);
+        command.args(&words[1..]);
         prepare(&mut command, home, server);
         if network.is_some() {
             command.env("WIRE_STUN", "stun.l.google.com:19302"); // the lab has its own
@@ -210,7 +210,7 @@ impl Client {
 
     /// The program ends without a chance to clean up.
     pub fn crash(&mut self) {
-        self.signal("-9");
+        if cfg!(unix) { self.signal("-9") } else { self.process.kill().unwrap() }
     }
 
     /// What a closing desktop does.

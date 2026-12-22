@@ -542,6 +542,7 @@ mod tests {
         let files = folder.path().join("downloads/bob/Files");
         fs::create_dir_all(&files).unwrap();
         fs::write(files.join("mine.txt"), "mine").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(folder.path().join("outside"), files.join("link.txt")).unwrap();
         let hash = hex::encode(Sha256::digest(b"evil"));
         let names = [
@@ -576,7 +577,8 @@ mod tests {
         }
         assert_eq!(fs::read(files.join("mine.txt")).unwrap(), b"mine");
         assert!(!folder.path().join("outside").exists());
-        assert_eq!(fs::read_dir(&files).unwrap().count(), names.len() + 2);
+        let already_there = if cfg!(unix) { 2 } else { 1 };
+        assert_eq!(fs::read_dir(&files).unwrap().count(), names.len() + already_there);
         // Frames that make no sense are ignored, and the room goes on.
         for frame in
             [json!(null), json!([]), json!({"kind": 5}), json!({"kind": "chunk", "id": {}}), json!({"kind": "end"})]

@@ -2,32 +2,22 @@
 //! installed. Computers with ALSA alone are not supported.
 use std::ffi::{CStr, CString};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
 
 use futures_executor::block_on;
 use pulseaudio::protocol::stream::{BufferAttr, StreamFlags};
 use pulseaudio::protocol::{
-    ChannelMap, ChannelVolume, PlaybackStreamParams, RecordStreamParams, SampleFormat, SampleSpec,
+    ChannelMap, ChannelVolume, DEFAULT_SINK, DEFAULT_SOURCE, PlaybackStreamParams, RecordStreamParams, SampleFormat,
+    SampleSpec,
 };
 use pulseaudio::{AsPlaybackSource, Client, PlaybackStream, RecordStream};
 
-use crate::device::{Choice, Info, List};
-use crate::engine::{Microphone, Result, Speaker};
-use crate::{FRAME, RATE, SILENCE, Sound};
+use crate::device::{Info, List};
+use crate::engine::Result;
+use crate::{FRAME, RATE};
 
 const COOKIE: usize = 256;
-const FRAME_BYTES: u32 = FRAME as u32 * 2;
-/// Frames that wait for the microphone thread at most. Older ones are dropped, late sound is of no use.
-const WAITING: usize = 8;
-/// A sound card that says nothing for this long is gone.
-const STALLED: Duration = Duration::from_secs(2);
-const CHECK: Duration = Duration::from_millis(500);
 
-pub(crate) fn connect() -> Result<Client> {
+fn connect() -> Result<Client> {
     let missing = "no sound: PipeWire or PulseAudio is not running";
     let path = pulseaudio::socket_path_from_env().ok_or(missing)?;
     let socket = UnixStream::connect(path).map_err(|error| format!("{missing} ({error})"))?;
@@ -63,211 +53,118 @@ pub fn list() -> Result<List> {
     })
 }
 
-/// Counts sound that went through, to notice when a device has stopped.
-#[derive(Default)]
-struct Alive(AtomicU64);
-
-struct Streams {
-    client: Client,
-    record: RecordStream,
-    playback: PlaybackStream,
+/// What to record.
+pub enum What<'a> {
+    Microphone(Option<&'a str>),
+    /// Everything the default speaker plays.
+    Played,
 }
 
-enum Order {
-    Choose(Choice),
-    Stop,
+/// Recording goes on until this is dropped.
+pub struct Recording {
+    client: Option<Client>,
+    stream: Option<RecordStream>,
 }
 
-/// The open devices. Dropping it closes them.
-pub struct Running {
-    orders: Sender<Order>,
-    threads: Vec<JoinHandle<()>>,
+/// Playing goes on until this is dropped.
+pub struct Playback {
+    client: Option<Client>,
+    stream: Option<PlaybackStream>,
 }
 
-impl Running {
-    /// Goes on with other devices.
-    pub fn choose(&self, choice: Choice) {
-        let _ = self.orders.send(Order::Choose(choice));
+fn format(channels: u8) -> (SampleSpec, ChannelMap, Option<ChannelVolume>) {
+    let map = if channels == 1 { ChannelMap::mono() } else { ChannelMap::stereo() };
+    let spec = SampleSpec { format: SampleFormat::S16Le, channels, sample_rate: RATE as u32 };
+    (spec, map, Some(ChannelVolume::norm(channels)))
+}
+
+/// 20 ms.
+fn frame_bytes(channels: u8) -> u32 {
+    FRAME as u32 * 2 * u32::from(channels)
+}
+
+/// The device's own name. One that was chosen and is gone: the default one, rather than no sound.
+fn known(devices: &[Info], wanted: Option<&str>, default: &CStr) -> CString {
+    let there = wanted.filter(|wanted| devices.iter().any(|info| info.name == *wanted));
+    there.and_then(|name| CString::new(name).ok()).unwrap_or_else(|| default.to_owned())
+}
+
+/// 16 bits, 48 kHz. `heard` gets bytes in pieces of any length and must not wait.
+pub fn record(what: What<'_>, channels: u8, heard: impl FnMut(&[u8]) + Send + 'static) -> Result<Recording> {
+    let client = connect()?;
+    let source = match what {
+        What::Microphone(wanted) => known(&list()?.microphones, wanted, DEFAULT_SOURCE),
+        What::Played => {
+            let server = block_on(client.server_info()).map_err(|error| format!("no sound: {error}"))?;
+            let sink = server.default_sink_name.ok_or("there is no speaker")?;
+            CString::new([sink.to_bytes(), b".monitor"].concat()).map_err(|error| error.to_string())?
+        }
+    };
+    let (sample_spec, channel_map, cvolume) = format(channels);
+    let params = RecordStreamParams {
+        sample_spec,
+        channel_map,
+        source_name: Some(source),
+        buffer_attr: BufferAttr { fragment_size: frame_bytes(channels), ..Default::default() },
+        flags: StreamFlags { adjust_latency: true, ..Default::default() },
+        cvolume,
+        ..Default::default()
+    };
+    let stream = block_on(client.create_record_stream(params, heard)).map_err(|error| error.to_string())?;
+    Ok(Recording { client: Some(client), stream: Some(stream) })
+}
+
+/// The same for a loudspeaker. `fill` has to fill all it gets.
+pub fn play(wanted: Option<&str>, channels: u8, mut fill: impl FnMut(&mut [u8]) + Send + 'static) -> Result<Playback> {
+    let client = connect()?;
+    let sink = known(&list()?.speakers, wanted, DEFAULT_SINK);
+    let (sample_spec, channel_map, cvolume) = format(channels);
+    let params = PlaybackStreamParams {
+        sample_spec,
+        channel_map,
+        sink_name: Some(sink),
+        buffer_attr: BufferAttr {
+            target_length: 2 * frame_bytes(channels),
+            minimum_request_length: frame_bytes(channels),
+            ..Default::default()
+        },
+        flags: StreamFlags { adjust_latency: true, ..Default::default() },
+        cvolume,
+        ..Default::default()
+    };
+    let source = move |data: &mut [u8]| {
+        fill(data);
+        data.len()
+    };
+    let stream = block_on(client.create_playback_stream(params, source.as_playback_source()))
+        .map_err(|error| error.to_string())?;
+    Ok(Playback { client: Some(client), stream: Some(stream) })
+}
+
+impl Recording {
+    /// Never: the sound server moves streams to another device by itself.
+    pub fn moved(&self) -> bool {
+        false
     }
 }
 
-impl Drop for Running {
+impl Playback {
+    pub fn moved(&self) -> bool {
+        false
+    }
+}
+
+// The server may be gone already when these end.
+impl Drop for Recording {
     fn drop(&mut self) {
-        let _ = self.orders.send(Order::Stop);
-        // The microphone must be off when this returns.
-        self.threads.drain(..).for_each(|thread| drop(thread.join()));
+        self.stream.take().into_iter().for_each(|stream| drop(block_on(stream.delete())));
+        drop(self.client.take());
     }
 }
 
-/// Opens both and keeps them open: when a device disappears, the next one takes over. `notify` gets plain words for the user.
-pub fn open<F: FnMut(&str, &[u8]) + Send + 'static>(
-    choice: Choice,
-    mut microphone: Microphone<F>,
-    speaker: Speaker,
-    notify: impl Fn(&str) + Send + 'static,
-) -> Result<Running> {
-    let speaker = Arc::new(Mutex::new(Player { speaker, sound: SILENCE, used: FRAME }));
-    let (frames, recorded) = sync_channel::<Box<Sound>>(WAITING);
-    let alive = Arc::new((Alive::default(), Alive::default()));
-    let first = Streams::open(&choice, &frames, &speaker, &alive)?;
-    let (orders, receiver) = channel();
-    let processing = std::thread::spawn(move || {
-        let mut said = false;
-        // Ends when the other thread has closed the streams.
-        while let Ok(sound) = recorded.recv() {
-            if microphone.hear(&sound).is_err() && !std::mem::replace(&mut said, true) {
-                crate::note("a sound could not be processed");
-            }
-        }
-    });
-    let watching = std::thread::spawn(move || {
-        watch(first, choice, &receiver, &notify, |choice| Streams::open(choice, &frames, &speaker, &alive), &alive);
-    });
-    Ok(Running { orders, threads: vec![watching, processing] })
-}
-
-fn watch(
-    first: Streams,
-    mut choice: Choice,
-    orders: &Receiver<Order>,
-    notify: &impl Fn(&str),
-    open: impl Fn(&Choice) -> Result<Streams>,
-    alive: &(Alive, Alive),
-) {
-    let mut streams = Some(first);
-    let read = || [&alive.0, &alive.1].map(|alive| alive.0.load(Ordering::Relaxed));
-    let (mut counts, mut moved) = (read(), [Instant::now(); 2]);
-    loop {
-        let changed = match orders.recv_timeout(CHECK) {
-            Ok(Order::Choose(new)) => {
-                choice = new;
-                true
-            }
-            Ok(Order::Stop) | Err(RecvTimeoutError::Disconnected) => {
-                streams.into_iter().for_each(Streams::close);
-                return;
-            }
-            Err(RecvTimeoutError::Timeout) => false,
-        };
-        for (n, count) in read().into_iter().enumerate() {
-            if count != counts[n] {
-                (counts[n], moved[n]) = (count, Instant::now());
-            }
-        }
-        let stalled = moved.iter().any(|at| at.elapsed() > STALLED);
-        if !(changed || stalled || streams.is_none()) {
-            continue;
-        }
-        let had_sound = streams.is_some();
-        streams.take().into_iter().for_each(Streams::close);
-        match open(&choice) {
-            Ok(new) => {
-                streams = Some(new);
-                moved = [Instant::now(); 2];
-                if !changed {
-                    notify("voice: the sound device has changed; microphone and speaker are connected again");
-                }
-            }
-            Err(problem) if had_sound => notify(&format!("voice: waiting for a sound device ({problem})")),
-            Err(_) => {}
-        }
-    }
-}
-
-struct Player {
-    speaker: Speaker,
-    sound: Sound,
-    used: usize,
-}
-
-impl Player {
-    fn fill(&mut self, data: &mut [u8]) {
-        for sample in data.as_chunks_mut::<2>().0 {
-            if self.used == FRAME {
-                (self.sound, self.used) = (self.speaker.play(), 0);
-            }
-            *sample = self.sound[self.used].to_le_bytes();
-            self.used += 1;
-        }
-    }
-}
-
-impl Streams {
-    fn open(
-        choice: &Choice,
-        frames: &SyncSender<Box<Sound>>,
-        speaker: &Arc<Mutex<Player>>,
-        alive: &Arc<(Alive, Alive)>,
-    ) -> Result<Streams> {
-        let client = connect()?;
-        let sample_spec = SampleSpec { format: SampleFormat::S16Le, channels: 1, sample_rate: RATE as u32 };
-        let flags = StreamFlags { adjust_latency: true, ..Default::default() };
-        let name = |name: &str| CString::new(name).ok();
-        // One that was chosen and is gone: the default one, rather than no call.
-        let known = list()?;
-        let there = |list: &[Info], wanted: &Option<String>| {
-            wanted.as_deref().filter(|wanted| list.iter().any(|info| info.name == *wanted)).and_then(name)
-        };
-        let source = there(&known.microphones, &choice.microphone);
-        let sink = there(&known.speakers, &choice.speaker);
-
-        let (frames, counter) = (frames.clone(), alive.clone());
-        let (mut sound, mut filled, mut odd) = (SILENCE, 0, None);
-        let recorded = move |data: &[u8]| {
-            counter.0.0.fetch_add(1, Ordering::Relaxed);
-            for byte in data {
-                let Some(low) = odd.take() else {
-                    odd = Some(*byte);
-                    continue;
-                };
-                sound[filled] = i16::from_le_bytes([low, *byte]);
-                filled += 1;
-                if filled == FRAME {
-                    filled = 0;
-                    let _ = frames.try_send(Box::new(sound));
-                }
-            }
-        };
-        let params = RecordStreamParams {
-            sample_spec,
-            channel_map: ChannelMap::mono(),
-            source_name: Some(source.unwrap_or_else(|| pulseaudio::protocol::DEFAULT_SOURCE.to_owned())),
-            buffer_attr: BufferAttr { fragment_size: FRAME_BYTES, ..Default::default() },
-            flags,
-            cvolume: Some(ChannelVolume::norm(1)),
-            ..Default::default()
-        };
-        let record = block_on(client.create_record_stream(params, recorded))
-            .map_err(|error| format!("the microphone cannot be opened: {error}"))?;
-
-        let (player, counter) = (speaker.clone(), alive.clone());
-        let play = move |data: &mut [u8]| {
-            counter.1.0.fetch_add(1, Ordering::Relaxed);
-            player.lock().unwrap_or_else(PoisonError::into_inner).fill(data);
-            data.len()
-        };
-        let params = PlaybackStreamParams {
-            sample_spec,
-            channel_map: ChannelMap::mono(),
-            sink_name: Some(sink.unwrap_or_else(|| pulseaudio::protocol::DEFAULT_SINK.to_owned())),
-            buffer_attr: BufferAttr {
-                target_length: 2 * FRAME_BYTES,
-                minimum_request_length: FRAME_BYTES,
-                ..Default::default()
-            },
-            flags,
-            cvolume: Some(ChannelVolume::norm(1)),
-            ..Default::default()
-        };
-        let playback = block_on(client.create_playback_stream(params, play.as_playback_source()))
-            .map_err(|error| format!("the speaker cannot be opened: {error}"))?;
-        Ok(Streams { client, record, playback })
-    }
-
-    fn close(self) {
-        // The server may be gone already.
-        let _ = block_on(self.record.delete());
-        let _ = block_on(self.playback.delete());
-        drop(self.client);
+impl Drop for Playback {
+    fn drop(&mut self) {
+        self.stream.take().into_iter().for_each(|stream| drop(block_on(stream.delete())));
+        drop(self.client.take());
     }
 }

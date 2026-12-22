@@ -176,7 +176,7 @@ pub fn allow_outline(on: bool) -> Result<()> {
     if on {
         return Ok(());
     }
-    gpu::start().map_err(text)?;
+    gpu::com();
     let (session, border) = (h!("Windows.Graphics.Capture.GraphicsCaptureSession"), h!("IsBorderRequired"));
     if !ApiInformation::IsPropertyPresent(session, border).unwrap_or(false) {
         return Err(

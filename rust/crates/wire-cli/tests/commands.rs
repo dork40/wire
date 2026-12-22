@@ -1,5 +1,6 @@
 //! Every command of /help that the other test files do not cover, between the real programs.
 //! Run with `cargo test -- --include-ignored` and WIRE_TEST_PYTHON set (see scripts/vectors.py).
+#![cfg_attr(windows, allow(dead_code, unused_imports))] // the tests with Python need Unix
 mod common;
 
 use std::fs;
@@ -80,6 +81,7 @@ fn messages(other: Program) {
     a.wait("no saved messages match"); // deleted
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]
 fn messages_with_python() {
@@ -92,6 +94,7 @@ fn messages_with_rust() {
     messages(Program::Rust);
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]
 fn people_and_security() {
@@ -178,16 +181,20 @@ fn people_and_security() {
     open_room(&mut b, &mut a);
     chat(&mut a, &mut b);
 
-    // Notifications: there is no terminal, so nobody is looking.
-    let notes = || fs::read_to_string(home_a.path().join("notifications")).unwrap_or_default();
-    a.send("/testnotify");
-    a.wait("sent a test notification");
-    sleep(Duration::from_millis(300));
-    assert!(notes().contains("Wire notifications are working."), "{}", notes());
-    assert!(notes().contains("new message from btest2"), "{}", notes());
-    assert!(!notes().contains("réponse"), "what was written stays private: {}", notes());
+    #[cfg(unix)]
+    {
+        // Notifications: there is no terminal, so nobody is looking.
+        let notes = || fs::read_to_string(home_a.path().join("notifications")).unwrap_or_default();
+        a.send("/testnotify");
+        a.wait("sent a test notification");
+        sleep(Duration::from_millis(300));
+        assert!(notes().contains("Wire notifications are working."), "{}", notes());
+        assert!(notes().contains("new message from btest2"), "{}", notes());
+        assert!(!notes().contains("réponse"), "what was written stays private: {}", notes());
+    }
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]
 fn pins_and_members_of_a_group() {
@@ -233,6 +240,7 @@ fn settings(home: &Path) -> serde_json::Value {
 }
 
 /// One account on two computers, one with Rust and one with Python: settings follow, devices stay.
+#[cfg(unix)]
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]
 fn settings_reach_the_other_computer() {

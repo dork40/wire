@@ -31,6 +31,7 @@ wayland-protocols = { version = "0.32", features = ["client", "staging", "unstab
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 [target.'cfg(windows)'.dependencies]
+windows-core = "0.62" # its macro for our own COM objects needs it by name
 windows = { version = "0.62", features = [
     "Foundation",
     "Foundation_Metadata",

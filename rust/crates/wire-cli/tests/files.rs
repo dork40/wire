@@ -3,6 +3,7 @@
 mod common;
 
 use std::fs;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -100,6 +101,7 @@ fn small_things(from: &mut Client, to: &mut Client, from_home: &Path, to_home: &
 
     // A folder, with a link that must not be followed.
     fs::write(folder.join("photos/deep/one.txt"), "1").unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink("/etc/passwd", folder.join("photos/link")).unwrap();
     from.send(&format!("/send {}", folder.join("photos").display()));
     to.wait("photos/deep/one.txt"); // the list of what is inside
@@ -107,7 +109,7 @@ fn small_things(from: &mut Client, to: &mut Client, from_home: &Path, to_home: &
     to.send(&format!("/file accept {packed}"));
     to.wait("file received and verified: ");
     let archive = PathBuf::from(to.rest_of_line());
-    let list = Command::new("python3").args(["-m", "zipfile", "-l"]).arg(&archive).output().unwrap();
+    let list = Command::new(python()).args(["-m", "zipfile", "-l"]).arg(&archive).output().unwrap();
     let list = String::from_utf8(list.stdout).unwrap();
     assert!(list.contains("photos/deep/one.txt") && !list.contains("link"), "{list}");
     from.wait("file sent and verified: photos-");
@@ -134,6 +136,7 @@ fn rust_and_rust() {
     both_ways(Program::Rust, Program::Rust);
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]
 fn rust_and_python() {
@@ -144,11 +147,11 @@ fn rust_and_python() {
 fn large(first: Program, second: Program, megabytes: u64) {
     let Pair { mut a, mut b, home_a, home_b, _server } = pair(first, second);
     let film = home_a.path().join("film.bin");
-    let file = fs::File::create(&film).unwrap();
+    let mut file = fs::File::create(&film).unwrap();
     file.set_len(megabytes << 20).unwrap();
     for part in 0..megabytes / 10 {
-        use std::os::unix::fs::FileExt;
-        file.write_all_at(format!("piece {part}").as_bytes(), part * 10_000_019).unwrap();
+        file.seek(SeekFrom::Start(part * 10_000_019)).unwrap();
+        file.write_all(format!("piece {part}").as_bytes()).unwrap();
     }
     a.send(&format!("/send {}", film.display()));
     let first_code = code(&mut b, "file");
@@ -186,12 +189,14 @@ fn a_large_file_goes_on_after_an_interruption_rust_to_rust() {
     large(Program::Rust, Program::Rust, 1024);
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]
 fn a_large_file_goes_on_after_an_interruption_rust_to_python() {
     large(Program::Rust, Program::Python, 1024);
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]
 fn a_large_file_goes_on_after_an_interruption_python_to_rust() {

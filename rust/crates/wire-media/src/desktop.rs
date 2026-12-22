@@ -132,14 +132,24 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    pub use super::missing::{cameras, engine, engine_problem, open_camera};
     use super::*;
+    use crate::windows::camera::{self, CameraSource};
     pub use crate::windows::capture::{allow_outline, size, targets};
     use crate::windows::share::ScreenSource;
     use crate::windows::viewer;
 
     pub fn open_source(target: &Target, settings: Settings, software: bool) -> Result<Box<dyn Source>> {
         Ok(Box::new(ScreenSource::open(target, settings, software || software_only())?))
+    }
+
+    /// The cameras of this computer. None is switched on for this.
+    pub fn cameras() -> Vec<Camera> {
+        camera::list()
+    }
+
+    /// Switches the camera on, until the source is dropped.
+    pub fn open_camera(id: &str, settings: Settings, software: bool) -> Result<Box<dyn Source>> {
+        Ok(Box::new(CameraSource::open(id, settings, software || software_only())?))
     }
 
     pub fn open_viewer(title: &str, software: bool) -> Result<Box<dyn Viewer>> {
@@ -150,14 +160,23 @@ mod imp {
     pub fn open_measuring_viewer(title: &str, tell: impl FnMut(u64, u32) + 'static) -> Result<Box<dyn Viewer>> {
         viewer::open_measuring(title, software_only(), tell)
     }
+
+    /// The video engine for encoding, or why there is none.
+    pub fn engine() -> Result<String> {
+        if software_only() { Err("switched off".into()) } else { camera::engine() }
+    }
+
+    /// Nothing that could be installed is missing here.
+    pub fn engine_problem() -> Option<String> {
+        None
+    }
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
 use missing as imp;
 
 /// What a system cannot do yet.
-#[cfg(not(target_os = "linux"))]
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(not(any(target_os = "linux", windows)))]
 mod missing {
     use super::*;
 

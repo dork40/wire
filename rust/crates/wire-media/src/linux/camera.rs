@@ -2,14 +2,12 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::gpu::{CameraInput, Decoder, Encoder, Frame, Gpu, now_us};
+use super::gpu::{CameraInput, Decoder, Encoder, Frame, Gpu};
+use crate::camera::{FPS, Rhythm, SILENCE, limited};
 use crate::desktop::{CAMERA_SIZE, Camera};
 use crate::software::{Pixels, SoftEncoder};
 use crate::video::{Encoded, Result, Settings, Source, fit};
 
-const FPS: u32 = 30;
-/// Longer without a picture means that the camera is stuck.
-const SILENCE: Duration = Duration::from_secs(5);
 /// How often to look for a picture.
 const LOOK: Duration = Duration::from_millis(1);
 
@@ -54,8 +52,7 @@ pub struct CameraSource {
     keyframe: bool,
     /// Something has been encoded: the engine works.
     proven: bool,
-    /// Pictures before this time are left out, for less than the camera's own speed.
-    due: i64,
+    rhythm: Rhythm,
     last: Instant,
 }
 
@@ -81,7 +78,15 @@ impl CameraSource {
             crate::note(&format!("camera without the video engine: {error}"));
             cpu(&input, &settings)
         })?;
-        Ok(CameraSource { input, engine, settings, keyframe: true, proven: false, due: 0, last: Instant::now() })
+        Ok(CameraSource {
+            input,
+            engine,
+            settings,
+            keyframe: true,
+            proven: false,
+            rhythm: Rhythm::default(),
+            last: Instant::now(),
+        })
     }
 
     fn encode(&mut self, data: &[u8], taken: i64) -> Result<Option<Encoded>> {
@@ -120,11 +125,6 @@ fn cpu(input: &CameraInput, settings: &Settings) -> Result<Engine> {
     Ok(Engine::Cpu { decoder: input.decoder(None)?, encoder, pixels: Vec::new(), cost: Duration::ZERO })
 }
 
-fn limited(settings: Settings) -> Settings {
-    let (width, height) = fit(CAMERA_SIZE, (settings.width, settings.height));
-    Settings { width, height, fps: settings.fps.min(FPS), ..settings }
-}
-
 /// Not larger than what the camera really sends, and of the same shape.
 fn sized(picture: &Frame, settings: Settings) -> Settings {
     let (width, height) = fit(picture.size(), (settings.width, settings.height));
@@ -146,15 +146,7 @@ impl Source for CameraSource {
                 continue;
             };
             self.last = Instant::now();
-            let now = now_us();
-            // Some drivers use another clock.
-            let taken = if (now - 1_000_000..=now).contains(&taken) { taken } else { now };
-            let interval = 1_000_000 / i64::from(self.settings.fps);
-            // A little early is fine: the camera's rhythm is not exact.
-            if taken < self.due - interval / 4 {
-                continue;
-            }
-            self.due = (self.due + interval).max(taken);
+            let Some(taken) = self.rhythm.next(taken, self.settings.fps) else { continue };
             let mut coded = self.encode(&data, taken);
             if let Err(error) = &coded {
                 if self.proven {
