@@ -11,7 +11,7 @@ use std::ptr;
 
 use ffmpeg_sys_next as ff;
 
-pub type Result<T> = std::result::Result<T, String>;
+pub use crate::video::{Encoded, Result, Settings};
 
 /// Pictures carry no useful time; the transport has its own clock.
 const TIME_BASE: ff::AVRational = ff::AVRational { num: 1, den: 1000 };
@@ -407,20 +407,6 @@ pub struct Encoder {
     frames: i64,
 }
 
-/// One H.264 picture in Annex B form. A keyframe starts with its parameter sets.
-pub struct Encoded {
-    pub data: Vec<u8>,
-    pub keyframe: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Settings {
-    pub width: u32,
-    pub height: u32,
-    pub fps: u32,
-    pub bitrate: i64,
-}
-
 impl Encoder {
     pub fn for_images(images: &Images, settings: &Settings) -> Result<Encoder> {
         let (space, range) = (ff::AVColorSpace::AVCOL_SPC_RGB, ff::AVColorRange::AVCOL_RANGE_JPEG);
@@ -452,8 +438,10 @@ impl Encoder {
             context.pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_VAAPI;
             context.time_base = ff::AVRational { num: 1, den: settings.fps as i32 };
             context.framerate = ff::AVRational { num: settings.fps as i32, den: 1 };
-            context.bit_rate = settings.bitrate;
-            context.rc_max_rate = settings.bitrate;
+            context.bit_rate = settings.bitrate.into();
+            context.profile =
+                if settings.high_profile { ff::AV_PROFILE_H264_HIGH } else { ff::AV_PROFILE_H264_CONSTRAINED_BASELINE };
+            context.rc_max_rate = settings.bitrate.into();
             context.rc_buffer_size = (settings.bitrate / 10) as i32;
             context.max_b_frames = 0;
             context.colorspace = ff::AVColorSpace::AVCOL_SPC_BT709;
@@ -471,11 +459,11 @@ impl Encoder {
     }
 
     /// Waits until the GPU has finished.
-    pub fn encode(&mut self, images: &Images, index: usize, keyframe: bool) -> Result<Encoded> {
-        self.encode_picture(&images.images[index].image, keyframe)
+    pub fn encode(&mut self, images: &Images, index: usize, keyframe: bool, taken: i64) -> Result<Encoded> {
+        self.encode_picture(&images.images[index].image, keyframe, taken)
     }
 
-    pub fn encode_picture(&mut self, input: &Frame, keyframe: bool) -> Result<Encoded> {
+    pub fn encode_picture(&mut self, input: &Frame, keyframe: bool, taken: i64) -> Result<Encoded> {
         let scaled = self.filter.run(input)?;
         // SAFETY: all pointers were checked in `new`; the packet's bytes are copied before it is reused.
         unsafe {
@@ -488,7 +476,7 @@ impl Encoder {
             let data = std::slice::from_raw_parts((*self.packet).data, (*self.packet).size as usize).to_vec();
             let keyframe = (*self.packet).flags & ff::AV_PKT_FLAG_KEY != 0;
             ff::av_packet_unref(self.packet);
-            Ok(Encoded { data, keyframe })
+            Ok(Encoded { data, keyframe, taken })
         }
     }
 }

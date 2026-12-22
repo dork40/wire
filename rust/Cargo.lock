@@ -2463,9 +2463,13 @@ dependencies = [
  "ffmpeg-sys-next",
  "libc",
  "rustix",
+ "str0m",
+ "tokio",
+ "tracing-subscriber",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
+ "wire-p2p",
 ]
 
 [[package]]

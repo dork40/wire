@@ -1,6 +1,8 @@
 //! Linux: ext-image-copy-capture, VA-API through FFmpeg, and a Wayland window.
 pub mod gpu;
 pub mod screen;
+pub mod share;
+pub mod viewer;
 pub mod window;
 
 use std::time::{Duration, Instant};

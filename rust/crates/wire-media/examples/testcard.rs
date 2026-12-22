@@ -1,9 +1,10 @@
 //! Moving test picture, 1920x1080, with the time drawn into its corner (see `wire_media::stamp`).
 //!
-//!     testcard <title> [free]
+//!     testcard <title> [<fps>]
 //!
-//! Draws when the compositor asks for a picture, like most programs. With `free` it draws 60 times a
-//! second whether or not anyone looks, like a game without vsync.
+//! Draws when the compositor asks for a picture, like most programs. With a number it draws that
+//! often whether or not anyone looks, like a game without vsync. Use 120 to measure a share at 60: two clocks
+//! of 60 drift apart, and the same picture is then taken twice.
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::time::Duration;
@@ -42,7 +43,8 @@ fn scenery() -> Vec<u8> {
 fn main() -> Result<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let title = arguments.first().map_or("wire-rs testcard", String::as_str);
-    let free = arguments.get(1).is_some_and(|word| word == "free");
+    let free: Option<i64> = arguments.get(1).map(|word| word.parse().expect("a number"));
+    let interval = 1_000_000 / free.unwrap_or(60);
     let mut window = Window::open(title, "wire-rs-test", (1536, 864))?;
     let scenery = scenery();
     let flags = rustix::fs::MemfdFlags::CLOEXEC;
@@ -54,10 +56,10 @@ fn main() -> Result<()> {
     let mut due = now_us();
     let mut count = 0;
     while !window.closed() {
-        due = (due + 1_000_000 / 60).max(now_us() - 16_000);
+        due = (due + interval).max(now_us() - interval);
         let left = Duration::from_micros((due - now_us()).max(0) as u64);
         window.wait(left, |_| false)?;
-        if !free {
+        if free.is_none() {
             window.wait(Duration::from_secs(1), Window::ready)?;
             if !window.ready() {
                 continue;

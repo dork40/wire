@@ -17,6 +17,7 @@ use wayland_client::protocol::{
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1::{Flags, ZwpLinuxBufferParamsV1},
+    zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1},
     zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
 };
 use wayland_protocols::wp::presentation_time::client::{
@@ -54,6 +55,7 @@ struct State {
     shown: Vec<Shown>,
     /// Pictures the compositor replaced before showing them.
     skipped: usize,
+    gpu: Option<u64>,
 }
 
 pub struct Window {
@@ -87,13 +89,18 @@ impl Window {
         toplevel.set_app_id(app.into());
         surface.commit();
         let mut state = State { size: Some(size), ready: true, ..State::default() };
-        if !wait_for_events(&mut queue, &mut state, Duration::from_secs(5), |state| state.configured)? {
+        let dmabuf: ZwpLinuxDmabufV1 = globals.bind(&handle, 4..=5, ()).map_err(text)?;
+        let feedback = dmabuf.get_default_feedback(&handle, ());
+        let ready = |state: &State| state.configured && state.gpu.is_some();
+        let ready = wait_for_events(&mut queue, &mut state, Duration::from_secs(5), ready)?;
+        feedback.destroy();
+        if !ready {
             return Err("the desktop did not open the window".into());
         }
         Ok(Window {
             viewport: viewporter.get_viewport(&surface, &handle, ()),
             presentation: globals.bind(&handle, 1..=1, ()).map_err(text)?,
-            dmabuf: globals.bind(&handle, 3..=5, ()).map_err(text)?,
+            dmabuf,
             shm: globals.bind(&handle, 1..=1, ()).map_err(text)?,
             queue,
             state,
@@ -101,6 +108,11 @@ impl Window {
             toplevel,
             _shell: (shell, shell_surface),
         })
+    }
+
+    /// Device number of the GPU the compositor uses.
+    pub fn gpu(&self) -> Result<u64> {
+        self.state.gpu.ok_or("the desktop does not name its GPU".into())
     }
 
     pub fn set_title(&self, title: &str) {
@@ -296,6 +308,21 @@ impl Dispatch<WpPresentationFeedback, u64> for State {
             }
             Event::Discarded => state.skipped += 1,
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ZwpLinuxDmabufFeedbackV1,
+        event: zwp_linux_dmabuf_feedback_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_linux_dmabuf_feedback_v1::Event::MainDevice { device } = event {
+            state.gpu = device.try_into().ok().map(u64::from_ne_bytes);
         }
     }
 }

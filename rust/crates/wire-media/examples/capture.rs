@@ -10,7 +10,7 @@ use wire_media::linux::gpu::{Camera, Decoder, Encoded, Encoder, Gpu, Result, Set
 use wire_media::linux::screen::{Screen, Wanted};
 use wire_media::stamp;
 
-const BITRATE: i64 = 20_000_000;
+const BITRATE: u32 = 20_000_000;
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -105,7 +105,7 @@ fn capture(kind: &str, name: &str, fps: u32, seconds: u32, stamps: bool) -> Resu
     let modifier = images.planes(0)[0].modifier;
     println!("{width}x{height} on {node}, layout {modifier:#x}, {} plane(s)", images.planes(0).len());
     // H.264 needs even sizes; window sizes can be odd.
-    let settings = Settings { width: width & !1, height: height & !1, fps, bitrate: BITRATE };
+    let settings = Settings { width: width & !1, height: height & !1, fps, bitrate: BITRATE, high_profile: true };
     let mut encoder = Encoder::for_images(&images, &settings)?;
     screen.use_images(&images);
 
@@ -128,7 +128,7 @@ fn capture(kind: &str, name: &str, fps: u32, seconds: u32, stamps: bool) -> Resu
         let encode_started = now_us();
         // A keyframe on demand in the middle: what a viewer asks for after losing packets.
         let keyframe = report.shown.len() == 100;
-        let picture = encoder.encode(&images, current, keyframe)?;
+        let picture = encoder.encode(&images, current, keyframe, shown)?;
         report.add(shown, encode_started, &picture);
         if stamps && let Some(decoded) = decoder.decode(&picture.data)? {
             let (brightness, stride) = decoded.brightness(stamp::ROWS)?;
@@ -152,7 +152,7 @@ fn camera(device: &str, seconds: u32) -> Result<()> {
     let mut camera = Camera::open(&gpu, device, "1280x720", 30)?;
     let (first, _) = camera.picture()?;
     println!("camera on after {} ms", (now_us() - opened) / 1000);
-    let settings = Settings { width: 1280, height: 720, fps: 30, bitrate: 4_000_000 };
+    let settings = Settings { width: 1280, height: 720, fps: 30, bitrate: 4_000_000, high_profile: true };
     let mut encoder = Encoder::for_pictures(&first, &settings)?;
     drop(first);
     let (started, cpu) = (now_us(), cpu_us());
@@ -160,7 +160,7 @@ fn camera(device: &str, seconds: u32) -> Result<()> {
     while now_us() - started < i64::from(seconds) * 1_000_000 {
         let (picture, taken) = camera.picture()?;
         let encode_started = now_us();
-        report.add(taken, encode_started, &encoder.encode_picture(&picture, false)?);
+        report.add(taken, encode_started, &encoder.encode_picture(&picture, false, taken)?);
     }
     report.print("camera", started, cpu);
     drop(camera);
