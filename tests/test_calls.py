@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -34,7 +35,9 @@ KEYS = {
 
 
 class Display:
-    """As much of an X display as pynput needs to name a key."""
+    """As much of an X display as pynput needs to name a key, and Wire to see which are down."""
+    down: set = set()
+    gone = False
 
     def __init__(self, *_args, **_more):
         pass
@@ -47,6 +50,11 @@ class Display:
 
     def get_modifier_mapping(self):
         return [[50], [66], [37], [], [77], [], [], []]
+
+    def query_keymap(self):
+        if self.gone:
+            raise ConnectionError("Display connection closed by server")
+        return [sum(1 << bit for bit in range(8) if byte * 8 + bit in self.down) for byte in range(32)]
 
     def close(self):
         pass
@@ -66,6 +74,7 @@ class Keyboard:
             (self.down.add if down else self.down.discard)(name)  # pynput asks for the state after the event
             self.listener._process(0x100 if down else 0x101, vk)
             return
+        (Display.down.add if down else Display.down.discard)(code)
         state = ("shift" in self.down) | ("ctrl" in self.down) << 2 | self.locks
         self.listener._handle_message(Display(), types.SimpleNamespace(type=2 if down else 3, detail=code, state=state), False)
         (self.down.add if down else self.down.discard)(name)
@@ -94,7 +103,8 @@ class PushToTalkTests(Voice):
         if not WINDOWS:
             for name in [name for name in sys.modules if name.split(".")[0] == "pynput"]:
                 del sys.modules[name]
-            self.patch(mock.patch("Xlib.display.Display", Display), mock.patch.dict(os.environ, PYNPUT_BACKEND="xorg"))
+            self.patch(mock.patch.object(Display, "down", set()), mock.patch.object(Display, "gone", False),
+                       mock.patch("Xlib.display.Display", Display), mock.patch.dict(os.environ, PYNPUT_BACKEND="xorg"))
         from pynput import keyboard
         for name in ("start", "stop"):  # events only come from the test
             self.patch(mock.patch.object(keyboard.Listener, name, lambda _listener: None))
@@ -122,6 +132,57 @@ class PushToTalkTests(Voice):
                     self.assertEqual(self.talking(ptt, on, f"+{other}", f"-{other}", off), [True, True, True, False])
                     self.assertEqual(self.talking(ptt, f"+{other}", on, off, f"-{other}"), [False, True, False, False])
                     self.assertEqual(self.talking(ptt, f"+{other}", on, f"-{other}", off), [False, True, True, False])
+
+    def held_key(self):
+        hub = wire.VoiceHub({**wire.parse_settings({}), "voice_mode": "ptt", "voice_ptt_key": "f12"}, None)
+        self.addCleanup(hub.close)
+        keyboard = Keyboard(hub)
+        keyboard.key("f12", True)
+        time.sleep(0.3)
+        self.assertTrue(hub.engine.transmitting())  # nothing turns it off while the key is down
+        return hub, keyboard
+
+    def wait_until_off(self, hub):
+        deadline = time.monotonic() + 3
+        while hub.engine.transmitting() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(hub.engine.transmitting())
+
+    @unittest.skipIf(WINDOWS, "an X server")
+    def test_letting_go_unseen_turns_the_microphone_off(self):
+        """X keeps the event back while the window with the focus does not want it."""
+        hub, keyboard = self.held_key()
+        Display.down.clear()  # let go, but pynput is not told
+        self.wait_until_off(hub)
+        keyboard.key("f12", True)
+        self.assertTrue(hub.engine.transmitting())
+        keyboard.key("f12", False)
+        self.assertFalse(hub.engine.transmitting())
+
+    @unittest.skipIf(WINDOWS, "an X server")
+    def test_x_server_gone_turns_the_microphone_off(self):
+        said = []
+        self.patch(mock.patch.object(wire, "say", said.append))
+        hub, keyboard = self.held_key()
+        Display.gone = True
+        self.wait_until_off(hub)
+        keyboard.key("f12", True)  # an event that was still on its way
+        self.assertFalse(hub.engine.transmitting())
+        time.sleep(0.1)
+        self.assertEqual(len([line for line in said if "push-to-talk stopped working" in line]), 1)
+
+    @unittest.skipIf(WINDOWS, "Wayland")
+    def test_wayland_limit_is_told(self):
+        app = wire.Wire.__new__(wire.Wire)
+        app.settings, said = wire.parse_settings({}), []
+        app.sync_settings = app.apply_voice_settings = lambda: None
+        app.change_settings = app.settings.update
+        self.patch(mock.patch.object(wire, "say", said.append))
+        for display, mode, told in (("wayland-1", "ptt", True), ("wayland-1", "open", False), ("", "ptt", False)):
+            with self.subTest(display=display, mode=mode), mock.patch.dict(os.environ, WAYLAND_DISPLAY=display):
+                said.clear()
+                app.set_voice_mode(mode)
+                self.assertEqual(any("X11 (XWayland) window" in line for line in said), told)
 
     def test_key_repeat_while_shift_is_held(self):
         self.assertEqual(self.talking("a", "+a", "+shift", "+a", "+a", "-a", "-shift"), [True] * 4 + [False] * 2)
@@ -187,7 +248,9 @@ class UnansweredCallTests(Voice):
             app.name, app.settings, app.voice_hub = name, wire.parse_settings({}), None
             app.calls, app.peers, app.links = {}, {}, {}
             app.refresh_typing_status = lambda: None
-            for group in ("call_requests", "calls_asked", "calls_missed", "opus_peers", "voice_mesh_allowed", "voice_mesh_hinted"):
+            app.call_requests, app.calls_asked, app.incoming_files, app.room = {}, {}, {}, None
+            app.closing = threading.Event()
+            for group in ("calls_missed", "opus_peers", "voice_mesh_allowed", "voice_mesh_hinted"):
                 setattr(app, group, set())
         self.ann, self.bob = self.apps["ann"], self.apps["bob"]
         self.to_bob, self.to_ann = Line("bob", self.ann), Line("ann", self.bob)
@@ -224,7 +287,7 @@ class UnansweredCallTests(Voice):
         self.ann.request_call(self.to_bob)
         with mock.patch.object(wire, "_AUDIO_MODULES", (None, None)), self.assertRaisesRegex(ValueError, "not installed"):
             self.bob.accept_call(self.to_ann)
-        self.assertEqual((self.to_ann.sent, self.bob.call_requests), (["end"], {"ann"}))
+        self.assertEqual((self.to_ann.sent, set(self.bob.call_requests)), (["end"], {"ann"}))
 
     def test_a_second_call_is_answered_normally(self):
         self.ann.request_call(self.to_bob)
@@ -249,6 +312,111 @@ class UnansweredCallTests(Voice):
         self.to_ann.send_voice_frame({"kind": "accept", "codecs": ["opus"]})
         self.assertEqual((self.ann.calls, self.ann.voice_hub), ({}, None))
 
+    def in_a_call(self):
+        self.ann.peers, self.ann.room = {"bob": self.to_bob}, "bob"
+        self.bob.peers, self.bob.room = {"ann": self.to_ann}, "ann"
+        self.to_bob.sock, self.to_ann.sock = mock.Mock(), mock.Mock()
+        self.ann.request_call(self.to_bob)
+        self.bob.accept_call(self.to_ann)
+        self.assertTrue(self.ann.voice_hub and self.bob.voice_hub)
+
+    def lose(self, app, line):
+        with mock.patch.object(wire, "recv_frame", side_effect=ConnectionError("peer disconnected")):
+            app.receive_loop(line)
+
+    def test_lost_room_ends_the_call(self):
+        self.in_a_call()
+        engine = self.ann.voice_hub.engine
+        self.lose(self.ann, self.to_bob)
+        self.assertEqual((self.ann.calls, self.ann.voice_hub), ({}, None))
+        self.assertTrue(engine.stop.is_set())
+        self.assertTrue(any("voice call with bob ended" in line for line in self.said))
+
+    def test_lost_room_keeps_the_other_calls(self):
+        self.in_a_call()
+        carol = Line("carol", self.ann)
+        self.ann.links["carol"] = carol
+        carol.send_voice_frame = lambda _frame: None
+        self.ann.start_call(carol)
+        self.lose(self.ann, self.to_bob)
+        self.assertEqual(set(self.ann.calls), {"carol"})
+        self.assertFalse(self.ann.voice_hub.engine.stop.is_set())
+        self.ann.hang_up()  # no room is open any more
+        self.assertEqual((self.ann.calls, self.ann.voice_hub), ({}, None))
+
+    def test_closed_or_replaced_room_ends_the_call(self):
+        def replace(app):
+            app.show_history = lambda _name: None
+            new = Line("bob", app)
+            new.sock, new.public_key = None, b"k" * 32
+            app.attach(new)
+
+        def block(app):
+            app.contacts_lock = threading.RLock()
+            app.contacts = lambda: {"friends": [], "blocked": [], "identities": {}}
+            app.require_login = app.save_contacts = lambda *_: None
+            app.edit_contact("blocked", "bob", True)
+        for how in (lambda app: app.close_active_chat(), replace, block):
+            self.setUp()
+            self.ann.group_room = None
+            self.in_a_call()
+            how(self.ann)
+            self.to_bob.sock.close.assert_called()
+            self.assertEqual((self.ann.calls, self.ann.voice_hub), ({}, None))
+
+    def test_lost_connection_that_was_already_replaced_leaves_the_new_call(self):
+        self.in_a_call()
+        self.lose(self.ann, self.old_line())
+        self.assertEqual(set(self.ann.calls), {"bob"})
+
+    def old_line(self):
+        old = Line("bob", self.ann)
+        old.sock = mock.Mock()
+        return old
+
+    def test_no_call_starts_in_a_room_that_is_gone(self):
+        self.ann.peers = {"bob": self.to_bob}
+        self.to_bob.sock = mock.Mock()
+        self.ann.request_call(self.to_bob)
+        self.lose(self.ann, self.to_bob)
+        self.assertFalse(self.ann.calls_asked)
+        with self.assertRaisesRegex(ValueError, "room is closed"):
+            self.ann.start_call(self.to_bob)
+        self.assertIsNone(self.ann.voice_hub)
+
+    def later(self, seconds):
+        now = time.monotonic
+        return mock.patch.object(wire.time, "monotonic", lambda: now() + seconds)
+
+    def test_answer_after_hours_does_not_turn_on_the_microphone(self):
+        self.ann.request_call(self.to_bob)
+        with self.later(7200):  # an older Wire on the other side accepts all the same
+            self.bob.start_call(self.to_ann)
+            self.to_ann.send_voice_frame({"kind": "accept", "codecs": ["opus"]})
+        self.assertEqual((self.ann.calls, self.ann.voice_hub), ({}, None))
+        self.assertEqual((self.bob.calls, self.bob.voice_hub), ({}, None))  # told with "end"
+
+    def test_answering_late_calls_back(self):
+        self.ann.request_call(self.to_bob)
+        with self.later(7200):
+            self.bob.accept_call(self.to_ann)
+            self.assertEqual((self.to_ann.sent, self.bob.calls), (["offer"], {}))
+            self.ann.accept_call(self.to_bob)
+        self.assertEqual((set(self.ann.calls), set(self.bob.calls)), ({"bob"}, {"ann"}))
+
+    def test_answer_within_the_time_works(self):
+        self.ann.request_call(self.to_bob)
+        with self.later(80):
+            self.bob.accept_call(self.to_ann)
+        self.assertEqual((set(self.ann.calls), set(self.bob.calls)), ({"bob"}, {"ann"}))
+
+    def test_caller_hears_that_nobody_answered(self):
+        with mock.patch.object(wire, "CALL_WAIT", 0.1):
+            self.ann.request_call(self.to_bob)
+            time.sleep(0.5)
+        self.assertIn("\nbob did not answer", self.said)
+        self.assertFalse(self.ann.calls_asked)
+
     def test_failed_start_leaves_no_microphone_open(self):
         opened = []
 
@@ -271,11 +439,11 @@ class UnansweredCallTests(Voice):
             RawInputStream = Stream
             RawOutputStream = mock.Mock(side_effect=NoSound("no speaker"))
 
-        before = threading.active_count()
+        before = set(threading.enumerate())
         with self.assertRaises(NoSound):
             ENGINE({}, mock.Mock, sd=Sound, notify=lambda _text: None)
         self.assertEqual([stream.open for stream in opened], [False])
-        self.assertEqual(threading.active_count(), before)
+        self.assertEqual(set(threading.enumerate()) - before, set())
 
 
 @unittest.skipIf(os.name == "nt", "passwords cannot be typed through a pipe on Windows")
@@ -334,6 +502,9 @@ wire.main()
         ann.wait("/acceptcall callbob", since=mark)
         ann.cmd("/acceptcall callbob", "voice call connected with callbob")
         bob.wait("voice call connected with callann")
+        mark = bob.mark()
+        ann.cmd("/exit", "voice call with callbob ended")
+        bob.wait("voice call with callann ended: the room closed", 60, since=mark)
 
 
 if __name__ == "__main__":

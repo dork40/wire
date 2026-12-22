@@ -123,6 +123,8 @@ def _keyboard():
 APP = "wire"
 PORT = 46565
 DEFAULT_DIRECTORY_HOST = "wirecmd.ddns.net"
+CALL_WAIT = 90  # seconds a caller waits for an answer, as in wire-rs
+CALL_ANSWER = 85  # a little less, so an answer in the last moment is not on its way too long
 DEFAULT_DIRECTORY_PORT = 47666
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 RELEASE_MANIFEST_URL = "https://api.github.com/repos/dork40/wire/contents/release-manifest.json?ref=main"
@@ -1322,6 +1324,7 @@ class Peer:
     nonce_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     sign_public: bytes = b""
     forward_secret: bool = False  # True when the session key used per-connection ephemeral keys
+    gone: bool = False  # the connection ended, so no call may start on it
     caps: frozenset = frozenset()  # transport features from the peer's hello (see PEER_CAPS)
     _aead_cache: tuple = field(default=(b"", None), repr=False)
 
@@ -1470,6 +1473,18 @@ def ptt_hint(name: object) -> str:
     return f"hold {ptt_key_label(usable_ptt_key(name))} to talk" + (f" ({missing})" if missing else "")
 
 
+def ptt_reads_x() -> bool:
+    """Whether pynput gets its keys from an X server (Linux, also XWayland)."""
+    return getattr(getattr(_keyboard(), "Listener", None), "__module__", "") == "pynput.keyboard._xorg"
+
+
+def ptt_wayland_note() -> str:
+    if not (os.environ.get("WAYLAND_DISPLAY") and ptt_reads_x()):
+        return ""
+    return ("on Wayland, Wire only sees this key while an X11 (XWayland) window has the focus. In other windows, "
+            "often this terminal too, it does nothing. /voice ptt off sends whenever you speak instead")
+
+
 def ptt_listener(press: Callable, release: Callable):
     """A pynput listener that also tells which physical key an event is about.
 
@@ -1536,6 +1551,9 @@ class VoiceHub:
         self.ptt_name = settings.get("voice_ptt_key", "f12")
         self.ptt_key = parse_ptt_key(usable_ptt_key(self.ptt_name))
         self.ptt_held: Optional[int] = None  # number of the physical key that turned the microphone on
+        self.ptt_presses = 0
+        self.ptt_lost = False
+        self.ptt_lock = threading.Lock()
         try:
             self.listener = ptt_listener(self.press, self.release)
             self.listener.daemon = True
@@ -1545,6 +1563,8 @@ class VoiceHub:
             raise
         self.ticker_stop = threading.Event()
         threading.Thread(target=self.tick, daemon=True).start()
+        if ptt_reads_x():
+            threading.Thread(target=self.watch_ptt, name="wire-ptt-watch", daemon=True).start()
         self.calls: dict[str, "VoiceCall"] = {}
 
     def wanted_processing(self) -> tuple:
@@ -1570,15 +1590,54 @@ class VoiceHub:
                 self.engine.apply_settings()
 
     def press(self, key, number: Optional[int] = None, plain=None) -> None:
-        if self.ptt_key in (key, plain):
-            self.ptt_held = number
-            self.engine.talking.set()
+        with self.ptt_lock:
+            if self.ptt_key in (key, plain) and not self.ptt_lost:
+                self.ptt_held = number
+                self.ptt_presses += 1
+                self.engine.talking.set()
 
     def release(self, key, number: Optional[int] = None, plain=None) -> None:
         # The same physical key counts whatever it is called by now.
-        if self.ptt_key in (key, plain) or (number is not None and number == self.ptt_held):
-            self.ptt_held = None
-            self.engine.talking.clear()
+        with self.ptt_lock:
+            if self.ptt_key in (key, plain) or (number is not None and number == self.ptt_held):
+                self.ptt_held = None
+                self.engine.talking.clear()
+
+    def watch_ptt(self) -> None:
+        """Ask the X server whether the push-to-talk key is still down.
+
+        The server holds back key events for pynput until it has something to
+        send to any program, so letting go can go unnoticed when the window with
+        the focus does not care about it. Asking also makes the server send
+        them. If the server is gone, nobody will ever tell us about the key.
+        """
+        from Xlib.display import Display
+        display = None
+        try:
+            display = Display()
+            while not self.ticker_stop.wait(0.05):
+                if self.settings.get("voice_mode") == "open":
+                    continue
+                presses, held = self.ptt_presses, self.ptt_held
+                keys = display.query_keymap()
+                if held is None or keys[held >> 3] & 1 << (held & 7):
+                    continue
+                with self.ptt_lock:
+                    if presses == self.ptt_presses and held == self.ptt_held:
+                        self.ptt_held = None
+                        self.engine.talking.clear()
+        except Exception:
+            with self.ptt_lock:
+                self.ptt_lost, self.ptt_held = True, None
+                self.engine.talking.clear()
+            if not self.ticker_stop.is_set():
+                say("push-to-talk stopped working: the connection to the X server is gone. It is back with your next call; "
+                    "/voice ptt off sends whenever you speak instead")
+        finally:
+            try:
+                display.close()
+            except Exception:
+                pass
 
     def tick(self) -> None:
         """Every 2 s: RTT ping + receive report to each peer, then adapt bitrate/FEC."""
@@ -1634,6 +1693,7 @@ class Wire:
     sync_soon = ""  # account with a settings change that sync_timer will send
     preferences_soon = ""  # the same for sync_preferences
     sync_timer: Optional[threading.Timer] = None
+    call_lock = threading.RLock()  # a call starts or ends
 
     def __init__(self) -> None:
         self.name: Optional[str] = None
@@ -1664,8 +1724,8 @@ class Wire:
         self.calls: dict[str, VoiceCall] = {}
         self.voice_hub: Optional[VoiceHub] = None
         self.opus_peers: set[str] = set()
-        self.call_requests: set[str] = set()
-        self.calls_asked: set[str] = set()  # whom we called; nobody else can turn on our microphone by "accepting"
+        self.call_requests: dict[str, float] = {}  # who called us, and when
+        self.calls_asked: dict[str, float] = {}  # whom we called, and when; nobody else can turn on our microphone by "accepting"
         self.calls_missed: set[str] = set()  # requests we could not answer and the caller no longer waits for
         self.voice_mesh_allowed: set[str] = set()
         self.voice_mesh_hinted: set[str] = set()
@@ -2128,6 +2188,9 @@ class Wire:
                     peer = self.peers.pop(username.lower(), None)
                     if peer and self.room == username.lower():
                         self.room = None
+                    for blocked in (peer, self.links.pop(username.lower(), None)):
+                        if blocked:
+                            self.drop_connection(blocked)
             else:
                 contacts[list_name] = [item for item in target if item.lower() != username.lower()]
             self.save_contacts(contacts)
@@ -2448,7 +2511,8 @@ class Wire:
                 "Windows notifications appear only while Wire is not the active window.",
                 "Suppresses Wire notifications and tells the directory you are unavailable.",
                 "When off, the directory rejects new group invitations for you.",
-                f"Always on sends audio continuously; push-to-talk sends while you hold {ptt_label}. /voice ptt <key> changes the key.",
+                f"Always on sends audio continuously; push-to-talk sends while you hold {ptt_label}. /voice ptt <key> changes the key."
+                + (" On Wayland the key only works while an X11 window has the focus." if ptt_wayland_note() else ""),
                 "Applies to your next and current voice calls.",
                 "Higher noise removal can use more CPU.",
                 "Keeps voice volume steady.",
@@ -2592,6 +2656,8 @@ class Wire:
         self.sync_settings()
         self.apply_voice_settings()
         say("voice is always on" if value == "open" else f"voice is push-to-talk: {ptt_hint(self.settings.get('voice_ptt_key'))}")
+        if value == "ptt" and ptt_wayland_note():
+            say(ptt_wayland_note())
 
     def set_voice_effects(self, value: str) -> None:
         if value not in ("on", "off"):
@@ -3628,14 +3694,19 @@ class Wire:
             raise ValueError(f"microphone or speaker not available ({exc})") from exc
 
     def start_call(self, peer: Peer, opus: bool = False) -> None:
-        if peer.name.lower() in self.calls:
-            return
-        if self.voice_hub is None:
-            self.voice_hub = self.open_voice()
-        self.calls[peer.name.lower()] = VoiceCall(peer, self.voice_hub, opus)
+        with self.call_lock:
+            if peer.name.lower() in self.calls:
+                return
+            if getattr(peer, "gone", False):
+                raise ValueError("the room is closed")
+            if self.voice_hub is None:
+                self.voice_hub = self.open_voice()
+            self.calls[peer.name.lower()] = VoiceCall(peer, self.voice_hub, opus)
         activation = "always on" if self.settings.get("voice_mode") == "open" else ptt_hint(self.settings.get("voice_ptt_key"))
         codec = "opus" if opus and wire_voice.libopus() else "pcm (their Wire is older)"
         say(f"voice call connected with {peer.name} ({codec}); {activation}, /hangup to end, /voice stats")
+        if self.settings.get("voice_mode") != "open" and ptt_wayland_note():
+            say(ptt_wayland_note())
         self.broadcast_voice_roster()
 
     def broadcast_voice_roster(self) -> None:
@@ -3668,7 +3739,7 @@ class Wire:
                     say(f"{name} is in this call; open a room with them (/open {name}) to hear each other")
                 continue
             if me < key:  # one side dials, so the two offers never cross
-                self.calls_asked.add(key)
+                self.calls_asked[key] = time.monotonic()
                 other.send_voice_frame({"kind": "offer", "codecs": ["opus"], "mesh": True})
 
     def show_call_stats(self) -> None:
@@ -3679,19 +3750,28 @@ class Wire:
             say(line)
 
     def request_call(self, peer: Peer) -> None:
-        self.calls_asked.add(peer.name.lower())
+        key, asked = peer.name.lower(), time.monotonic()
+        self.calls_asked[key] = asked
         peer.send_voice_frame({"kind": "offer", "codecs": ["opus"]})
         say(f"calling {peer.name}; waiting for them to accept")
+
+        def give_up() -> None:
+            if self.calls_asked.get(key) == asked:
+                self.calls_asked.pop(key, None)
+                say(f"\n{peer.name} did not answer")
+        timer = threading.Timer(CALL_WAIT, give_up)
+        timer.daemon = True
+        timer.start()
 
     def accept_call(self, peer: Peer) -> None:
         key = peer.name.lower()
         if key not in self.call_requests:
             raise ValueError("no voice call request from that person")
-        if key in self.calls_missed:
-            # They were told it did not work and stopped waiting, so ask them.
+        if key in self.calls_missed or time.monotonic() - self.call_requests[key] > CALL_ANSWER:
+            # They stopped waiting (told it did not work, or it took too long), so ask them.
             if self.voice_hub is None:
                 self.open_voice().close()  # does it work by now?
-            self.call_requests.discard(key)
+            self.call_requests.pop(key, None)
             self.request_call(peer)
             return
         try:
@@ -3700,30 +3780,68 @@ class Wire:
             self.calls_missed.add(key)
             peer.send_voice_frame({"kind": "end"})
             raise ValueError(f"the call did not start: {exc}. Once that is fixed, /acceptcall {peer.name} calls them back") from exc
-        self.call_requests.discard(key)
+        self.call_requests.pop(key, None)
         peer.send_voice_frame({"kind": "accept", "codecs": ["opus"]})
 
-    def end_call(self, peer: Peer, tell_peer: bool = True) -> None:
-        self.calls_asked.discard(peer.name.lower())
-        call = self.calls.pop(peer.name.lower(), None)
-        if call:
-            call.close()
-        if self.voice_hub and not self.calls:
-            self.voice_hub.close()
-            self.voice_hub = None
-            self.calls_asked -= self.voice_mesh_allowed
-            self.voice_mesh_allowed.clear()
-            self.voice_mesh_hinted.clear()
+    def end_call(self, peer: Peer, tell_peer: bool = True, why: str = "") -> None:
+        with self.call_lock:
+            self.calls_asked.pop(peer.name.lower(), None)
+            call = self.calls.pop(peer.name.lower(), None)
+            if call:
+                call.close()
+            if self.voice_hub and not self.calls:
+                self.voice_hub.close()
+                self.voice_hub = None
+                for key in self.voice_mesh_allowed:
+                    self.calls_asked.pop(key, None)
+                self.voice_mesh_allowed.clear()
+                self.voice_mesh_hinted.clear()
         if tell_peer:
             peer.send_voice_frame({"kind": "end"})
-        say(f"voice call with {peer.name} ended")
+        say(f"voice call with {peer.name} ended{why}")
+
+    def drop_call(self, peer: Peer) -> None:
+        """This connection is over, and with it a call or call request on it."""
+        key = peer.name.lower()
+        with self.call_lock:
+            peer.gone = True
+            if not any(table.get(key) not in (None, peer) for table in (self.peers, self.links)):
+                self.calls_asked.pop(key, None)
+                self.call_requests.pop(key, None)
+                self.calls_missed.discard(key)
+            call = self.calls.get(key)
+            if call and call.peer is peer:
+                self.end_call(peer, tell_peer=False, why=": the room closed")
+
+    def drop_connection(self, peer: Peer) -> None:
+        if peer.sock:
+            try:
+                peer.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            peer.sock.close()
+        self.drop_call(peer)
+
+    def hang_up(self) -> None:
+        """End the call in this room, or without one every call: no microphone without a way to turn it off."""
+        peer = self.peers.get(self.room or "")
+        if self.calls and (not peer or not {*self.calls, *self.calls_asked} & {peer.name.lower()}):
+            for call in list(self.calls.values()):
+                try:
+                    self.end_call(call.peer)
+                except OSError:
+                    pass  # the call is over here, they are just not told
+            return
+        if not peer:
+            raise ValueError("no active room")
+        self.end_call(peer)
 
     def handle_voice(self, peer: Peer, packet: dict) -> None:
         frame = json.loads(peer.aead.decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-voice").decode("utf-8"))
         kind = frame.get("kind")
         opus = isinstance(frame.get("codecs"), list) and "opus" in frame["codecs"]
         if kind == "offer":
-            self.call_requests.add(peer.name.lower())
+            self.call_requests[peer.name.lower()] = time.monotonic()
             self.calls_missed.discard(peer.name.lower())
             if opus:
                 self.opus_peers.add(peer.name.lower())
@@ -3733,8 +3851,8 @@ class Wire:
                 return
             say(f"\n{peer.name} wants a voice call. Type /acceptcall {peer.name} or /declinecall {peer.name}")
         elif kind == "accept":
-            if peer.name.lower() in self.calls_asked:
-                self.calls_asked.discard(peer.name.lower())
+            asked = self.calls_asked.pop(peer.name.lower(), None)
+            if asked is not None and time.monotonic() - asked <= CALL_WAIT:
                 try:
                     self.start_call(peer, opus=opus)
                 except ValueError as exc:
@@ -3743,9 +3861,8 @@ class Wire:
             elif peer.name.lower() not in self.calls:
                 peer.send_voice_frame({"kind": "end"})  # not asked, or not any more
         elif kind == "end":
-            asked = peer.name.lower() in self.calls_asked
-            self.calls_asked.discard(peer.name.lower())
-            self.call_requests.discard(peer.name.lower())
+            asked = self.calls_asked.pop(peer.name.lower(), None) is not None
+            self.call_requests.pop(peer.name.lower(), None)
             if peer.name.lower() in self.calls:
                 self.end_call(peer, tell_peer=False)
             elif asked:
@@ -3819,9 +3936,9 @@ class Wire:
 
     def attach(self, peer: Peer) -> None:
         old = self.peers.get(peer.name.lower())
-        if old and old.sock:
-            old.sock.close()
         self.peers[peer.name.lower()] = peer
+        if old and old is not peer:
+            self.drop_connection(old)
         if self.room is None:
             self.room = peer.name.lower()
         say(f"connected: {peer.name}  fingerprint: {fingerprint(peer.public_key)}")
@@ -4022,6 +4139,7 @@ class Wire:
             except OSError:
                 pass
             self.pause_peer_files(peer)
+            self.drop_call(peer)
             if not self.closing.is_set() and (was_room or not link):
                 say(f"\n{peer.name} disconnected")
 
@@ -4740,12 +4858,8 @@ class Wire:
             return
         self.room = None
         peer = self.peers.pop(room_name, None)
-        if peer and peer.sock:
-            try:
-                peer.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            peer.sock.close()
+        if peer:
+            self.drop_connection(peer)
         say("chat closed")
 
 
@@ -4930,6 +5044,7 @@ monitor through PipeWire or PulseAudio. Wayland needs wf-recorder.""",
   /voice ptt off                 always on: sends only while you speak
   /voice devices                 list microphones and speakers
   /voice input 3 | output 5      choose devices (unplugged headset falls back)
+On Wayland the push-to-talk key only works while an X11 window has the focus.
 Echo cancellation, noise removal and auto volume are in /settings.""",
     "history": """/history <name> [ids]
 
@@ -5308,14 +5423,11 @@ def run_client() -> None:
                     peer = app.peers.get(argument.lower())
                     if not peer:
                         raise ValueError("that person is not in a room")
-                    app.call_requests.discard(peer.name.lower())
+                    app.call_requests.pop(peer.name.lower(), None)
                     peer.send_voice_frame({"kind": "end"})
                     print("voice call declined")
                 elif command == "hangup":
-                    room_peer = app.peers.get(app.room or "")
-                    if not room_peer:
-                        raise ValueError("no active room")
-                    app.end_call(room_peer)
+                    app.hang_up()
                 elif command == "server":
                     pieces = argument.split()
                     if pieces == ["stats"]:
