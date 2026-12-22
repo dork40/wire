@@ -5,10 +5,19 @@ pub mod share;
 pub mod viewer;
 pub mod window;
 
+use std::fs::File;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use wayland_client::EventQueue;
+
+/// Memory that can be shared with the compositor.
+fn memory_file(name: &str, size: usize) -> gpu::Result<File> {
+    let file = rustix::fs::memfd_create(name, rustix::fs::MemfdFlags::CLOEXEC).map_err(|error| error.to_string())?;
+    let file = File::from(file);
+    file.set_len(size as u64).map_err(|error| error.to_string())?;
+    Ok(file)
+}
 
 /// Handles Wayland events until `done` says so. Returns false when the time is up first.
 fn wait_for_events<S: 'static>(

@@ -1,8 +1,20 @@
 //! Screen, window and camera sharing: capture, encode, send, receive, show.
+pub mod clock;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod playout;
+pub mod quality;
 pub mod rate;
+pub mod session;
+pub mod software;
 pub mod stamp;
+pub mod synthetic;
 pub mod transport;
 pub mod video;
+
+/// Something for finding problems, not for users. Goes to stderr when WIRE_DEBUG is set.
+fn note(text: &str) {
+    if std::env::var_os("WIRE_DEBUG").is_some() {
+        eprintln!("wire: {text}");
+    }
+}

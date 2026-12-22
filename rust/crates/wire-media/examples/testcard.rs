@@ -54,12 +54,12 @@ fn main() -> Result<()> {
         file.write_all_at(bytes, 0).map_err(|e| e.to_string())?;
         Ok::<_, String>(file)
     };
-    let scenery = window.import_file(&file(&scenery())?, (WIDTH as i32, HEIGHT as i32 * 3), 1).remove(0);
+    let scenery = window.import_file(&file(&scenery())?, (WIDTH as i32, HEIGHT as i32 * 3), 1, 0).remove(0);
     const STAMPS: usize = 8;
     let stamp_bytes = STAMP_STRIDE * stamp::ROWS;
     let stamp_file = file(&vec![0; stamp_bytes * STAMPS])?;
     let stamp_size = (stamp::WIDTH as i32, stamp::ROWS as i32);
-    let stamps = window.import_file(&stamp_file, stamp_size, STAMPS);
+    let stamps = window.import_file(&stamp_file, stamp_size, STAMPS, 0);
     let overlay = window.overlay(stamp_size, 1536.0 / WIDTH as f64);
     let mut due = now_us();
     let mut count = 0;

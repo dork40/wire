@@ -1,5 +1,6 @@
 //! Carries a share to one viewer: a WebRTC connection of its own with one H.264 track. str0m packs, paces,
 //! repeats and measures; this file decides when to ask for a keyframe and which bitrate to use.
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use str0m::bwe::{Bitrate, BweKind};
@@ -8,7 +9,7 @@ use str0m::format::{Codec, PayloadParams};
 use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc, RtcError};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::{sleep_until, timeout};
 use wire_p2p::network::{Datagram, IceServers, Network};
 
@@ -50,6 +51,8 @@ pub struct Outgoing {
 /// The watching side. `None` from `pictures` means the share is over.
 pub struct Incoming {
     pub pictures: mpsc::Receiver<Encoded>,
+    /// The decoder could not use what it got: skip to a new keyframe.
+    pub damaged: Arc<Notify>,
     pub stats: mpsc::UnboundedReceiver<Stats>,
 }
 
@@ -135,8 +138,9 @@ pub async fn answer(offer: &str, servers: &IceServers) -> Result<(Incoming, Stri
     // Enough for a hiccup of the decoder. When it falls further behind, pictures are dropped.
     let (to_decoder, pictures) = mpsc::channel(8);
     let (stats_out, stats) = mpsc::unbounded_channel();
-    tokio::spawn(Driver::new(rtc, network).receive(to_decoder, stats_out, repeats_apart));
-    Ok((Incoming { pictures, stats }, answer.to_sdp_string()))
+    let damaged = Arc::new(Notify::new());
+    tokio::spawn(Driver::new(rtc, network).receive(to_decoder, stats_out, damaged.clone(), repeats_apart));
+    Ok((Incoming { pictures, damaged, stats }, answer.to_sdp_string()))
 }
 
 /// Whether the sender repeats packets in a stream of their own.
@@ -269,6 +273,7 @@ impl Driver {
         mut self,
         pictures: mpsc::Sender<Encoded>,
         out: mpsc::UnboundedSender<Stats>,
+        damaged: Arc<Notify>,
         repeats_apart: bool,
     ) -> std::result::Result<(), RtcError> {
         self.tick()?;
@@ -340,6 +345,7 @@ impl Driver {
             }
             tokio::select! {
                 datagram = self.network.receive() => self.arrived(datagram)?,
+                () = damaged.notified() => waiting = true,
                 () = pictures.closed() => {
                     self.goodbye().await;
                     return Ok(());

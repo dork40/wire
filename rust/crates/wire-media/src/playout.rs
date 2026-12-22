@@ -30,6 +30,54 @@ impl Playout {
     }
 }
 
+/// Pictures waiting for their time.
+pub struct Queue<T> {
+    playout: Playout,
+    /// When to show it, its number, the picture.
+    waiting: VecDeque<(i64, u64, T)>,
+    /// Not before this time, whatever is due.
+    next_at: i64,
+    count: u64,
+}
+
+impl<T> Default for Queue<T> {
+    fn default() -> Queue<T> {
+        Queue { playout: Playout::default(), waiting: VecDeque::new(), next_at: 0, count: 0 }
+    }
+}
+
+impl<T> Queue<T> {
+    /// The number the next picture gets.
+    pub fn next_number(&self) -> u64 {
+        self.count
+    }
+
+    pub fn add(&mut self, taken: i64, now: i64, picture: T) {
+        self.waiting.push_back((self.playout.due(taken, now), self.count, picture));
+        self.count += 1;
+    }
+
+    /// The picture to show now. `refresh` is the time between two refreshes of the monitor: two pictures within
+    /// one would cost one of them. Waiting for the compositor to be ready is no use here: it reports that only
+    /// after the GPU has finished the last picture, and falls behind.
+    pub fn take(&mut self, now: i64, refresh: i64) -> Option<(u64, T)> {
+        // Of several that are due only the newest would be seen.
+        while self.waiting.get(1).is_some_and(|(due, ..)| *due <= now) {
+            self.waiting.pop_front();
+        }
+        if self.next_at.max(self.waiting.front()?.0) > now {
+            return None;
+        }
+        self.next_at = now + refresh;
+        self.waiting.pop_front().map(|(_, number, picture)| (number, picture))
+    }
+
+    /// Microseconds until `take` has something.
+    pub fn due(&self, now: i64) -> Option<i64> {
+        Some((self.waiting.front()?.0.max(self.next_at) - now).max(0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,6 +109,18 @@ mod tests {
         }
         let gaps = shown[150..].windows(2).map(|pair| pair[1] - pair[0]);
         assert!(gaps.clone().all(|gap| gap == FRAME), "{:?}", gaps.collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn of_several_due_pictures_the_newest_is_shown_and_not_two_per_refresh() {
+        let mut queue = Queue::default();
+        assert_eq!((queue.take(0, 10), queue.due(0)), (None, None));
+        queue.add(1000, 2000, "a");
+        queue.add(1100, 2100, "b");
+        assert_eq!(queue.take(2100, 6000), Some((1, "b")));
+        queue.add(1200, 2200, "c");
+        assert_eq!((queue.take(2200, 6000), queue.due(2200)), (None, Some(5900)));
+        assert_eq!(queue.take(8100, 6000), Some((2, "c")));
     }
 
     #[test]

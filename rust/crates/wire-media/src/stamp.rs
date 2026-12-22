@@ -15,7 +15,7 @@ fn word(value: u32) -> u64 {
     SYNC << 40 | u64::from(value) << 8 | u64::from(check)
 }
 
-/// Draws into 4-byte pixels, WIDTH or more per row.
+/// Draws into 4-byte pixels, 1920 per row.
 pub fn draw(pixels: &mut [u8], stride: usize, value: u32) {
     let word = word(value);
     for row in pixels.chunks_mut(stride).take(SQUARE) {

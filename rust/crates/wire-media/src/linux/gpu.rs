@@ -11,6 +11,7 @@ use std::ptr;
 
 use ffmpeg_sys_next as ff;
 
+pub use crate::clock::now_us;
 pub use crate::video::{Encoded, Result, Settings};
 
 /// Pictures carry no useful time; the transport has its own clock.
@@ -640,14 +641,6 @@ impl Drop for Camera {
             ff::avformat_close_input(&mut self.input);
         }
     }
-}
-
-/// CLOCK_MONOTONIC in microseconds, the clock of the compositor and the camera driver.
-pub fn now_us() -> i64 {
-    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: `time` is a valid timespec.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
-    time.tv_sec * 1_000_000 + time.tv_nsec / 1000
 }
 
 /// CPU time used by this process so far, in microseconds.

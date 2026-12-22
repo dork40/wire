@@ -56,6 +56,10 @@ debug = "line-tables-only"
 opt-level = 2
 debug = false
 
+# Colour conversion on the CPU.
+[profile.dev.package.wire-media]
+opt-level = 2
+
 # Lost packets are given up too early for video; see vendor/str0m/WIRE.md.
 [patch.crates-io]
 str0m = { path = "vendor/str0m" }

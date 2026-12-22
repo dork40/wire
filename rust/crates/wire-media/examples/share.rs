@@ -12,10 +12,10 @@ use std::time::Duration;
 
 use wire_media::linux::gpu::{cpu_us, now_us};
 use wire_media::linux::share::{ScreenSource, What};
-use wire_media::linux::viewer::GpuViewer;
+use wire_media::linux::viewer::{GpuViewer, SoftViewer};
 use wire_media::stamp;
 use wire_media::transport::{self, Request};
-use wire_media::video::{Result, Source, Viewer};
+use wire_media::video::{Result, Settings, Source, Viewer};
 use wire_p2p::network::IceServers;
 
 fn read(path: PathBuf) -> String {
@@ -44,7 +44,7 @@ fn main() -> Result<()> {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     match words[..] {
         ["send", kind, name, fps, mbit, seconds, folder] => {
-            let what = if kind == "window" { What::Window(name) } else { What::Monitor(name) };
+            let what = if kind == "window" { What::Window(name.into()) } else { What::Monitor(name.into()) };
             let numbers = [fps, mbit, seconds].map(|word| word.parse().expect("a number"));
             send(&runtime, &what, numbers, Path::new(folder))
         }
@@ -53,18 +53,17 @@ fn main() -> Result<()> {
     }
 }
 
-fn send(
-    runtime: &tokio::runtime::Runtime,
-    what: &What<'_>,
-    [fps, mbit, seconds]: [u32; 3],
-    folder: &Path,
-) -> Result<()> {
+fn send(runtime: &tokio::runtime::Runtime, what: &What, [fps, mbit, seconds]: [u32; 3], folder: &Path) -> Result<()> {
     let bitrate = mbit * 1_000_000;
     let (pending, offer) = runtime.block_on(transport::offer(&IceServers::default(), bitrate))?;
     write(folder.join("offer"), &offer);
     let answer = read(folder.join("answer"));
     let mut link = runtime.block_on(async { pending.accept(&answer) })?;
-    let mut source = ScreenSource::open(what, (1920, 1200), fps, bitrate, link.high_profile)?;
+    let mut source = ScreenSource::open(
+        what,
+        Settings { width: 1920, height: 1200, fps, bitrate, high_profile: link.high_profile },
+        std::env::var_os("WIRE_SOFTWARE_VIDEO").is_some(),
+    )?;
     if link.requests.blocking_recv() != Some(Request::Connected) {
         return Err("no connection".into());
     }
@@ -75,7 +74,7 @@ fn send(
             match request {
                 Request::Bitrate(bitrate) => {
                     steps.push(f64::from(bitrate) / 1e6);
-                    source.set_bitrate(bitrate)?;
+                    source.change(Settings { bitrate, ..source.settings() })?;
                 }
                 Request::Keyframe | Request::Connected => source.want_keyframe(),
             }
@@ -117,19 +116,34 @@ fn percentile(sorted: &[f64], share: usize) -> f64 {
 
 fn view(runtime: &tokio::runtime::Runtime, folder: &Path) -> Result<()> {
     let offer = read(folder.join("offer"));
-    let mut viewer = GpuViewer::open(&std::env::var("WIRE_VIEW_TITLE").unwrap_or("wire-rs share".into()))?;
+    let title = std::env::var("WIRE_VIEW_TITLE").unwrap_or("wire-rs share".into());
     let stamps = Rc::new(RefCell::new(HashMap::new()));
-    if std::env::var_os("WIRE_VIEW_PLAIN").is_none() {
-        let stamps = stamps.clone();
-        // Costs CPU: the picture is copied out of the GPU to read the stamp.
-        viewer.inspect(Box::new(move |frame, number| {
-            if let Ok((brightness, stride)) = frame.brightness(stamp::ROWS)
-                && let Some(value) = stamp::read(&brightness, stride, frame.size().0 as usize)
-            {
-                stamps.borrow_mut().insert(number, value);
+    let plain = std::env::var_os("WIRE_VIEW_PLAIN").is_some();
+    let seen = stamps.clone();
+    let mut viewer: Box<dyn Viewer> = if std::env::var_os("WIRE_SOFTWARE_VIDEO").is_some() {
+        let mut viewer = SoftViewer::open(&title)?;
+        viewer.inspect(Box::new(move |picture, number| {
+            let rows = picture.data.iter().take(picture.width * 4 * stamp::ROWS);
+            let green: Vec<u8> = rows.skip(1).step_by(4).copied().collect();
+            if let Some(value) = stamp::read(&green, picture.width, picture.width) {
+                seen.borrow_mut().insert(number, value);
             }
         }));
-    }
+        Box::new(viewer)
+    } else {
+        let mut viewer = GpuViewer::open(&title)?;
+        if !plain {
+            // Costs CPU: the picture is copied out of the GPU to read the stamp.
+            viewer.inspect(Box::new(move |frame, number| {
+                if let Ok((brightness, stride)) = frame.brightness(stamp::ROWS)
+                    && let Some(value) = stamp::read(&brightness, stride, frame.size().0 as usize)
+                {
+                    seen.borrow_mut().insert(number, value);
+                }
+            }));
+        }
+        Box::new(viewer)
+    };
     let (mut link, answer) = runtime.block_on(transport::answer(&offer, &IceServers::default()))?;
     write(folder.join("answer"), &answer);
     let mut shown = Vec::new();

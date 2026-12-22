@@ -98,8 +98,8 @@ impl Report {
 fn capture(kind: &str, name: &str, fps: u32, seconds: u32, stamps: bool) -> Result<()> {
     let mut screen = Screen::connect()?;
     let wanted = if kind == "monitor" { screen.select_monitor(name)? } else { screen.select_window(name)? };
-    let Wanted { width, height, device, mut modifiers } = wanted;
-    let node = render_node(device)?;
+    let Wanted { width, height, device, mut modifiers, .. } = wanted;
+    let node = render_node(device.ok_or("no GPU images")?)?;
     let gpu = Gpu::open(&node)?;
     let images = gpu.images(width, height, &mut modifiers, 3)?;
     let modifier = images.planes(0)[0].modifier;
@@ -107,7 +107,7 @@ fn capture(kind: &str, name: &str, fps: u32, seconds: u32, stamps: bool) -> Resu
     // H.264 needs even sizes; window sizes can be odd.
     let settings = Settings { width: width & !1, height: height & !1, fps, bitrate: BITRATE, high_profile: true };
     let mut encoder = Encoder::for_images(&images, &settings)?;
-    screen.use_images(&images);
+    screen.use_images(&images)?;
 
     let interval = 1_000_000 / i64::from(fps);
     let (started, cpu) = (now_us(), cpu_us());

@@ -36,6 +36,7 @@ use wayland_protocols::xdg::shell::client::{
 use super::gpu::{Plane, Result};
 use super::screen::XRGB8888;
 use super::wait_for_events;
+use crate::video::Shown;
 
 pub struct Overlay {
     surface: WlSurface,
@@ -49,15 +50,6 @@ impl Overlay {
         self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
         self.surface.commit();
     }
-}
-
-/// A picture reached the screen.
-#[derive(Clone, Copy, Debug)]
-pub struct Shown {
-    /// The number given to `show`.
-    pub picture: u64,
-    /// CLOCK_MONOTONIC microseconds.
-    pub at: i64,
 }
 
 #[derive(Default)]
@@ -85,7 +77,7 @@ pub struct Window {
     toplevel: XdgToplevel,
     viewport: WpViewport,
     presentation: WpPresentation,
-    dmabuf: ZwpLinuxDmabufV1,
+    dmabuf: Option<ZwpLinuxDmabufV1>,
     shm: WlShm,
     _shell: (XdgWmBase, XdgSurface),
 }
@@ -109,11 +101,14 @@ impl Window {
         toplevel.set_app_id(app.into());
         surface.commit();
         let mut state = State { size: Some(size), ready: true, ..State::default() };
-        let dmabuf: ZwpLinuxDmabufV1 = globals.bind(&handle, 4..=5, ()).map_err(text)?;
-        let feedback = dmabuf.get_default_feedback(&handle, ());
-        let ready = |state: &State| state.configured && state.gpu.is_some();
+        // Missing when the compositor draws without a GPU.
+        let dmabuf: Option<ZwpLinuxDmabufV1> = globals.bind(&handle, 4..=5, ()).ok();
+        let feedback = dmabuf.as_ref().map(|dmabuf| dmabuf.get_default_feedback(&handle, ()));
+        let ready = |state: &State| state.configured && (state.gpu.is_some() || feedback.is_none());
         let ready = wait_for_events(&mut queue, &mut state, Duration::from_secs(5), ready)?;
-        feedback.destroy();
+        if let Some(feedback) = &feedback {
+            feedback.destroy();
+        }
         if !ready {
             return Err("the desktop did not open the window".into());
         }
@@ -143,29 +138,32 @@ impl Window {
     }
 
     /// Makes a GPU image showable. `slot` comes back from `released`.
-    pub fn import(&self, planes: &[Plane<'_>], size: (u32, u32), slot: usize) -> WlBuffer {
+    pub fn import(&self, planes: &[Plane<'_>], size: (u32, u32), slot: usize) -> Result<WlBuffer> {
         let handle = self.queue.handle();
-        let params = self.dmabuf.create_params(&handle, ());
+        let dmabuf = self.dmabuf.as_ref().ok_or("the desktop takes no GPU images")?;
+        let params = dmabuf.create_params(&handle, ());
         for (number, plane) in planes.iter().enumerate() {
             let (high, low) = ((plane.modifier >> 32) as u32, plane.modifier as u32);
             params.add(plane.fd, number as u32, plane.offset, plane.stride, high, low);
         }
         let buffer = params.create_immed(size.0 as i32, size.1 as i32, XRGB8888, Flags::empty(), &handle, slot);
         params.destroy();
-        buffer
+        Ok(buffer)
     }
 
-    /// Images in ordinary memory, one after the other in `file`.
-    pub fn import_file(&self, file: &File, size: (i32, i32), count: usize) -> Vec<WlBuffer> {
+    /// Images in ordinary memory, one after the other in `file`. The first one gets the number `first`.
+    pub fn import_file(&self, file: &File, size: (i32, i32), count: usize, first: usize) -> Vec<WlBuffer> {
         let handle = self.queue.handle();
         let bytes = size.0 * size.1 * 4;
         let pool = self.shm.create_pool(file.as_fd(), bytes * count as i32, &handle, ());
-        (0..count)
+        let buffers = (0..count)
             .map(|slot| {
                 let format = wl_shm::Format::Xrgb8888;
-                pool.create_buffer(bytes * slot as i32, size.0, size.1, size.0 * 4, format, &handle, slot)
+                pool.create_buffer(bytes * slot as i32, size.0, size.1, size.0 * 4, format, &handle, first + slot)
             })
-            .collect()
+            .collect();
+        pool.destroy();
+        buffers
     }
 
     /// A small second picture on top of the main one, `size` buffer pixels, at the top left. `scale` turns

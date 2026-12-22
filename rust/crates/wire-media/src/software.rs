@@ -1,0 +1,267 @@
+//! H.264 on the CPU, for computers without a usable video engine (DECISIONS.md, section 9). OpenH264 does the
+//! coding and looks at the CPU's abilities itself. The colour conversion here is plain Rust for any x86-64.
+use openh264::decoder::Decoder;
+use openh264::encoder::{
+    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, Profile, RateControlMode, UsageType, VuiConfig,
+};
+use openh264::formats::{YUVSlices, YUVSource};
+use openh264::{OpenH264API, Timestamp};
+
+use crate::video::{Encoded, Result, Settings};
+
+fn text(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+/// A picture in ordinary memory, 4 bytes per pixel: blue, green, red, unused.
+#[derive(Clone, Copy)]
+pub struct Pixels<'a> {
+    pub data: &'a [u8],
+    pub stride: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+/// Brightness and two colour planes of half the size, BT.709 in the limited range.
+struct Planes {
+    width: usize,
+    height: usize,
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+    /// One row of the picture after scaling, and the row above it.
+    rows: [Vec<u8>; 2],
+    /// For every column: where to read, and how much of the pixel to the right to mix in (of 256).
+    columns: Vec<(u32, u32)>,
+}
+
+impl Planes {
+    fn new(width: usize, height: usize) -> Planes {
+        let colour = vec![0; width / 2 * (height / 2)];
+        Planes {
+            width,
+            height,
+            y: vec![0; width * height],
+            u: colour.clone(),
+            v: colour,
+            rows: [vec![0; width * 4], vec![0; width * 4]],
+            columns: Vec::new(),
+        }
+    }
+
+    fn fill(&mut self, from: Pixels<'_>) {
+        let scaled = (from.width, from.height) != (self.width, self.height);
+        if scaled && self.columns.is_empty() {
+            self.columns = (0..self.width).map(|x| position(x, self.width, from.width)).collect();
+        }
+        for (pair, lines) in self.y.chunks_exact_mut(self.width * 2).enumerate() {
+            let (first, second) = lines.split_at_mut(self.width);
+            for (row, line) in [first, second].into_iter().enumerate() {
+                let y = pair * 2 + row;
+                if scaled {
+                    scale_row(from, position(y, self.height, from.height), &self.columns, &mut self.rows[row]);
+                } else {
+                    self.rows[row].copy_from_slice(&from.data[y * from.stride..][..self.width * 4]);
+                }
+                brightness(&self.rows[row], line);
+            }
+            let half = self.width / 2;
+            let (u, v) = (&mut self.u[pair * half..][..half], &mut self.v[pair * half..][..half]);
+            colour(&self.rows[0], &self.rows[1], u, v);
+        }
+    }
+}
+
+/// The centre of pixel `to` of `size`, in a picture of size `from`.
+fn position(to: usize, size: usize, from: usize) -> (u32, u32) {
+    let centre = ((2 * to + 1) * from * 128 / size).saturating_sub(128);
+    let (pixel, part) = (centre / 256, centre % 256);
+    if pixel + 1 < from { (pixel as u32, part as u32) } else { (from as u32 - 2, 256) }
+}
+
+fn scale_row(from: Pixels<'_>, (y, down): (u32, u32), columns: &[(u32, u32)], to: &mut [u8]) {
+    let top = &from.data[y as usize * from.stride..][..from.width * 4];
+    let bottom = &from.data[(y as usize + 1) * from.stride..][..from.width * 4];
+    for (pixel, (x, right)) in to.as_chunks_mut::<4>().0.iter_mut().zip(columns) {
+        let at = *x as usize * 4;
+        let (above, below) = (&top[at..at + 8], &bottom[at..at + 8]);
+        for channel in 0..3 {
+            let mix = |row: &[u8]| u32::from(row[channel]) * (256 - right) + u32::from(row[channel + 4]) * right;
+            pixel[channel] = ((mix(above) * (256 - down) + mix(below) * down + 32768) >> 16) as u8;
+        }
+    }
+}
+
+fn brightness(row: &[u8], line: &mut [u8]) {
+    for (pixel, y) in row.as_chunks::<4>().0.iter().zip(line) {
+        let [b, g, r] = [u32::from(pixel[0]), u32::from(pixel[1]), u32::from(pixel[2])];
+        *y = ((16 * b + 157 * g + 47 * r + (16 << 8) + 128) >> 8) as u8;
+    }
+}
+
+fn colour(top: &[u8], bottom: &[u8], u: &mut [u8], v: &mut [u8]) {
+    let blocks = top.as_chunks::<8>().0.iter().zip(bottom.as_chunks::<8>().0);
+    for (((top, bottom), u), v) in blocks.zip(u).zip(v) {
+        let sum = |channel: usize| {
+            i32::from(top[channel])
+                + i32::from(top[channel + 4])
+                + i32::from(bottom[channel])
+                + i32::from(bottom[channel + 4])
+        };
+        let (b, g, r) = (sum(0), sum(1), sum(2));
+        *u = ((112 * b - 86 * g - 26 * r + (128 << 10) + 512) >> 10) as u8;
+        *v = ((-10 * b - 102 * g + 112 * r + (128 << 10) + 512) >> 10) as u8;
+    }
+}
+
+pub struct SoftEncoder {
+    encoder: Encoder,
+    planes: Planes,
+}
+
+impl SoftEncoder {
+    pub fn new(settings: &Settings) -> Result<SoftEncoder> {
+        let config = EncoderConfig::new()
+            .bitrate(BitRate::from_bps(settings.bitrate))
+            .max_frame_rate(FrameRate::from_hz(settings.fps as f32))
+            // The mode for screens takes up to twice as long and keeps the bitrate less well.
+            .usage_type(UsageType::CameraVideoRealTime)
+            // Knows how much time has really passed since the last picture, and leaves out fewer.
+            .rate_control_mode(RateControlMode::Timestamp)
+            .complexity(Complexity::Low)
+            .profile(Profile::Baseline)
+            // Without this it exceeds the bitrate several times over when everything changes.
+            .skip_frames(true)
+            .adaptive_quantization(false)
+            .background_detection(false)
+            .num_threads(1)
+            .vui(VuiConfig::bt709());
+        let encoder = Encoder::with_api_config(OpenH264API::from_source(), config).map_err(text)?;
+        Ok(SoftEncoder { encoder, planes: Planes::new(settings.width as usize & !1, settings.height as usize & !1) })
+    }
+
+    /// Scales, converts and encodes. The first picture is always a keyframe. `None` when the picture was left out
+    /// to keep the bitrate.
+    pub fn encode(&mut self, picture: Pixels<'_>, keyframe: bool, taken: i64) -> Result<Option<Encoded>> {
+        let enough = picture.width >= 2
+            && picture.height >= 2
+            && picture.stride >= picture.width * 4
+            && picture.data.len() >= picture.stride * picture.height;
+        if !enough {
+            return Err("the picture is incomplete".into());
+        }
+        self.planes.fill(picture);
+        if keyframe {
+            self.encoder.force_intra_frame();
+        }
+        let Planes { width, height, y, u, v, .. } = &self.planes;
+        let planes = YUVSlices::new((y, u, v), (*width, *height), (*width, width / 2, width / 2));
+        let coded =
+            self.encoder.encode_at(&planes, Timestamp::from_millis((taken / 1000).max(0) as u64)).map_err(text)?;
+        let keyframe = matches!(coded.frame_type(), FrameType::IDR);
+        let data = coded.to_vec();
+        Ok((!data.is_empty()).then_some(Encoded { data, keyframe, taken }))
+    }
+}
+
+pub struct SoftDecoder(Decoder);
+
+/// A decoded picture, 4 bytes per pixel without gaps.
+pub struct Decoded {
+    pub data: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
+}
+
+impl SoftDecoder {
+    pub fn new() -> Result<SoftDecoder> {
+        Ok(SoftDecoder(Decoder::new().map_err(text)?))
+    }
+
+    /// `None` when the decoder needs more data first. `reuse` is an old picture whose memory may be taken.
+    pub fn decode(&mut self, data: &[u8], reuse: Option<Decoded>) -> Result<Option<Decoded>> {
+        let Some(planes) = self.0.decode(data).map_err(text)? else { return Ok(None) };
+        let (width, height) = planes.dimensions();
+        let mut pixels = reuse.map(|old| old.data).unwrap_or_default();
+        pixels.resize(width * height * 4, 0);
+        let (stride, stride_u, stride_v) = planes.strides();
+        for (number, line) in pixels.chunks_exact_mut(width * 4).enumerate() {
+            let y = &planes.y()[number * stride..][..width];
+            let half = width.div_ceil(2);
+            let u = &planes.u()[number / 2 * stride_u..][..half];
+            let v = &planes.v()[number / 2 * stride_v..][..half];
+            to_pixels(y, u, v, line);
+        }
+        Ok(Some(Decoded { data: pixels, width, height }))
+    }
+}
+
+fn to_pixels(y: &[u8], u: &[u8], v: &[u8], line: &mut [u8]) {
+    let clamp = |value: i32| (value >> 8).clamp(0, 255) as u8;
+    for (((pair, y), u), v) in line.chunks_mut(8).zip(y.chunks(2)).zip(u).zip(v) {
+        let (u, v) = (i32::from(*u) - 128, i32::from(*v) - 128);
+        for (pixel, y) in pair.as_chunks_mut::<4>().0.iter_mut().zip(y) {
+            let y = (i32::from(*y) - 16) * 298 + 128;
+            pixel[0] = clamp(y + 541 * u);
+            pixel[1] = clamp(y - 55 * u - 136 * v);
+            pixel[2] = clamp(y + 459 * v);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stamp;
+
+    const SIZE: (usize, usize) = (1920, 1080);
+
+    fn picture(value: u32) -> Vec<u8> {
+        let colours = [[200, 40, 30, 0], [30, 200, 60, 0], [40, 60, 220, 0], [235, 235, 235, 0]];
+        let mut pixels: Vec<u8> = (0..SIZE.0 * SIZE.1).flat_map(|i| colours[i % SIZE.0 * 4 / SIZE.0]).collect();
+        stamp::draw(&mut pixels, SIZE.0 * 4, value);
+        pixels
+    }
+
+    fn pixels(data: &[u8]) -> Pixels<'_> {
+        Pixels { data, stride: SIZE.0 * 4, width: SIZE.0, height: SIZE.1 }
+    }
+
+    fn settings(width: u32, height: u32) -> Settings {
+        Settings { width, height, fps: 30, bitrate: 4_000_000, high_profile: false }
+    }
+
+    #[test]
+    fn pictures_survive_scaling_coding_and_colour_conversion() {
+        for (width, height) in [(1920, 1080), (1280, 720), (960, 540)] {
+            let mut encoder = SoftEncoder::new(&settings(width, height)).unwrap();
+            let mut decoder = SoftDecoder::new().unwrap();
+            for number in 0..5 {
+                let coded = encoder
+                    .encode(pixels(&picture(number)), number == 3, i64::from(number) * 33_333)
+                    .unwrap()
+                    .expect("nothing left out");
+                assert_eq!(coded.keyframe, number % 3 == 0, "keyframes only when asked for");
+                let decoded = decoder.decode(&coded.data, None).unwrap().expect("one picture in, one out");
+                assert_eq!((decoded.width, decoded.height), (width as usize, height as usize));
+                let green: Vec<u8> = decoded.data.iter().skip(1).step_by(4).copied().collect();
+                assert_eq!(stamp::read(&green, decoded.width, decoded.width), Some(number));
+                for (column, wanted) in
+                    [[200, 40, 30], [30, 200, 60], [40, 60, 220], [235, 235, 235]].iter().enumerate()
+                {
+                    let at = (decoded.height / 2 * decoded.width + decoded.width * (2 * column + 1) / 8) * 4;
+                    let found = &decoded.data[at..at + 3];
+                    let near = found.iter().zip(wanted).all(|(a, b): (&u8, &i32)| (i32::from(*a) - b).abs() <= 6);
+                    assert!(near, "{found:?} instead of {wanted:?} at {width}x{height}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_incomplete_picture_is_an_error() {
+        let mut encoder = SoftEncoder::new(&settings(1280, 720)).unwrap();
+        assert!(encoder.encode(pixels(&[0; 1000]), true, 0).is_err());
+        assert!(SoftDecoder::new().unwrap().decode(&[0, 0, 0, 1, 0x65, 1, 2, 3], None).is_err());
+    }
+}

@@ -2,11 +2,19 @@
 //! into our GPU images. No portal and no picker; Hyprland allows it unless
 //! `ecosystem:enforce_permissions` is on, in which case it asks the user itself.
 use std::collections::HashMap;
+use std::fs::File;
+use std::os::fd::AsFd;
 use std::time::Duration;
 
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
-    wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_output, wl_region::WlRegion, wl_registry,
+    wl_buffer::WlBuffer,
+    wl_compositor::WlCompositor,
+    wl_output,
+    wl_region::WlRegion,
+    wl_registry,
+    wl_shm::{self, WlShm},
+    wl_shm_pool::WlShmPool,
     wl_surface::WlSurface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
@@ -49,13 +57,25 @@ struct Nudge {
 /// XRGB8888 as a DRM format code ("XR24"); FFmpeg calls it BGR0.
 pub(super) const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 
+/// A window that can be shared.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowInfo {
+    /// Stays the same while the window exists, also when its title changes.
+    pub id: String,
+    pub title: String,
+    /// The program's name for itself, such as `firefox`.
+    pub app: String,
+}
+
 #[derive(Default)]
 struct State {
     outputs: Vec<(wl_output::WlOutput, String)>,
-    windows: HashMap<ExtForeignToplevelHandleV1, String>,
+    windows: HashMap<ExtForeignToplevelHandleV1, WindowInfo>,
     size: (u32, u32),
     device: Option<u64>,
     modifiers: Vec<u64>,
+    /// The compositor also copies into ordinary memory.
+    memory: bool,
     described: bool,
     ended: bool,
     nudges_ready: usize,
@@ -69,7 +89,6 @@ pub struct Screen {
     queue: EventQueue<State>,
     state: State,
     manager: ExtImageCopyCaptureManagerV1,
-    dmabuf: ZwpLinuxDmabufV1,
     output_sources: OutputSources,
     window_sources: WindowSources,
     session: Option<ExtImageCopyCaptureSessionV1>,
@@ -82,9 +101,11 @@ pub struct Screen {
 pub struct Wanted {
     pub width: u32,
     pub height: u32,
-    /// Device number of the GPU the compositor uses. The images must live there.
-    pub device: u64,
+    /// Device number of the GPU the compositor uses. The images must live there. `None` without a GPU.
+    pub device: Option<u64>,
     pub modifiers: Vec<u64>,
+    /// Ordinary memory is possible too.
+    pub memory: bool,
 }
 
 fn text(error: impl std::fmt::Display) -> String {
@@ -106,7 +127,6 @@ impl Screen {
         }
         let mut screen = Screen {
             manager: globals.bind(&handle, 1..=1, ()).map_err(text)?,
-            dmabuf: globals.bind(&handle, 3..=5, ()).map_err(text)?,
             output_sources: globals.bind(&handle, 1..=1, ()).map_err(text)?,
             window_sources: globals.bind(&handle, 1..=1, ()).map_err(text)?,
             globals,
@@ -128,8 +148,11 @@ impl Screen {
         self.state.outputs.iter().map(|(_, name)| name.as_str()).collect()
     }
 
-    pub fn windows(&self) -> Vec<&str> {
-        self.state.windows.values().map(String::as_str).collect()
+    /// All windows, in a steady order.
+    pub fn windows(&self) -> Vec<WindowInfo> {
+        let mut windows: Vec<WindowInfo> = self.state.windows.values().cloned().collect();
+        windows.sort_by_key(|window| (window.title.to_lowercase(), window.id.clone()));
+        windows
     }
 
     pub fn select_monitor(&mut self, name: &str) -> Result<Wanted> {
@@ -138,8 +161,11 @@ impl Screen {
         self.begin(&source)
     }
 
-    pub fn select_window(&mut self, title: &str) -> Result<Wanted> {
-        let window = self.state.windows.iter().find(|(_, known)| known.contains(title)).ok_or("no such window")?;
+    /// By its id or a part of its title.
+    pub fn select_window(&mut self, name: &str) -> Result<Wanted> {
+        let find = |fits: &dyn Fn(&WindowInfo) -> bool| self.state.windows.iter().find(|(_, info)| fits(info));
+        let window = find(&|info| info.id == name).or_else(|| find(&|info| info.title.contains(name)));
+        let window = window.ok_or("no such window")?;
         let source = self.window_sources.create_source(window.0, &self.queue.handle(), ());
         // Without the nudge a window on another workspace updates slowly, which is better than not at all.
         if let Err(error) = self.prepare_nudges() {
@@ -193,14 +219,33 @@ impl Screen {
             return Err("the compositor refused to share this".into());
         }
         let (width, height) = self.state.size;
-        let device = self.state.device.ok_or("the compositor offers no GPU buffers")?;
-        Ok(Wanted { width, height, device, modifiers: self.state.modifiers.clone() })
+        let device = self.state.device.filter(|_| !self.state.modifiers.is_empty());
+        Ok(Wanted { width, height, device, modifiers: self.state.modifiers.clone(), memory: self.state.memory })
     }
 
-    pub fn use_images(&mut self, images: &Images) {
+    /// Pictures come into ordinary memory from now on: `count` of them, one after the other in `file`.
+    pub fn use_file(&mut self, file: &File, count: usize) -> Result<()> {
         let handle = self.queue.handle();
+        let shm: WlShm = self.globals.bind(&handle, 1..=1, ()).map_err(text)?;
+        let (width, height) = (self.state.size.0 as i32, self.state.size.1 as i32);
+        let bytes = width * height * 4;
+        let pool = shm.create_pool(file.as_fd(), bytes * count as i32, &handle, ());
+        let buffer = |slot| {
+            let format = wl_shm::Format::Xrgb8888;
+            pool.create_buffer(bytes * slot as i32, width, height, width * 4, format, &handle, ())
+        };
+        self.buffers = (0..count).map(buffer).collect();
+        pool.destroy();
+        Ok(())
+    }
+
+    /// Pictures come into these images from now on.
+    pub fn use_images(&mut self, images: &Images) -> Result<()> {
+        let handle = self.queue.handle();
+        let dmabuf: ZwpLinuxDmabufV1 = self.globals.bind(&handle, 3..=5, ()).map_err(text)?;
+        self.buffers.clear();
         for index in 0..images.count() {
-            let params = self.dmabuf.create_params(&handle, ());
+            let params = dmabuf.create_params(&handle, ());
             for (number, plane) in images.planes(index).iter().enumerate() {
                 let (high, low) = ((plane.modifier >> 32) as u32, plane.modifier as u32);
                 params.add(plane.fd, number as u32, plane.offset, plane.stride, high, low);
@@ -209,6 +254,7 @@ impl Screen {
             self.buffers.push(params.create_immed(width, height, XRGB8888, Flags::empty(), &handle, ()));
             params.destroy();
         }
+        Ok(())
     }
 
     /// Asks for the next picture. A monitor answers when something on it changed, a window at once.
@@ -279,7 +325,7 @@ impl Dispatch<ExtForeignToplevelListV1, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         if let ext_foreign_toplevel_list_v1::Event::Toplevel { toplevel } = event {
-            state.windows.insert(toplevel, String::new());
+            state.windows.insert(toplevel, WindowInfo::default());
         }
     }
 
@@ -299,7 +345,13 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for State {
     ) {
         match event {
             ext_foreign_toplevel_handle_v1::Event::Title { title } => {
-                state.windows.insert(window.clone(), title);
+                state.windows.entry(window.clone()).or_default().title = title;
+            }
+            ext_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
+                state.windows.entry(window.clone()).or_default().app = app_id;
+            }
+            ext_foreign_toplevel_handle_v1::Event::Identifier { identifier } => {
+                state.windows.entry(window.clone()).or_default().id = identifier;
             }
             ext_foreign_toplevel_handle_v1::Event::Closed => {
                 state.windows.remove(window);
@@ -327,6 +379,7 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for State {
             Event::DmabufFormat { format: XRGB8888, modifiers } => {
                 state.modifiers = modifiers.as_chunks::<8>().0.iter().map(|bytes| u64::from_ne_bytes(*bytes)).collect();
             }
+            Event::ShmFormat { format: WEnum::Value(wl_shm::Format::Xrgb8888) } => state.memory = true,
             Event::Done => state.described = true,
             Event::Stopped => state.ended = true,
             _ => {}
@@ -368,6 +421,8 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for State {
 delegate_noop!(State: ignore ZwpLinuxDmabufV1);
 delegate_noop!(State: ignore ZwpLinuxBufferParamsV1);
 delegate_noop!(State: ignore WlBuffer);
+delegate_noop!(State: ignore WlShm);
+delegate_noop!(State: WlShmPool);
 delegate_noop!(State: ExtImageCaptureSourceV1);
 delegate_noop!(State: OutputSources);
 delegate_noop!(State: WindowSources);
