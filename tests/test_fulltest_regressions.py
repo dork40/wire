@@ -194,7 +194,7 @@ class VoiceMeshTests(unittest.TestCase):
         alice = SimpleNamespace(name="alice")
         app.calls = {"alice": object()}
         app.peers, app.links = {"carol": carol}, {}
-        app.voice_mesh_allowed, app.voice_mesh_hinted, app.calls_asked = set(), set(), set()
+        app.voice_mesh_allowed, app.voice_mesh_hinted, app.calls_asked = set(), set(), {}
         app.join_voice_mesh(alice, ["alice", "bob", "carol"])
         self.assertEqual(sent, [{"kind": "offer", "codecs": ["opus"], "mesh": True}])
         self.assertIn("carol", app.voice_mesh_allowed)

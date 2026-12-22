@@ -46,6 +46,17 @@
 - A call only connects if you called that person or accepted their call. Before, a
   modified Wire in an open room could turn on your microphone by itself.
 - A call that fails to start no longer keeps the microphone open.
+- Push-to-talk on Linux: letting go of the key could go unnoticed, with the
+  microphone left on, while the focus was in an X11 window that does not listen for
+  it, or when the X server went away. Wire now checks that the key is still down.
+- Push-to-talk on Wayland only works while an X11 (XWayland) window has the focus.
+  Wire now says so when a call starts and when you choose push-to-talk.
+- A call ends when its room closes or the connection is lost for good. Before, the
+  microphone stayed open. `/hangup` without an open room ends every call.
+- Blocking someone closes the open connection with them.
+- A call request runs out after 90 seconds and the caller is told. Before, an answer
+  hours later still turned on the caller's microphone. `/acceptcall` after that calls
+  them back.
 - Two people connecting at the same moment could lose one saved safety key.
 - A room request from someone whose key changed no longer drops the directory
   connection.

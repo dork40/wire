@@ -924,8 +924,8 @@ class FirstSyncTests(unittest.TestCase):
         self.stand_ins()
         app.sent.clear()
         bob = mock.Mock()
-        bob.name = "bob"
-        app.call_requests, app.opus_peers = {"bob"}, set()
+        bob.name, bob.gone = "bob", False
+        app.call_requests, app.opus_peers = {"bob": time.monotonic()}, set()
         text = self.said(lambda: app.accept_call(bob))
         self.addCleanup(app.voice_hub.close)
         self.assertIn("hold F12 to talk (F21 does not work here)", text)
