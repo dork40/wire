@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/wire-core", "crates/wire-p2p", "crates/wire-media", "crates/wire-cli"]
+members = ["crates/wire-core", "crates/wire-p2p", "crates/wire-media", "crates/wire-voice", "crates/wire-cli"]
 exclude = ["vendor"]
 
 [workspace.package]
 version = "2.0.0-alpha.1"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.91"
 license = "MIT"
 repository = "https://github.com/dork40/wire"
 publish = false
@@ -15,6 +15,7 @@ publish = false
 wire-core = { path = "crates/wire-core" }
 wire-p2p = { path = "crates/wire-p2p" }
 wire-media = { path = "crates/wire-media" }
+wire-voice = { path = "crates/wire-voice" }
 aes-gcm = "0.11"
 base64 = "0.23"
 ed25519-dalek = "3"
