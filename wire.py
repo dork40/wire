@@ -1083,8 +1083,8 @@ class LocalDirectory:
     """The bundled server that every wire on this machine shares.
 
     The wire that started it holds a lock on a file for as long as it runs. The
-    others can tell from that lock that the server will stop with that wire, and
-    then one of them starts it again. A server the user runs has no such lock and
+    others can tell from that lock that the server will stop with that wire, also
+    when it is killed, and then one of them starts it again. A server the user runs has no such lock and
     is never replaced."""
 
     def __init__(self) -> None:
@@ -1167,11 +1167,46 @@ class LocalDirectory:
                     self.server.wait(5)  # the port is free before another wire may take over
                 except subprocess.TimeoutExpired:
                     self.server.kill()
+                if self.server.stdin:
+                    self.server.stdin.close()
                 self.server = None
             self.release()
 
+    def forked(self) -> None:
+        """In a forked child, close its copies of what tells the others this wire runs."""
+        held, server = self.held, self.server
+        self.held = self.server = None
+        for handle in (held, server and server.stdin):
+            if handle:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+
 
 LOCAL_DIRECTORY = LocalDirectory()
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=lambda: LOCAL_DIRECTORY.forked())
+
+# Runs wire-server.py until its stdin closes. Wire holds the other end and never
+# writes to it, so the system closes it however wire ends, even when it is killed.
+# The server is loaded before the reading starts: on Windows, loading a library
+# can hang while another thread waits on stdin.
+SERVE_WHILE_WIRE_RUNS = """
+import importlib.util, os, sys, threading
+del sys.argv[0]
+spec = importlib.util.spec_from_file_location("wire_server", sys.argv[0])
+server = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(server)
+def wait_for_wire():
+    try:
+        while os.read(0, 1):
+            pass
+    finally:
+        os._exit(0)
+threading.Thread(target=wait_for_wire, daemon=True).start()
+server.main()
+"""
 
 
 def ensure_local_directory() -> Optional[subprocess.Popen]:
@@ -1185,10 +1220,12 @@ def ensure_local_directory() -> Optional[subprocess.Popen]:
         server_command = (
             [str(Path(sys.executable).with_name("wire-server.exe"))]
             if getattr(sys, "frozen", False)
-            else [sys.executable, str(Path(__file__).with_name("wire-server.py"))]
+            else [sys.executable, "-P", "-c", SERVE_WHILE_WIRE_RUNS, str(Path(__file__).with_name("wire-server.py"))]
         )
         server = subprocess.Popen(
             server_command,
+            stdin=subprocess.PIPE,
+            bufsize=0,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

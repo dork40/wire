@@ -1,5 +1,6 @@
 """A fast peer-to-peer offer right after "accepted", and the bundled local server."""
 import json
+import multiprocessing
 import os
 import socket
 import subprocess
@@ -16,6 +17,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import harness
+import psutil
 import wire
 
 KEY = b"k" * 32
@@ -250,6 +252,69 @@ class SharedLocalServerTests(unittest.TestCase):
                 with self.assertRaises(ConnectionRefusedError):
                     app.connect_server(host, port)
                 self.assertEqual(local.ensure.call_count, calls)
+
+    def wire_process(self):
+        """A real wire that has started the server, and that server."""
+        home = self.root / "home"
+        one = harness.Client("killed", self, home=home, env={"WIRE_LOCAL_DIRECTORY": "1", "LOCALAPPDATA": str(home)})
+        home.mkdir(exist_ok=True)
+        one.command = [harness.PY, "-c", f"import sys; sys.path.insert(0, {str(harness.ROOT)!r}); import wire; "
+                                         "from pathlib import Path; "
+                                         f"wire.DATA = Path({str(wire.DATA)!r}); "
+                                         f"wire.DEFAULT_DIRECTORY_PORT = {self.port}; sys.argv = ['wire']; wire.main()"]
+        self.addCleanup(one.stop)
+        one.start()
+        one.wait("type /help")
+        self.wait_until_listening()
+        servers = [child for child in psutil.Process(one.proc.pid).children(recursive=True)
+                   if any("wire-server.py" in part for part in child.cmdline())]
+        self.assertTrue(servers)
+        for server in servers:
+            self.addCleanup(self.kill, server)
+        return one, servers
+
+    @staticmethod
+    def kill(process):
+        try:
+            process.kill()
+        except psutil.NoSuchProcess:
+            pass
+
+    def test_a_killed_wire_does_not_leave_its_server_behind(self):
+        for how in ("kill", "terminate"):
+            with self.subTest(how):
+                one, servers = self.wire_process()
+                getattr(one.proc, how)()
+                one.proc.wait(10)
+                _gone, left = psutil.wait_procs(servers, timeout=10)
+                for server in left:
+                    server.kill()
+                self.assertEqual(left, [])
+                self.assertFalse(self.listening())
+
+    def test_another_wire_takes_over_from_a_killed_one(self):
+        one, servers = self.wire_process()
+        other = self.wire()
+        self.assertEqual((other.server, other.shared), (None, True))
+        one.proc.kill()
+        one.proc.wait(10)
+        self.assertEqual(psutil.wait_procs(servers, timeout=10)[1], [])
+        other.ensure()
+        self.assertIsNotNone(other.server)
+        self.assertTrue(self.listening())
+
+    @unittest.skipUnless(hasattr(os, "fork"), "nothing is forked on Windows")
+    def test_a_viewer_window_does_not_keep_the_server_running(self):
+        """Forked children get a copy of everything wire has open."""
+        one = self.wire()
+        self.wait_until_listening()
+        with mock.patch.object(wire, "LOCAL_DIRECTORY", one):
+            child = multiprocessing.get_context("fork").Process(target=time.sleep, args=(60,), daemon=True)
+            child.start()
+        self.addCleanup(child.join)
+        self.addCleanup(child.kill)
+        one.server.stdin.close()  # all that is left of a killed wire
+        self.assertEqual(one.server.wait(10), 0)
 
     @unittest.skipIf(os.name == "nt", "passwords cannot be typed through a pipe on Windows")
     def test_two_real_wires(self):
