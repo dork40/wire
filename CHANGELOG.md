@@ -19,6 +19,11 @@
   sign-in instead of waiting for another change.
 - A setting changed right after signing in, before your synced settings have
   arrived, no longer overwrites a newer copy from another device.
+- `/voice volume <name> <n>` now reaches your other devices within about a second.
+  Before, it waited for the next setting change or sign-in.
+- A setting changed at the very moment your synced settings arrive is no longer
+  lost. During a call, settings that arrive from another device no longer cut the
+  call off from later changes to your voice settings.
 - Two people connecting at the same moment could lose one saved safety key.
 - A room request from someone whose key changed no longer drops the directory
   connection.

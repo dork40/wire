@@ -531,9 +531,14 @@ def next_sync_stamp(previous: int) -> int:
     return max(time.time_ns(), previous + 1)
 
 
-# Held while the sync marks change: the prompt saves settings while the directory
-# reader notes which of them have arrived.
+# Held while settings or their sync marks change, from the change until it is
+# saved: the directory reader may be merging the synced copy at the same time.
+# Never held while sending, so a slow connection cannot hold up a change.
 SETTINGS_LOCK = threading.RLock()
+# Held while settings are sent, so an older copy cannot arrive after a newer one.
+# Take it before SETTINGS_LOCK, never while holding that.
+SETTINGS_SEND_LOCK = threading.Lock()
+SYNC_SOON_SECONDS = 1.0
 
 
 def save_settings(settings: dict, *changed: str) -> bool:
@@ -547,10 +552,10 @@ def save_settings(settings: dict, *changed: str) -> bool:
 
     After that "_sync_base" says which account's copy these settings last agreed
     with, its date, and what was changed here since. It stays on this device."""
-    if not settings.get("_sync_updated"):
-        settings["_sync_changed"] = sorted({*settings.get("_sync_changed", ()), *changed})
-        return write_settings(settings)
     with SETTINGS_LOCK:
+        if not settings.get("_sync_updated"):
+            settings["_sync_changed"] = sorted({*settings.get("_sync_changed", ()), *changed})
+            return write_settings(settings)
         base = settings.get("_sync_base") or sync_base("", 0)
         marks = {"_sync_updated": next_sync_stamp(settings["_sync_updated"]),
                  "_sync_base": {**base, "changed": sorted({*base["changed"], *changed})}}
@@ -1540,6 +1545,8 @@ class VoiceCall:
 class Wire:
     sync_met = False  # this connection's synced settings have arrived
     sync_waiting = ""  # account with a settings change that waits for them
+    sync_soon = ""  # account with a settings change that sync_timer will send
+    sync_timer: Optional[threading.Timer] = None
 
     def __init__(self) -> None:
         self.name: Optional[str] = None
@@ -2072,26 +2079,61 @@ class Wire:
             self.server_send({"type": "preferences", "dnd": self.settings["do_not_disturb"],
                               "allow_group_invites": self.settings["allow_group_invites"]})
 
+    def change_settings(self, **values: object) -> None:
+        """Change and save in one step, so a synced copy arriving now cannot come between."""
+        with SETTINGS_LOCK:
+            self.settings.update(values)
+            save_settings(self.settings, *values)
+
+    def replace_settings(self, settings: dict) -> None:
+        """Keep the same object: a running call holds on to it."""
+        self.settings.update(settings)
+        for key in set(self.settings) - set(settings):
+            del self.settings[key]
+
     def sync_settings(self) -> None:
         if not self.server or not self.history_key:
             return
         if not self.settings.get("_sync_updated"):
             return  # mostly defaults until apply_sync_state has seen the synced copy
+        with SETTINGS_SEND_LOCK:
+            with SETTINGS_LOCK:
+                self.sync_soon = ""
+                if not self.sync_met:
+                    # The copy on its way may hold newer changes from another device.
+                    self.sync_waiting = self.sync_name()
+                    return
+                self.sync_waiting = ""
+                updated = self.settings["_sync_updated"]
+                shared = {key: value for key, value in self.settings.items() if key != "_sync_base"}
+                payload = json.dumps({"updated": updated, "settings": shared}, separators=(",", ":")).encode("utf-8")
+                self.settings_sent.append(updated)
+            blob = Fernet(self.history_key).encrypt(payload).decode("ascii")
+            try:
+                self.server_send({"type": "sync_put_settings", "blob": blob})
+            except (OSError, ConnectionError):
+                pass
+
+    def sync_settings_soon(self) -> None:
+        """For settings changed in quick steps: send them together, not one by one."""
         with SETTINGS_LOCK:
-            if not self.sync_met:
-                # The copy on its way may hold newer changes from another device.
-                self.sync_waiting = self.sync_name()
-                return
-            self.sync_waiting = ""
-            updated = self.settings["_sync_updated"]
-            shared = {key: value for key, value in self.settings.items() if key != "_sync_base"}
-            self.settings_sent.append(updated)
-        payload = json.dumps({"updated": updated, "settings": shared}, separators=(",", ":")).encode("utf-8")
-        blob = Fernet(self.history_key).encrypt(payload).decode("ascii")
-        try:
-            self.server_send({"type": "sync_put_settings", "blob": blob})
-        except (OSError, ConnectionError):
-            pass
+            self.sync_soon = self.sync_name()
+            if self.sync_soon and self.sync_timer is None:
+                self.sync_timer = threading.Timer(SYNC_SOON_SECONDS, self.sync_soon_now)
+                self.sync_timer.daemon = True
+                self.sync_timer.start()
+
+    def sync_soon_now(self) -> None:
+        with SETTINGS_LOCK:
+            if self.sync_timer:
+                self.sync_timer.cancel()
+            self.sync_timer = None
+            # Empty when another change took it along. After signing in to another
+            # account it stays here until the next sign-in to its own.
+            due = self.sync_soon and self.sync_soon == self.sync_name()
+            self.sync_soon = ""
+        if due:
+            self.sync_settings()
 
     def sync_name(self) -> str:
         return (getattr(self, "name", None) or "").lower()
@@ -2123,15 +2165,13 @@ class Wire:
         # Never send one account's settings to another just for signing in.
         return "send" if base["changed"] and not base["name"] else "keep"
 
-    def meet_synced_copy(self, remote: dict, remote_updated: int) -> None:
+    def meet_synced_copy(self, remote: dict, remote_updated: int) -> list[Callable[[], None]]:
         action = self.compare_sync(remote_updated)
         local_updated = int(self.settings.get("_sync_updated", 0))
-        if action == "send":
-            self.sync_settings()
         if action in ("send", "keep"):
             if remote_updated and remote_updated == local_updated:
                 self.remember_synced(remote_updated)
-            return
+            return [self.sync_settings] if action == "send" else []
         changed = []
         if action == "merge":
             changed = self.settings["_sync_base"]["changed"] if local_updated else self.settings.get("_sync_changed", [])
@@ -2148,13 +2188,14 @@ class Wire:
                 remote.pop(key, None)
         settings = parse_settings(remote)
         write_settings(remote)
-        self.settings = settings
-        self.sync_waiting = ""  # merged below, or the synced copy was newer
-        if merged:
-            self.sync_settings()
-        self.sync_preferences()  # signing in sent the ones from before
+        self.replace_settings(settings)
+        self.sync_waiting = self.sync_soon = ""  # merged and sent now, or the synced copy was newer
+        # Signing in sent the preferences from before.
+        return [self.sync_settings, self.sync_preferences] if merged else [self.sync_preferences]
 
-    def apply_synced_settings(self, packet: dict) -> None:
+    def apply_synced_settings(self, packet: dict) -> list[Callable[[], None]]:
+        """Returns what to send once SETTINGS_LOCK is released."""
+        sends: list[Callable[[], None]] = []
         setting_blob = packet.get("settings")
         if isinstance(setting_blob, str) or packet.get("done"):
             self.sync_met = True
@@ -2164,7 +2205,7 @@ class Wire:
                 remote = value.get("settings") if isinstance(value, dict) else None
                 remote_updated = value.get("updated", 0) if isinstance(value, dict) else 0
                 if isinstance(remote, dict) and isinstance(remote_updated, int):
-                    self.meet_synced_copy(remote, remote_updated)
+                    sends = self.meet_synced_copy(remote, remote_updated)
             except (ValueError, InvalidTag, InvalidToken, json.JSONDecodeError):
                 pass
         elif packet.get("done") and not packet.get("messages"):
@@ -2173,17 +2214,20 @@ class Wire:
                 first = {**self.settings, "_sync_updated": next_sync_stamp(0)}
                 first.pop("_sync_changed", None)
                 if not write_settings(first):
-                    return  # defaults standing in for a file we cannot read; other devices must not get them
-                self.settings = first
-            self.sync_settings()
-        if self.sync_met and self.sync_waiting and self.sync_waiting == self.sync_name():
-            self.sync_settings()  # nothing above has sent it
+                    return []  # defaults standing in for a file we cannot read; other devices must not get them
+                self.replace_settings(first)
+            sends = [self.sync_settings]
+        if self.sync_met and self.sync_waiting and self.sync_waiting == self.sync_name() and not sends:
+            sends = [self.sync_settings]  # nothing above sends it
+        return sends
 
     def apply_sync_state(self, packet: dict) -> None:
         if not self.history_key:
             return
         with SETTINGS_LOCK:  # a change made meanwhile waits until this is done
-            self.apply_synced_settings(packet)
+            sends = self.apply_synced_settings(packet)
+        for send in sends:
+            send()
         for item in packet.get("messages", []):
             try:
                 message_id, blob = item
@@ -2333,7 +2377,9 @@ class Wire:
             elif key == "down":
                 selected = (selected + 1) % len(rows)
             elif key in ("left", "right"):
-                    direction = -1 if key == "left" else 1
+                direction = -1 if key == "left" else 1
+                monitors = self.monitor_count() if selected == 11 else 1
+                with SETTINGS_LOCK:
                     before = dict(self.settings)
                     if selected == 0:
                         self.settings["notifications"] = not self.settings["notifications"]
@@ -2365,7 +2411,7 @@ class Wire:
                             self.settings["stream_window"] = windows[(position + direction) % len(windows)]
                             self.settings["stream_source"] = "window"
                     elif selected == 11:
-                        self.settings["stream_monitor"] = ((self.settings["stream_monitor"] - 1 + direction) % self.monitor_count()) + 1
+                        self.settings["stream_monitor"] = ((self.settings["stream_monitor"] - 1 + direction) % monitors) + 1
                     elif selected == 12:
                         self.settings["stream_resolution"] = (self.settings["stream_resolution"] + direction) % len(STREAM_RESOLUTIONS)
                     elif selected == 13:
@@ -2386,9 +2432,9 @@ class Wire:
                     elif selected == 19:
                         self.settings["stream_latency"] = "balanced" if self.settings["stream_latency"] == "low" else "low"
                     save_settings(self.settings, *(name for name in before if self.settings.get(name) != before[name]))
-                    self.sync_settings()
-                    self.apply_voice_settings()
-                    self.sync_preferences()
+                self.sync_settings()
+                self.apply_voice_settings()
+                self.sync_preferences()
             elif key in ("enter", "escape") and selected == 20:
                 print()
                 return
@@ -2429,17 +2475,14 @@ class Wire:
                 raise ValueError
         except Exception as exc:
             raise ValueError("that is not a valid voice device") from exc
-        self.settings[f"voice_{direction}"] = index
-        self.settings[f"voice_{direction}_name"] = str(device["name"])[:256]
-        save_settings(self.settings, f"voice_{direction}", f"voice_{direction}_name")
+        self.change_settings(**{f"voice_{direction}": index, f"voice_{direction}_name": str(device["name"])[:256]})
         self.sync_settings()
         say(f"voice {direction} set to {index}: {device['name']}")
 
     def set_voice_mode(self, value: str) -> None:
         if value not in ("open", "ptt"):
             raise ValueError("use: settings voice mode open|ptt")
-        self.settings["voice_mode"] = value
-        save_settings(self.settings, "voice_mode")
+        self.change_settings(voice_mode=value)
         self.sync_settings()
         self.apply_voice_settings()
         say("voice is always on" if value == "open" else f"voice is push-to-talk (hold {ptt_key_label(self.settings.get('voice_ptt_key'))})")
@@ -2447,10 +2490,7 @@ class Wire:
     def set_voice_effects(self, value: str) -> None:
         if value not in ("on", "off"):
             raise ValueError("use: settings voice effects on|off")
-        self.settings["voice_effects"] = value == "on"
-        self.settings["voice_echo"] = value == "on"
-        self.settings["voice_noise"] = 2 if value == "on" else 0
-        save_settings(self.settings, "voice_effects", "voice_echo", "voice_noise")
+        self.change_settings(voice_effects=value == "on", voice_echo=value == "on", voice_noise=2 if value == "on" else 0)
         self.sync_settings()
         self.apply_voice_settings()
         say(f"voice effects {value}")
@@ -2458,8 +2498,7 @@ class Wire:
     def set_setting(self, name: str, value: str) -> None:
         if name != "notifications" or value not in ("on", "off"):
             raise ValueError("use: settings notifications on|off")
-        self.settings["notifications"] = value == "on"
-        save_settings(self.settings, "notifications")
+        self.change_settings(notifications=value == "on")
         self.sync_settings()
         say(f"notifications {value}")
 
@@ -3598,8 +3637,7 @@ class Wire:
                 self.set_voice_mode("open")
                 return
             key = parse_ptt_key(pieces[1])
-            self.settings["voice_ptt_key"] = pieces[1].lower()
-            save_settings(self.settings, "voice_ptt_key")
+            self.change_settings(voice_ptt_key=pieces[1].lower())
             if hub:
                 hub.ptt_key = key
             self.set_voice_mode("ptt")
@@ -3621,8 +3659,9 @@ class Wire:
             except ValueError as exc:
                 raise ValueError("use: /voice volume <name> <0-200>") from exc
             name = pieces[1].lower()
-            self.settings.setdefault("voice_volumes", {})[name] = percent
-            save_settings(self.settings, "voice_volumes")
+            with SETTINGS_LOCK:
+                self.change_settings(voice_volumes={**(self.settings.get("voice_volumes") or {}), name: percent})
+                self.sync_settings_soon()
             if hub and name in hub.engine.remotes:
                 hub.engine.remotes[name].volume = percent / 100.0
             say(f"voice volume for {pieces[1]}: {percent}%")
@@ -4482,6 +4521,11 @@ class Wire:
 
     def close(self) -> None:
         self.closing.set()
+        if self.sync_soon:
+            # A volume changed just now; do not wait long for a dead connection.
+            last = threading.Thread(target=self.sync_soon_now, daemon=True)
+            last.start()
+            last.join(1)
         for timer in self.typing_timers.values():
             timer.cancel()
         self.typing_timers.clear()
