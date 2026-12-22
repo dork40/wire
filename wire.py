@@ -1501,6 +1501,9 @@ class VoiceCall:
 
 
 class Wire:
+    sync_met = False  # this connection's synced settings have arrived
+    sync_waiting = ""  # account with a settings change that waits for them
+
     def __init__(self) -> None:
         self.name: Optional[str] = None
         self.private: Optional[x25519.X25519PrivateKey] = None
@@ -2038,6 +2041,11 @@ class Wire:
         if not self.settings.get("_sync_updated"):
             return  # mostly defaults until apply_sync_state has seen the synced copy
         with SETTINGS_LOCK:
+            if not self.sync_met:
+                # The copy on its way may hold newer changes from another device.
+                self.sync_waiting = self.sync_name()
+                return
+            self.sync_waiting = ""
             updated = self.settings["_sync_updated"]
             shared = {key: value for key, value in self.settings.items() if key != "_sync_base"}
             self.settings_sent.append(updated)
@@ -2104,22 +2112,22 @@ class Wire:
         settings = parse_settings(remote)
         write_settings(remote)
         self.settings = settings
+        self.sync_waiting = ""  # merged below, or the synced copy was newer
         if merged:
             self.sync_settings()
         self.sync_preferences()  # signing in sent the ones from before
 
-    def apply_sync_state(self, packet: dict) -> None:
-        if not self.history_key:
-            return
+    def apply_synced_settings(self, packet: dict) -> None:
         setting_blob = packet.get("settings")
+        if isinstance(setting_blob, str) or packet.get("done"):
+            self.sync_met = True
         if isinstance(setting_blob, str):
             try:
                 value = json.loads(Fernet(self.history_key).decrypt(setting_blob.encode("ascii")))
                 remote = value.get("settings") if isinstance(value, dict) else None
                 remote_updated = value.get("updated", 0) if isinstance(value, dict) else 0
                 if isinstance(remote, dict) and isinstance(remote_updated, int):
-                    with SETTINGS_LOCK:
-                        self.meet_synced_copy(remote, remote_updated)
+                    self.meet_synced_copy(remote, remote_updated)
             except (ValueError, InvalidTag, InvalidToken, json.JSONDecodeError):
                 pass
         elif packet.get("done") and not packet.get("messages"):
@@ -2131,6 +2139,14 @@ class Wire:
                     return  # defaults standing in for a file we cannot read; other devices must not get them
                 self.settings = first
             self.sync_settings()
+        if self.sync_met and self.sync_waiting and self.sync_waiting == self.sync_name():
+            self.sync_settings()  # nothing above has sent it
+
+    def apply_sync_state(self, packet: dict) -> None:
+        if not self.history_key:
+            return
+        with SETTINGS_LOCK:  # a change made meanwhile waits until this is done
+            self.apply_synced_settings(packet)
         for item in packet.get("messages", []):
             try:
                 message_id, blob = item
@@ -4030,6 +4046,8 @@ class Wire:
         if self.server:
             self.server.close()
             self.server = None
+        with SETTINGS_LOCK:
+            self.sync_met = False
         if str(host).lower() in LOCAL_HOSTS and int(port) == DEFAULT_DIRECTORY_PORT:
             LOCAL_DIRECTORY.ensure()
         sock, tls_public = open_directory_socket(str(host), int(port), timeout=8)

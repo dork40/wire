@@ -1,9 +1,11 @@
 import base64
 import importlib.util
 import json
+import shutil
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -15,8 +17,10 @@ import os as _os
 import sys as _sys
 
 # Test the checkout, not a wire installed in site-packages.
+_sys.path.insert(0, _os.path.dirname(__file__))
 _sys.path.insert(0, _os.path.join(_os.path.dirname(__file__), ".."))
 
+import harness
 import wire
 
 
@@ -492,6 +496,171 @@ class FirstSyncTests(unittest.TestCase):
         for value in (5, [], {}, {"name": 1, "updated": 1, "changed": []}, {"name": "a", "updated": "1", "changed": []},
                       {"name": "a", "updated": 1, "changed": 7}):
             self.assertNotIn("_sync_base", wire.parse_settings({"_sync_updated": 5, "_sync_base": value}))
+
+    # Signed in, but the synced copy has not arrived yet.
+
+    def puts(self, app):
+        return [packet for packet in app.sent if packet["type"] == "sync_put_settings"]
+
+    def test_change_before_the_synced_copy_arrives_does_not_replace_it(self):
+        app = self.used_device()
+        before = self.store(600, voice_mode="open", stream_fps=1, do_not_disturb=True)
+        self.sign_in(app)
+        app.set_setting("notifications", "off")
+        self.assertEqual(self.stored, before)
+        self.fetch(app)
+        self.check_merged(app)
+        self.assertTrue(self.synced()["settings"]["do_not_disturb"])
+        self.assertEqual(len(self.puts(app)), 1)
+
+    def test_newer_copy_stays_in_the_directory(self):
+        app = self.used_device()
+        newer = self.store(wire.time.time_ns() + 10 ** 15, voice_mode="open")
+        self.sign_in(app)
+        app.set_setting("notifications", "off")
+        self.fetch(app)
+        self.assertEqual((self.stored, self.puts(app)), (newer, []))
+        self.assertTrue(app.settings["notifications"])
+        app.set_setting("notifications", "off")  # from now on it goes out at once
+        self.assertFalse(self.synced()["settings"]["notifications"])
+
+    def test_connection_lost_before_the_synced_copy_arrives(self):
+        app = self.used_device()
+        before = self.store(600, voice_mode="open", stream_fps=1, do_not_disturb=True)
+        self.sign_in(app)
+        app.set_setting("notifications", "off")
+        self.assertEqual(self.stored, before)
+        app = self.start()
+        self.sign_in(app)
+        self.fetch(app)
+        self.check_merged(app)
+        self.assertTrue(self.synced()["settings"]["do_not_disturb"])
+
+    def test_every_connection_waits_for_the_synced_copy_again(self):
+        app = self.used_device()
+        self.sign_in(app)
+        self.fetch(app)
+        app.require_login = lambda: None
+        app.server = None
+        with mock.patch.object(wire, "open_directory_socket", side_effect=ConnectionRefusedError):
+            with self.assertRaises(ConnectionRefusedError):
+                app.connect_server("example.org", 1)
+        before = self.store(600, voice_mode="open", stream_fps=1)
+        self.sign_in(app)
+        app.set_setting("notifications", "off")
+        self.assertEqual(self.stored, before)
+        self.fetch(app)
+        self.check_merged(app)
+
+    def test_waiting_change_goes_out_when_the_copy_changes_nothing(self):
+        """Settings from another account, or a synced copy that cannot be read."""
+        for unreadable in (False, True):
+            with self.subTest(unreadable=unreadable):
+                app = self.used_device()
+                self.store(400, voice_mode="ptt")
+                if unreadable:
+                    self.stored = Fernet(Fernet.generate_key()).encrypt(b"{}").decode()
+                before = self.stored
+                self.sign_in(app)
+                app.name = "bob"
+                app.set_setting("notifications", "off")
+                self.assertEqual(self.stored, before)
+                self.fetch(app)
+                self.assertFalse(self.synced()["settings"]["notifications"])
+                self.assertEqual(len(self.puts(app)), 1)
+                self.fetch(app)
+                self.assertEqual(len(self.puts(app)), 1)
+                wire.SETTINGS_FILE.unlink()
+
+    def test_waiting_change_is_not_sent_to_the_next_account(self):
+        app = self.used_device()
+        self.sign_in(app)
+        app.set_setting("notifications", "off")
+        before = self.store(400, voice_mode="ptt")
+        app.name = "bob"
+        self.fetch(app)
+        self.assertEqual((self.stored, self.puts(app)), (before, []))
+
+    def test_microphone_chosen_before_the_synced_copy_arrives(self):
+        app = self.used_device()
+        before = self.store(600, voice_mode="ptt")
+        sound = mock.Mock()
+        sound.query_devices.return_value = {"name": "My mic", "max_input_channels": 1}
+        self.sign_in(app)
+        with mock.patch.object(wire, "_sd", return_value=sound):
+            app.set_voice_device("input", "3")
+        self.fetch(app)
+        self.assertEqual((app.settings["voice_input"], app.settings["voice_mode"]), (3, "ptt"))
+        self.assertEqual((self.stored, self.puts(app)), (before, []))
+
+
+@unittest.skipIf(_os.name == "nt", "passwords cannot be typed through a pipe on Windows")
+class TwoDevicesTests(unittest.TestCase):
+    """One account on two devices, with a real server and real clients."""
+
+    # The synced copy is on its way for as long as the file "hold" exists.
+    SLOW = ("import os, sys, time; sys.path.insert(0, {root!r}); import wire; apply = wire.Wire.apply_sync_state\n"
+            "def slow(self, packet):\n"
+            "    while os.path.exists({hold!r}): time.sleep(0.05)\n"
+            "    apply(self, packet)\n"
+            "wire.Wire.apply_sync_state = slow; sys.argv = ['wire']; wire.main()")
+
+    def device(self, home):
+        one = harness.Client("syncann", self.server, home=home)
+        one.command = [harness.PY, "-c", self.SLOW.format(root=str(harness.ROOT), hold=str(home / "hold"))]
+        self.addCleanup(one.stop)
+        return one.start()
+
+    def sign_in(self, home):
+        one = self.device(home)
+        one.private()
+        one.login()
+        return one
+
+    def saved(self, home):
+        return json.loads((home / "data" / "wire" / "settings.json").read_bytes())
+
+    def test_change_from_another_device_survives_a_lost_connection(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        first, second = Path(tmp.name) / "first", Path(tmp.name) / "second"
+        first.mkdir()
+        self.server = harness.Server(state_dir=tmp.name).start()
+        self.addCleanup(self.server.stop)
+        one = self.device(first)
+        one.signup()
+        one.cmd("/voice open", "voice is always on")
+        one.cmd("/friends", "FRIENDS")  # the directory has it
+        one.stop()
+        shutil.copytree(first, second)
+
+        one = self.sign_in(first)
+        one.cmd("/voice volume bob 40", "40%")
+        one.cmd("/voice open", "voice is always on")
+        one.cmd("/friends", "FRIENDS")
+        one.stop()
+
+        (second / "hold").touch()
+        two = self.device(second)
+        two.private()
+        two.send("login syncann")
+        two.send(two.password)
+        two.wait("directory online")
+        two.cmd("/voice ptt f9", "push-to-talk")
+        time.sleep(0.5)
+        two.proc.kill()
+        two.proc.wait(5)
+        (second / "hold").unlink()
+
+        one = self.sign_in(first)  # used to take the older copy from the second device
+        self.assertEqual(self.saved(first)["voice_volumes"], {"bob": 40})
+        one.stop()
+        self.sign_in(second).stop()
+        self.sign_in(first).stop()
+        for home in (first, second):
+            settings = self.saved(home)
+            self.assertEqual((settings["voice_volumes"], settings["voice_ptt_key"], settings["voice_mode"]),
+                             ({"bob": 40}, "f9", "ptt"))
 
 
 if __name__ == "__main__":

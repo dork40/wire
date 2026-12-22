@@ -17,6 +17,8 @@
   defaults. Your synced settings are used, with the ones you changed on top.
 - A setting changed while signed out now reaches your other devices at the next
   sign-in instead of waiting for another change.
+- A setting changed right after signing in, before your synced settings have
+  arrived, no longer overwrites a newer copy from another device.
 - Two people connecting at the same moment could lose one saved safety key.
 - A room request from someone whose key changed no longer drops the directory
   connection.
