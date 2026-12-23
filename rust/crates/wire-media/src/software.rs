@@ -3,11 +3,13 @@
 use openh264::Timestamp;
 use openh264::decoder::{Decoder, DecoderConfig};
 use openh264::encoder::{
-    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, Profile, RateControlMode, UsageType, VuiConfig,
+    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, Profile, QpRange, RateControlMode, UsageType,
+    VuiConfig,
 };
 use openh264::formats::{YUVSlices, YUVSource};
 
 use crate::codec;
+use crate::live_rate;
 use crate::video::{Coding, Encoded, Result, Settings};
 
 fn text(error: impl std::fmt::Display) -> String {
@@ -118,13 +120,17 @@ fn colour(top: &[u8], bottom: &[u8], u: &mut [u8], v: &mut [u8]) {
 /// One picture may keep the line busy for this many milliseconds, and for the second number while hardly anything moves:
 /// then nobody misses the pictures that have to wait, and text gets sharp again.
 const BUSY: (u64, u64) = (250, 1000);
-/// Pictures are not made lower than half of this for it.
+/// What is given up for that, one step after the other: first sharpness (the least quantiser OpenH264 may use), then half the size.
+type Step = (u32, u8);
+const STEPS: [Step; 6] = [(1, 0), (1, 38), (1, 44), (2, 38), (2, 44), (2, 51)];
+/// The same for pictures of at most this height, which are not made smaller.
 const LOWEST: u32 = 360;
+const STEPS_WHEN_LOW: [Step; 4] = [(1, 0), (1, 38), (1, 44), (1, 51)];
 /// After so long the full size is tried again, in microseconds.
 const RETRY: i64 = 2_000_000;
 
 /// OpenH264 cannot keep a picture small in which everything changes, however low the bitrate is. On a slow line such a
-/// picture stops all others for a second and more. So it is not sent, but made again at half the size.
+/// picture stops all others for a second and more. So it is not sent, but made again coarser, and at half the size if need be.
 pub struct SoftEncoder {
     settings: Settings,
     now: OneSize,
@@ -133,6 +139,8 @@ pub struct SoftEncoder {
 }
 
 struct Reduced {
+    /// Which of STEPS.
+    step: usize,
     since: i64,
     /// Made since then.
     bytes: usize,
@@ -142,12 +150,27 @@ struct Reduced {
 
 impl SoftEncoder {
     pub fn new(settings: &Settings) -> Result<SoftEncoder> {
-        Ok(SoftEncoder { settings: *settings, now: OneSize::new(settings)?, reduced: None })
+        Ok(SoftEncoder { settings: *settings, now: OneSize::new(settings, STEPS[0])?, reduced: None })
+    }
+
+    /// Another bitrate alone goes on without a keyframe.
+    pub fn change(&mut self, settings: &Settings) -> Result<()> {
+        let only_bitrate = *settings == Settings { bitrate: settings.bitrate, ..self.settings };
+        if only_bitrate && live_rate::set(&mut self.now.encoder, settings.bitrate) {
+            self.settings = *settings;
+        } else {
+            *self = SoftEncoder::new(settings)?;
+        }
+        Ok(())
     }
 
     /// Pictures are smaller than wanted for now. Keep them coming, even the same one, or it stays that way.
     pub fn reduced(&self) -> bool {
         self.reduced.is_some()
+    }
+
+    fn steps(&self) -> &'static [Step] {
+        if self.settings.width.min(self.settings.height) > LOWEST { &STEPS } else { &STEPS_WHEN_LOW }
     }
 
     fn bytes_in(&self, milliseconds: u64) -> u64 {
@@ -157,33 +180,36 @@ impl SoftEncoder {
     /// Scales, converts and encodes. The first picture is always a keyframe. `None` when the picture was left out
     /// to keep the bitrate. The size may be smaller than in the settings.
     pub fn encode(&mut self, picture: Pixels<'_>, keyframe: bool, taken: i64) -> Result<Option<Encoded>> {
-        if let Some(Reduced { since, bytes, patience }) = self.reduced
+        if let Some(Reduced { step, since, bytes, patience }) = self.reduced
             && taken - since >= RETRY
         {
             let calm = (bytes as u64) < self.bytes_in((taken - since) as u64 / 1000) / 5;
             let most = self.bytes_in(if calm { BUSY.1 * (patience + 1) } else { BUSY.0 });
-            let mut full = OneSize::new(&self.settings)?;
+            let better = if calm { 0 } else { step - 1 };
+            let mut full = OneSize::new(&self.settings, self.steps()[better])?;
             let coded = full.encode(picture, true, taken)?;
             if coded.as_ref().is_some_and(|coded| coded.data.len() as u64 <= most) {
                 self.now = full;
-                self.reduced = None;
+                self.reduced = (better > 0).then_some(Reduced { step: better, since: taken, bytes: 0, patience: 0 });
                 return Ok(coded);
             }
-            self.reduced = Some(Reduced { since: taken, bytes: 0, patience: if calm { patience + 1 } else { 0 } });
+            self.reduced =
+                Some(Reduced { step, since: taken, bytes: 0, patience: if calm { patience + 1 } else { 0 } });
         }
         loop {
             let coded = self.now.encode(picture, keyframe, taken)?;
             let Some(length) = coded.as_ref().map(|coded| coded.data.len()) else { return Ok(None) };
-            let (width, height) = (self.now.planes.width as u32, self.now.planes.height as u32);
-            if length as u64 <= self.bytes_in(BUSY.0) || width.min(height) < LOWEST {
+            let step = self.reduced.as_ref().map_or(0, |reduced| reduced.step) + 1;
+            let next = self.steps().get(step);
+            let Some(next) = next.filter(|_| length as u64 > self.bytes_in(BUSY.0)) else {
                 if let Some(reduced) = &mut self.reduced {
                     reduced.bytes += length;
                 }
                 return Ok(coded);
-            }
+            };
             // The next one begins with a keyframe, so nobody misses this picture.
-            self.now = OneSize::new(&Settings { width: width / 2, height: height / 2, ..self.settings })?;
-            self.reduced = Some(Reduced { since: taken, bytes: 0, patience: 0 });
+            self.now = OneSize::new(&self.settings, *next)?;
+            self.reduced = Some(Reduced { step, since: taken, bytes: 0, patience: 0 });
         }
     }
 }
@@ -195,7 +221,7 @@ struct OneSize {
 }
 
 impl OneSize {
-    fn new(settings: &Settings) -> Result<OneSize> {
+    fn new(settings: &Settings, (part, coarse): Step) -> Result<OneSize> {
         let config = EncoderConfig::new()
             .bitrate(BitRate::from_bps(settings.bitrate))
             .max_frame_rate(FrameRate::from_hz(settings.fps as f32))
@@ -207,12 +233,14 @@ impl OneSize {
             .profile(Profile::Baseline)
             // Without this it exceeds the bitrate several times over when everything changes.
             .skip_frames(true)
+            .qp(QpRange::new(coarse, 51))
             .adaptive_quantization(false)
             .background_detection(false)
             .num_threads(1)
             .vui(VuiConfig::bt709());
         let encoder = Encoder::with_api_config(codec::api()?, config).map_err(text)?;
-        Ok(OneSize { encoder, planes: Planes::new(settings.width as usize & !1, settings.height as usize & !1) })
+        let side = |side: u32| (side / part) as usize & !1;
+        Ok(OneSize { encoder, planes: Planes::new(side(settings.width), side(settings.height)) })
     }
 
     fn encode(&mut self, picture: Pixels<'_>, keyframe: bool, taken: i64) -> Result<Option<Encoded>> {
@@ -408,13 +436,40 @@ mod tests {
         let calm = picture(1);
         assert_eq!(send(&calm).unwrap().1, 1280);
         let (_, width) = send(&noise(1)).unwrap();
-        assert_eq!(width, 320, "as small as allowed");
-        // While everything goes on changing it stays small.
-        assert!((2..90).filter_map(|n| send(&noise(n))).all(|(_, width)| width == 320));
+        assert_eq!(width, 640, "half the size");
+        // While everything goes on changing it stays small, and no picture keeps the line busy for longer than allowed.
+        assert!((2..90).filter_map(|n| send(&noise(n))).all(|(length, width)| width == 640 && length <= 31_250));
         // When it is calm the full size comes back.
         let widths: Vec<usize> = (0..200).filter_map(|_| send(&calm)).map(|(_, width)| width).collect();
         assert_eq!(widths.last(), Some(&1280));
-        assert!(widths.iter().take_while(|width| **width == 320).count() < 130, "within some seconds");
+        assert!(widths.iter().take_while(|width| **width == 640).count() < 130, "within some seconds");
+    }
+
+    #[test]
+    fn another_bitrate_needs_no_keyframe_and_is_kept() {
+        let wide = settings(1280, 720);
+        let scenery = crate::synthetic::Scenery::new(SIZE.0, SIZE.1);
+        let mut encoder = SoftEncoder::new(&wide).unwrap();
+        let mut time = 0;
+        let mut second = |encoder: &mut SoftEncoder| {
+            let mut bytes = 0;
+            for _ in 0..30 {
+                time += 33_333;
+                let coded = encoder.encode(pixels(scenery.at(time as usize / 33_333 * 2)), false, time).unwrap();
+                bytes += coded.as_ref().map_or(0, |coded| coded.data.len());
+                assert!(time == 33_333 || !coded.is_some_and(|coded| coded.keyframe), "at {time}");
+            }
+            bytes * 8
+        };
+        second(&mut encoder);
+        let before = second(&mut encoder);
+        encoder.change(&Settings { bitrate: 1_000_000, ..wide }).unwrap();
+        second(&mut encoder);
+        let after = second(&mut encoder);
+        println!("{before} and then {after} bit/s");
+        assert!(before > 1_500_000 && after < 1_300_000, "{before} and then {after} bit/s");
+        encoder.change(&settings(640, 360)).unwrap();
+        assert!(encoder.encode(pixels(&picture(1)), false, 10_000_000).unwrap().unwrap().keyframe, "another size does");
     }
 
     #[test]

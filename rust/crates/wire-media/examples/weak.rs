@@ -20,8 +20,9 @@ fn main() {
     let size = size.map(|(width, height)| (width.parse().expect("a number"), height.parse().expect("a number")));
     let wish = Wish { size, fps: size.map(|_| 30), bitrate: None };
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-    let (pending, offer) =
-        runtime.block_on(transport::offer(&IceServers::default(), wish.highest_bitrate(SCREEN), false)).unwrap();
+    let (pending, offer) = runtime
+        .block_on(transport::offer_carefully(&IceServers::default(), wish.highest_bitrate(SCREEN), false))
+        .unwrap();
     std::fs::write(folder.join("offer.part"), offer).unwrap();
     std::fs::rename(folder.join("offer.part"), folder.join("offer")).unwrap();
     let answer = loop {
@@ -38,5 +39,8 @@ fn main() {
     let running = session::send(link, open, wish, SCREEN, events);
     std::thread::sleep(Duration::from_secs(seconds));
     let report = running.report();
-    println!("sender: {:.1} fps, longest gap {:.0} ms, far {:?}", report.total_fps, report.total_longest_gap_ms, report.far);
+    println!(
+        "sender: {:.1} fps, longest gap {:.0} ms, far {:?}",
+        report.total_fps, report.total_longest_gap_ms, report.far
+    );
 }

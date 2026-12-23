@@ -175,11 +175,13 @@ impl Source for CameraSource {
 
     fn change(&mut self, settings: Settings) -> Result<()> {
         self.settings = limited(settings);
-        self.keyframe = true;
         match &mut self.engine {
-            Engine::Gpu { encoder, .. } => *encoder = None,
+            Engine::Gpu { encoder, .. } => {
+                *encoder = None;
+                self.keyframe = true;
+            }
             Engine::Cpu { encoder, cost, .. } => {
-                **encoder = SoftEncoder::new(&self.settings)?;
+                encoder.change(&self.settings)?;
                 *cost = Duration::ZERO;
             }
         }

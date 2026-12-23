@@ -180,8 +180,7 @@ impl Source for MadeUp {
 
     fn change(&mut self, settings: Settings) -> Result<()> {
         self.settings = within((self.scenery.width as u32, self.scenery.height as u32), settings);
-        self.encoder = SoftEncoder::new(&self.settings)?;
-        Ok(())
+        self.encoder.change(&self.settings)
     }
 
     fn settings(&self) -> Settings {

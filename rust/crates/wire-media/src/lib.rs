@@ -6,6 +6,7 @@ pub mod desktop;
 pub mod feedback;
 #[cfg(target_os = "linux")]
 pub mod linux;
+mod live_rate;
 pub mod playout;
 pub mod quality;
 pub mod rate;

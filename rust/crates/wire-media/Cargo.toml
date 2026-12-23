@@ -16,6 +16,7 @@ all = { level = "deny", priority = -1 }
 
 [dependencies]
 bzip2 = "0.6"
+openh264-sys2 = { version = "0.9", default-features = false }
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
 str0m.workspace = true
 tokio.workspace = true
