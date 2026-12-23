@@ -1,5 +1,8 @@
 # wire
 
+![current version: Python](https://img.shields.io/badge/current_version-Python-3776ab?logo=python&logoColor=white)
+[![Rust rewrite: preview](https://img.shields.io/badge/Rust_rewrite-preview-b7410e?logo=rust&logoColor=white)](https://github.com/dork40/wire/tree/rust)
+
 Encrypted chat for the terminal: usernames, rooms, groups, file transfer, voice and screen sharing, sent directly between computers.
 
 ## What it does
@@ -12,6 +15,51 @@ Encrypted chat for the terminal: usernames, rooms, groups, file transfer, voice 
 - Encrypted identity backup and settings sync, so you can sign in on another computer
 - Works with the public username directory out of the box, or with your own server
 - Talks to phones too: see [wire for Android](https://github.com/dork40/wire-android)
+
+## The Rust rewrite (preview)
+
+I'm rewriting wire in Rust. It's called `wire-rs` and lives on the
+[`rust` branch](https://github.com/dork40/wire/tree/rust). It speaks the same protocol and uses the
+same account and files, so it can chat with people on today's wire.
+
+**It isn't released yet.** The install commands below still give you the Python version.
+
+| | Python | Rust |
+|---|---|---|
+| Start until `/help` answers | 396 ms | 3 ms |
+| Memory at that point | 129 MB | 7 MB |
+| Memory, signed in and idle | 146 MB | 28.5 MB |
+| Screen share, 5 % packet loss: pictures per second | 50.5 | 56.7 |
+| Screen share, 5 % packet loss: longest freeze | 1829 ms | 61 ms |
+
+<sub>Measured in December 2026 on one laptop (Ryzen 7 7735HS, Arch Linux). Start and memory: median of
+10 runs. Screen share: 1080p60 between two simulated networks, 5 ms delay each way. That comparison is
+rough: Rust ran at up to 20 Mbit/s and counted pictures on the screen, Python ran at up to 12 Mbit/s and
+counted decoded pictures. The rest of the numbers are in
+[DECISIONS.md](https://github.com/dork40/wire/blob/rust/rust/DECISIONS.md).</sub>
+
+It also has webcam sharing (`/camera`), and a room between two Rust clients survives a change of network.
+
+What isn't finished:
+
+- On a slow line, a screen share can freeze for about a second when the line gets worse. In a test
+  like that the graphics card's video encoder also hung twice, so don't rely on it for that yet.
+- You can share from an X11 desktop but not watch there. GNOME and KDE were only tried in containers.
+- Calls work, but so far they were judged by measurements and not by ear.
+- There's no download yet, so you have to build it.
+
+To try it on Arch, next to your normal wire:
+
+```sh
+sudo pacman -S --needed git rust cmake clang ffmpeg
+git clone -b rust https://github.com/dork40/wire wire-rs && cd wire-rs/rust
+cargo build --release -p wire-cli
+XDG_DATA_HOME=~/wire-rs-test ./target/release/wire-rs
+```
+
+The last line gives it an empty data folder. Leave `XDG_DATA_HOME` out to use your real account.
+[PARITY.md](https://github.com/dork40/wire/blob/rust/rust/PARITY.md) lists every command and how it
+was tested.
 
 ## Install
 
