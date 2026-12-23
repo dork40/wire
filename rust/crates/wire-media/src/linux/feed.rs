@@ -197,10 +197,12 @@ impl Source for FeedSource {
 
     fn change(&mut self, settings: Settings) -> Result<()> {
         self.settings = fitted(self.size, settings);
-        self.keyframe = true;
         match &mut self.engine {
-            Engine::Gpu { encoder, .. } => *encoder = None,
-            Engine::Cpu { .. } => self.engine = cpu(&self.settings)?,
+            Engine::Gpu { encoder, .. } => {
+                *encoder = None;
+                self.keyframe = true;
+            }
+            Engine::Cpu { encoder, .. } => encoder.change(&self.settings)?,
         }
         Ok(())
     }

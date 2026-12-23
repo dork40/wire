@@ -75,6 +75,8 @@ pub struct Outgoing {
     pub sound: mpsc::Sender<Vec<u8>>,
     pub requests: mpsc::UnboundedReceiver<Request>,
     pub high_profile: bool,
+    /// The bitrate to begin with.
+    pub start: u32,
     /// What is known about the picture on the other side.
     pub far: Arc<Mutex<Far>>,
 }
@@ -125,7 +127,7 @@ pub struct PendingShare {
     pending: SdpPendingOffer,
     mid: Mid,
     sound: Option<Mid>,
-    bitrate: u32,
+    rate: Rate,
     coding: Coding,
 }
 
@@ -149,6 +151,12 @@ pub async fn offer(servers: &IceServers, bitrate: u32, sound: bool) -> Result<(P
     offer_in(Coding::H264, servers, bitrate, sound).await
 }
 
+/// The same, but beginning with little and climbing: a line nobody knows yet may be a mobile one. **Only for the CPU encoder:** the
+/// video engine of an AMD card hung with a new encoder at 960x540 and little bitrate (DECISIONS.md, section 17).
+pub async fn offer_carefully(servers: &IceServers, bitrate: u32, sound: bool) -> Result<(PendingShare, String)> {
+    offer_with(Coding::H264, servers, Rate::careful(bitrate), sound).await
+}
+
 /// Other than H.264 only for tests: nothing here encodes it.
 #[doc(hidden)]
 pub async fn offer_in(
@@ -157,16 +165,20 @@ pub async fn offer_in(
     bitrate: u32,
     sound: bool,
 ) -> Result<(PendingShare, String)> {
+    offer_with(coding, servers, Rate::new(bitrate), sound).await
+}
+
+async fn offer_with(coding: Coding, servers: &IceServers, rate: Rate, sound: bool) -> Result<(PendingShare, String)> {
     let network = Network::open(servers).await.map_err(text)?;
     // Rate keeps a reserve below the estimate; this makes the first estimate just good enough.
-    let start = Bitrate::bps(u64::from(bitrate) * 13 / 10);
+    let start = Bitrate::bps(u64::from(rate.current()) * 13 / 10);
     let mut rtc = builder(coding).enable_bwe(Some(start)).set_bwe_smoothing(false).build(Instant::now());
     network.add_candidates(&mut rtc);
     let mut change = rtc.sdp_api();
     let mid = change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
     let sound = sound.then(|| change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None));
     let (offer, pending) = change.apply().ok_or("could not create an offer")?;
-    Ok((PendingShare { rtc, network, pending, mid, sound, bitrate, coding }, offer.to_sdp_string()))
+    Ok((PendingShare { rtc, network, pending, mid, sound, rate, coding }, offer.to_sdp_string()))
 }
 
 impl PendingShare {
@@ -201,13 +213,14 @@ impl PendingShare {
             let mut opus = params.filter(|p| p.spec().codec == Codec::Opus && remote.contains(&p.pt()));
             Some((mid, opus.next()?.pt()))
         });
-        let rate = Rate::new(self.bitrate);
+        let rate = self.rate;
+        let start = rate.current();
         let driver = Driver::new(self.rtc, self.network);
         let feedback = Feedback::default();
         let far = feedback.far();
         let sound_out = (opus, from_speakers);
         tokio::spawn(driver.send((self.mid, pt), from_encoder, sound_out, to_encoder, (rate, feedback)));
-        Ok(Outgoing { pictures, sound, requests, high_profile, far })
+        Ok(Outgoing { pictures, sound, requests, high_profile, far, start })
     }
 }
 

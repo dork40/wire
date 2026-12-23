@@ -67,13 +67,13 @@ impl Engine {
         }
     }
 
-    /// The new encoder starts with a keyframe.
+    /// A new encoder starts with a keyframe.
     fn change(&mut self, settings: &Settings) -> Result<()> {
         match self {
             // FFmpeg cannot change a running VA-API encoder.
             Engine::Gpu { encoder, images } => *encoder = Encoder::for_images(images, settings)?,
             Engine::Cpu { encoder, cost, .. } => {
-                **encoder = SoftEncoder::new(settings)?;
+                encoder.change(settings)?;
                 *cost = Duration::ZERO;
             }
         }

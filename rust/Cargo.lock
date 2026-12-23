@@ -3497,6 +3497,7 @@ dependencies = [
  "libc",
  "libloading",
  "openh264",
+ "openh264-sys2",
  "proptest",
  "rustix",
  "str0m",

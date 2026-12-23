@@ -62,6 +62,15 @@ pub fn software_only() -> bool {
     std::env::var_os("WIRE_SOFTWARE_VIDEO").is_some()
 }
 
+/// Whether it is certain before a share begins that the CPU will encode it.
+pub fn without_engine() -> bool {
+    #[cfg(target_os = "linux")]
+    let none = crate::linux::feed::any_gpu().is_err();
+    #[cfg(not(target_os = "linux"))]
+    let none = false;
+    software_only() || none
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;

@@ -444,7 +444,13 @@ impl Shares {
     ) -> Result<()> {
         let route = client.share_route(peer).await?;
         let bitrate = wish.highest_bitrate(size);
-        let (pending, mut sdp) = transport::offer(&route.servers, bitrate, sound).await.map_err(Error::Media)?;
+        let by_choice = !DataDir::new(DataDir::default_path()?).checked_settings()?.on("stream_hardware");
+        let offered = if by_choice || desktop::without_engine() {
+            transport::offer_carefully(&route.servers, bitrate, sound).await
+        } else {
+            transport::offer(&route.servers, bitrate, sound).await
+        };
+        let (pending, mut sdp) = offered.map_err(Error::Media)?;
         // A test wants an offer nobody here can show.
         if std::env::var("WIRE_TEST_MEDIA").is_ok_and(|file| std::path::Path::new(&(file + "-only-vp9")).exists()) {
             sdp = sdp.replace("H264/90000", "VP9/90000");

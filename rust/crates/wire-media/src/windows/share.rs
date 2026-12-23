@@ -177,6 +177,11 @@ impl Source for ScreenSource {
         {
             return Ok(());
         }
+        if let Engine::Cpu { encoder, .. } = &mut self.engine
+            && only_bitrate
+        {
+            return encoder.change(&settings);
+        }
         self.engine = Engine::open(&self.gpu, self.size, &settings, self.engine.software())?;
         self.keyframe = true;
         Ok(())

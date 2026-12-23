@@ -193,6 +193,7 @@ fn sending(
     shared.counter().far = Some(link.far.clone());
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let mut quality = Quality::new(wish, original, link.high_profile);
+    quality.network(link.start);
     let mut software = false;
     let mut reopened: VecDeque<Instant> = VecDeque::new();
     let mut started = false;

@@ -531,3 +531,13 @@ beside RSS: one with 166 messages, one with 52874. Both end at the same RSS (60 
 RSS goes up in steps with files, less each time; what the program uses rose by 0.1 to 1.2 MB in the last 20 min and 6 files, not looked into further. In the 60 min soak
 RSS was level from minute 43 on. History (500 messages) and the list against repeats (4096) have limits. Giving memory back (`malloc_trim`) would need
 unsafe code for about 30 MB; not done.
+
+## 23. Beginning on a line nobody knows (2026-12-22)
+
+- **A share began as if the line carried 26 Mbit/s.** A mobile cell with 1 Mbit/s keeps that in a queue of seconds, the viewer sees one picture and then nothing for 4 to 6 s, and
+  the sender hears of it after the same seconds. `Rate::careful` begins with 1 Mbit/s and at most doubles every 0.7 s until something was too much.
+- **Lowest bitrate 150 kbit/s** (was 400): the pacer lets out no more than the estimate, so an encoder that makes more fills the queue again and again.
+- **Another bitrate without another encoder** (`live_rate.rs`, the only unsafe code of the CPU encoder). OpenH264 refuses a target above its limit, and the crate `openh264`
+  sets both to the same. The first version set the target first, so every step up was refused and quietly cost a new encoder and a keyframe. Now limit up, target, limit down, with a test for both ways.
+  This was also why section 12 found that raising it "costs a keyframe too".
+- **A keyframe that is too large is made coarser first** (least quantiser 38, then 44), and only then at half the size.
