@@ -3328,7 +3328,7 @@ class Wire:
             window_hwnd = None  # Linux capture looks the window up by title
         if self.settings.get("stream_source") == "window" and not window_name and "monitor" not in options:
             raise ValueError("choose an application window in /setting before sharing")
-        media = WebRTCShare(lambda _: None, lambda _: None, lambda state: say(f"screen share: {state}"), *resolution, fps, monitor, self.settings["stream_codec"], STREAM_BITRATES[self.settings["stream_bitrate"]] * 1_000_000, self.settings["stream_hardware"], quality == "auto", system_audio, window_name, window_hwnd)
+        media = WebRTCShare(lambda _: None, lambda _: None, lambda state: self.own_share_state(share_id, state), *resolution, fps, monitor, self.settings["stream_codec"], STREAM_BITRATES[self.settings["stream_bitrate"]] * 1_000_000, self.settings["stream_hardware"], quality == "auto", system_audio, window_name, window_hwnd)
         self.webrtc_shares[share_id] = media
         self.share_peers[share_id] = peer.name
         try:
@@ -3340,6 +3340,21 @@ class Wire:
             self.webrtc_shares.pop(share_id, None); self.share_peers.pop(share_id, None); media.close()
             raise
         say(f"WebRTC screen-share offer sent to {peer.name}; waiting for them to accept")
+
+    def own_share_state(self, share_id: str, state: str) -> None:
+        say(f"screen share: {state}")
+        if state in ("closed", "failed") and share_id in self.webrtc_shares:
+            # Their side vanished: without this the next /share said "already sharing". Not on this
+            # thread, it is the one that closes the connection.
+            self.start_worker(self.stop_share_id, share_id)
+
+    def drop_unanswered_shares(self, peer: Peer) -> None:
+        """The room is gone, and with it an offer nobody accepted yet."""
+        for share_id, media in list(self.webrtc_shares.items()):
+            if share_id not in self.viewing_shares and media.stats.state == "new" \
+                    and str(self.share_peers.get(share_id, "")).lower() == peer.name.lower():
+                self.stop_share_id(share_id)
+                say("screen share offer withdrawn: the connection was lost")
 
     def stop_screen_share(self) -> None:
         """End your own share or its unanswered offer. Without one, stop watching theirs."""
@@ -4236,6 +4251,7 @@ class Wire:
             self.drop_call(peer)
             if not self.closing.is_set() and (was_room or not link):
                 say(f"\n{peer.name} disconnected")
+                self.drop_unanswered_shares(peer)
 
     # -- peer-to-peer connections ------------------------------------------
     def p2p_allowed(self, name: str) -> bool:

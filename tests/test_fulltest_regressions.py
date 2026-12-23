@@ -261,6 +261,29 @@ class PhoneRunRegressionTests(unittest.TestCase):
         self.assertEqual(sent[-1], {"kind": "webrtc_stop", "id": "b" * 32})
         self.assertEqual(app.webrtc_shares, {})
 
+    def test_a_share_whose_viewer_vanished_does_not_block_the_next_one(self):
+        app, _, mine, theirs = self._both_ways()
+        app.start_worker = lambda target, *args: target(*args)
+        with mock.patch.object(wire, "say"):
+            app.own_share_state("a" * 32, "connected")
+            self.assertIn("a" * 32, app.webrtc_shares)
+            app.own_share_state("a" * 32, "closed")
+            self.assertEqual(list(app.webrtc_shares), ["b" * 32])
+            app.own_share_state("a" * 32, "closed")  # closing it says so once more
+        mine.close.assert_called_once_with()
+        theirs.close.assert_not_called()
+
+    def test_an_unanswered_offer_goes_with_the_room(self):
+        app, _, mine, theirs = self._both_ways()
+        mine.stats.state = "connected"
+        with mock.patch.object(wire, "say"):
+            app.drop_unanswered_shares(app.peers["bob"])
+            mine.close.assert_not_called()
+            mine.stats.state = "new"
+            app.drop_unanswered_shares(app.peers["bob"])
+        mine.close.assert_called_once_with()
+        theirs.close.assert_not_called()
+
     def test_a_resent_message_is_shown_once_but_answered_again(self):
         app = self._app()
         app.record_history, app.notifications_allowed = mock.Mock(), lambda: False
