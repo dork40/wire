@@ -11,17 +11,19 @@ Test files are in `crates/wire-cli/tests/`. This table is about Linux; other sys
 | /history [ids], /search | done | commands.rs messages_* |
 | /reply, /react, /edit, /delete | done | commands.rs messages_* (with Python and with Rust) |
 | typing indicator, read and delivered marks | done | terminal.rs, commands.rs |
+| an open room survives another network (not in Python) | done | moving.rs, in network namespaces; not between two real Wi-Fis |
+| messages that did not arrive are marked (not in Python) | done | moving.rs, room.rs |
 | a repeated message id is shown once | done | room.rs unit test |
 | /send, /sendfile, /file accept, decline, resume | done | files.rs (both directions, 1 GB interrupted) |
 | /image accept, decline; picture preview in the terminal | done | files.rs; how the preview looks was not judged |
 | large images re-encoded as WebP | not done | images are sent as they are; Python accepts them |
 | /preview <video> | written | needs a window, not run: see TOMORROW WITH DORKI |
-| /call, /acceptcall, /declinecall, /hangup, group calls | done | voice.rs, virtual devices only |
-| /voice mute, deafen, volume, mode, talk, devices, input, output, echo, noise, gain, stats | done | voice.rs; input/output, echo, noise and gain with real devices not tried |
+| /call, /acceptcall, /declinecall, /hangup, group calls | done | voice.rs; a real call laptop to Windows PC with real microphones on 2026-12-22, judged by numbers, by nobody's ears |
+| /voice mute, deafen, volume, mode, talk, devices, input, output, echo, noise, gain, stats | done | voice.rs; input, output, mute, talk and noise with real devices on 2026-12-22 |
 | push-to-talk key | different | a terminal cannot watch keys on Wayland: bind `wire-rs talk on` and `off` in the desktop |
 | /share with its options, stats, pause, resume, stop, leave | done | share.rs, made-up pictures |
 | /share --audio, --no-audio | done | voice.rs, both directions with Python, virtual devices; Linux only |
-| /camera | done | share.rs, made-up camera |
+| /camera | done | share.rs, made-up camera; both real webcams at once between laptop and PC on 2026-12-22 |
 | /group list, create, open, members, accept, invite, kick, admin, member, leave | done | python_chat.rs, commands.rs |
 | /group pin, unpin, pins, jump | done | commands.rs pins_and_members_of_a_group |
 | /discover, /friends, /friend | done | commands.rs, python_chat.rs |
@@ -50,9 +52,9 @@ run there, without real devices. *compiled* = nobody has run it.
 | | Hyprland | GNOME | KDE | X11 | Windows |
 |---|---|---|---|---|---|
 | chat, rooms, groups, files between two Rust clients | real | same code | same code | same code | CI; the tests with Python are left out there |
-| share a screen or window | real | pictures: container; the dialog opens and cancels, choosing in it: never | container, with its dialog | container | real on 2026-12-21; the code since then only compiled and in CI |
+| share a screen or window | real | pictures: container; the dialog opens and cancels, choosing in it: never | container, with its dialog | container | real, up to 1440p60 and 1080p120 (2026-12-22) |
 | choose what to share | list in wire | dialog of the desktop | dialog of the desktop | list in wire | list in wire |
-| watch a share | real | not tried | not tried | **not possible yet** | real on 2026-12-21; the code since then only compiled and in CI |
-| camera | real | same code | same code | same code | compiled |
-| voice | virtual devices | same code | same code | same code | Wine, virtual devices |
+| watch a share | real | not tried | not tried | **not possible yet** | real, up to 1440p60 and 1080p120 (2026-12-22) |
+| camera | real | same code | same code | same code | real (2026-12-22) |
+| voice | virtual devices | same code | same code | same code | real devices (2026-12-22) |
 | installer | nine distributions in containers | | | | CI: install-wire-rs.ps1 under PowerShell 5 and 7 |

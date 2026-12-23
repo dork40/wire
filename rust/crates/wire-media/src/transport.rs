@@ -23,6 +23,8 @@ const CONNECT_LIMIT: Duration = Duration::from_secs(40);
 const SILENCE: Duration = Duration::from_secs(10);
 /// A lost path may come back (Wi-Fi roaming).
 const RECONNECT_GRACE: Duration = Duration::from_secs(10);
+/// Until then all paths are tried again this often.
+const TRY_AGAIN: Duration = Duration::from_secs(3);
 /// Until a keyframe arrives it is asked for again after this and one and a half round trips. The request or
 /// the answer can get lost. The time is what a sender needs to encode and send one.
 const KEYFRAME_RETRY: Duration = Duration::from_millis(50);
@@ -201,6 +203,8 @@ struct Driver {
     connected: bool,
     give_up: Option<Instant>,
     heard: Instant,
+    /// When all paths were last tried again.
+    tried: Instant,
     /// str0m's time, at most a STEP ahead of the real one.
     clock: Instant,
     #[cfg(windows)]
@@ -215,6 +219,7 @@ impl Driver {
             connected: false,
             give_up: Some(Instant::now() + CONNECT_LIMIT),
             heard: Instant::now(),
+            tried: Instant::now(),
             clock: Instant::now(),
             #[cfg(windows)]
             _timers: crate::windows::timers::ExactTimers::new(),
@@ -241,7 +246,25 @@ impl Driver {
         let receive = Receive { proto: Protocol::Udp, source, destination: local, contents };
         let now = self.now();
         self.heard = Instant::now();
-        self.rtc.handle_input(Input::Receive(now, receive))
+        self.rtc.handle_input(Input::Receive(now, receive))?;
+        // The other side is in another network now. ICE alone would hold on to the old path for 20 s.
+        if self.rtc.take_new_address() && self.connected {
+            self.try_all_paths();
+        }
+        Ok(())
+    }
+
+    fn try_all_paths(&mut self) {
+        self.tried = Instant::now();
+        self.rtc.check_paths_again();
+    }
+
+    /// Goes on in another network when this computer has moved there.
+    async fn look(&mut self) {
+        let moved = self.network.look(&mut self.rtc).await;
+        if self.connected && (moved || (self.give_up.is_some() && self.tried.elapsed() > TRY_AGAIN)) {
+            self.try_all_paths();
+        }
     }
 
     /// Sends what is ready. Returns the next event, or when str0m wants to be called again.
@@ -256,13 +279,16 @@ impl Driver {
                 Output::Transmit(packet) => self.network.send(&packet).await,
                 Output::Event(Event::IceConnectionStateChange(state)) => match state {
                     IceConnectionState::Disconnected => self.give_up = Some(Instant::now() + RECONNECT_GRACE),
-                    _ if self.connected => self.give_up = None,
+                    IceConnectionState::Connected | IceConnectionState::Completed if self.connected => {
+                        self.give_up = None
+                    }
                     _ => {}
                 },
                 Output::Event(event) => {
                     if matches!(event, Event::Connected) {
                         self.connected = true;
                         self.give_up = None;
+                        self.rtc.take_new_address(); // Those of the beginning are no news.
                     }
                     return Ok(Ok(event));
                 }
@@ -353,6 +379,7 @@ impl Driver {
                 let _ = requests.send(Request::Bitrate(rate.congested(Instant::now())));
                 let _ = requests.send(Request::Keyframe);
             }
+            let look = self.network.next_look();
             tokio::select! {
                 datagram = self.network.receive() => self.arrived(datagram)?,
                 picture = pictures.recv() => match picture {
@@ -369,6 +396,7 @@ impl Driver {
                         return Ok(());
                     }
                 },
+                () = sleep_until(look.into()) => self.look().await,
                 Some(packet) = sound.recv() => {
                     sounds += 1;
                     if let Some((mid, pt)) = opus.filter(|_| self.connected) {
@@ -500,8 +528,10 @@ impl Driver {
                 }
                 deadline = deadline.min(asked.unwrap_or(now) + retry);
             }
+            let look = self.network.next_look();
             tokio::select! {
                 datagram = self.network.receive() => self.arrived(datagram)?,
+                () = sleep_until(look.into()) => self.look().await,
                 () = damaged.notified() => waiting = true,
                 () = pictures.closed() => {
                     self.goodbye().await;

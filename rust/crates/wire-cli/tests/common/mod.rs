@@ -342,6 +342,46 @@ pub fn chat(one: &mut Client, two: &mut Client) {
     one.wait(&format!("{} > réponse 🙂", two.name));
 }
 
+/// The servers' address in nat_lab.sh.
+pub const INTERNET: &str = "203.0.113.1";
+pub const SECRET: &str = "a secret for the test server only, 0123456789";
+
+/// A STUN or TURN server.
+pub struct Helper(pub Child);
+
+impl Helper {
+    pub fn start(port: &str, options: &[&str]) -> Helper {
+        let program = std::env::var("WIRE_TEST_TURNSERVER").expect("set WIRE_TEST_TURNSERVER");
+        let mut command = Command::new(program);
+        command.args(["-n", "--no-cli", "--no-tls", "--log-file=stdout", "--pidfile=/tmp/wire-test-turn.pid"]);
+        command.args(["--listening-ip", INTERNET, "--relay-ip", INTERNET, "--listening-port", port]);
+        // WIRE_TEST_TURNLOG=<file> shows what the server saw.
+        let output = match std::env::var("WIRE_TEST_TURNLOG") {
+            Ok(path) => {
+                command.arg("-v");
+                std::fs::File::create(format!("{path}.{port}")).unwrap().into()
+            }
+            Err(_) => Stdio::null(),
+        };
+        Helper(command.args(options).stdout(output).stderr(Stdio::null()).spawn().unwrap())
+    }
+
+    pub fn stun() -> Helper {
+        Helper::start("19302", &["--stun-only"])
+    }
+
+    pub fn turn() -> Helper {
+        Helper::start("3478", &["--use-auth-secret", "--static-auth-secret", SECRET, "--realm", "wire.test"])
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Runs this same test again inside nat_lab.sh. True when we are already there.
 pub fn in_net_lab(paths: &str, test: &str) -> bool {
     if std::env::var_os("WIRE_LAB").is_some() {

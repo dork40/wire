@@ -5,47 +5,9 @@
 #![cfg(target_os = "linux")]
 mod common;
 
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 
 use common::*;
-
-const INTERNET: &str = "203.0.113.1";
-const SECRET: &str = "a secret for the test server only, 0123456789";
-
-struct Helper(Child);
-
-impl Helper {
-    fn start(port: &str, options: &[&str]) -> Helper {
-        let program = std::env::var("WIRE_TEST_TURNSERVER").expect("set WIRE_TEST_TURNSERVER");
-        let mut command = Command::new(program);
-        command.args(["-n", "--no-cli", "--no-tls", "--log-file=stdout", "--pidfile=/tmp/wire-test-turn.pid"]);
-        command.args(["--listening-ip", INTERNET, "--relay-ip", INTERNET, "--listening-port", port]);
-        // WIRE_TEST_TURNLOG=<file> shows what the server saw.
-        let output = match std::env::var("WIRE_TEST_TURNLOG") {
-            Ok(path) => {
-                command.arg("-v");
-                std::fs::File::create(format!("{path}.{port}")).unwrap().into()
-            }
-            Err(_) => Stdio::null(),
-        };
-        Helper(command.args(options).stdout(output).stderr(Stdio::null()).spawn().unwrap())
-    }
-
-    fn stun() -> Helper {
-        Helper::start("19302", &["--stun-only"])
-    }
-
-    fn turn() -> Helper {
-        Helper::start("3478", &["--use-auth-secret", "--static-auth-secret", SECRET, "--realm", "wire.test"])
-    }
-}
-
-impl Drop for Helper {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 const HOMES: [Option<&str>; 2] = [Some("a"), Some("b")];
 

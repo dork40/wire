@@ -204,7 +204,9 @@ impl App {
             ClientEvent::NotDelivered { peer, messages, changes } => {
                 if messages > 0 {
                     let (what, were) = if messages == 1 { ("message", "was") } else { ("messages", "were") };
-                    say!("{messages} {what} to {peer} {were} not delivered; /history {peer} shows which");
+                    say!(
+                        "{messages} {what} to {peer} {were} not delivered, or not confirmed; /history {peer} shows which"
+                    );
                 }
                 if changes > 0 {
                     say!("{changes} edits, reactions or deletions may not have reached {peer}");

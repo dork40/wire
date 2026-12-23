@@ -245,7 +245,8 @@ after the handshake. Messages are whole JSON packets of at most 8 KiB **without*
 
 `signature` covers `"wire-peer-hello-v3\0" || lower(name) || "\0" || public || sign_public || ephemeral ||
 nonce || i64 timestamp`. The clock may differ by at most 120 s. `caps` is not signed. The Rust client adds `camera`: it
-shows offers with `"source": "camera"` as a camera next to a screen share (not known to Python 1.8.1).
+shows offers with `"source": "camera"` as a camera next to a screen share (not known to Python 1.8.1), and `moves`: it goes on
+sending to whatever address the peer's last valid ICE check came from, and keeps the connection for 120 s without a path.
 
 Checks: name as expected, signature, `ephemeral` present (older clients are refused), identity equal to the
 stored one in `contacts` or stored now, X25519 key equal to the one from the directory.
@@ -264,6 +265,7 @@ The old derivation HKDF(static, no salt, info `wire-v1`) exists in the source bu
 |---|---|---|---|
 | `voice-dc` | audio on the `wire-voice` channel | yes | no |
 | `file-bin` | binary file chunks (section 8) | yes | yes |
+| `moves` | keeps the connection when an address changes (DECISIONS.md, section 18) | no | yes |
 
 At most 32 entries of at most 32 characters are read and unknown ones are ignored, so new flags are safe to
 add. Opus is negotiated per call (`codecs`), not here. There is no flag for the camera yet.

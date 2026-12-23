@@ -422,9 +422,36 @@ Laptop in its quiet power profile, two cores for each side, made-up pictures, no
   and Mesa aborted wire, which no program can prevent. The first freeze before that was 1.2 and 1.4 s. The cause is unknown,
   and a real share on such a line may do the same. Next: find it on a computer that nobody is using.
 
-## 18. When the network goes away (2026-12-22)
+## 18. When the network goes away or changes (2026-12-22)
 
-Two clients in a network of their own, the only address removed for a while. If it comes back within 10 s, everything written
-meanwhile arrives 3 to 6 s later (Python: at once after 4 s). **If another address comes back, as in another Wi-Fi, the room is
-dead:** both say "disconnected" after about 30 s, and what was written in that time does not arrive. Python does the same. The way
-out would be new ICE candidates through the directory; not written.
+**A room between two Rust clients survives it.** The WebRTC connection stays, with its keys and with the session of the two
+people, so nobody is identified anew or less strictly; it only gets new addresses:
+
+- The link looks every second at the computer's addresses. A new one gets a socket and is tried with every known address of the
+  other person at once. The other side learns the new address from that packet, which only counts with the ICE password.
+  The directory is not needed for it. That matters, because it goes on taking the old login for alive and refuses the new one.
+- With a TURN server from the directory a new relay is opened, too.
+- SCTP keeps what has not been confirmed and sends it again, each piece once and in order. Its pauses between attempts are 3 s at
+  most (was 60 s).
+- The hello says `moves`. With such a peer a room waits 120 s without a path, with others 15 s as before.
+
+Measured in network namespaces, never on the real network, 6 s without any network and then another address
+(`wire-cli/tests/moving.rs`): everything written meanwhile on both sides was there 3 to 4 s after the return, also after 60 s
+away, behind routers with a relay, through a relay only, for a group without a room, in the middle of a file (300 MB, compared
+byte by byte) and in a call. A screen share goes on after an interruption of up to about 10 s; then it ends, because a
+camera must not stay on for nobody. A call ends after 20 s without a path (on top of the up to 20 s ICE needs to notice), for the same reason.
+
+**When the other person really is gone,** the history marks the messages that nobody confirmed as "not delivered", and a line
+says how many. SCTP's confirmations tell which edits, reactions and group messages were on their way; group messages go back to the
+front of the queue and are sent again, and Rust shows a repeated one only once.
+
+What does not work:
+
+- **With a Python client** the room ends as before. It learns our new address and gets what we write, but `aioice` goes on sending
+  to the old one, because that has the higher priority. So no confirmation comes back, and we say "not delivered, or not
+  confirmed" about messages that may have been read. The same address coming back works.
+- **Both directly connected, the one who stays behind a router that lets in only whom it knows, and no TURN server:** nobody can tell
+  that router. The room ends. Signalling through the directory would not help while it refuses the new login.
+- After a change the directory can refuse the login ("already online") until it notices that the old connection is dead. The open
+  room is not affected, but new ones are. That needs a change in `wire-server.py`.
+- Quitting wire in the middle of an interruption loses group messages that are waiting: they are only in memory, as before.
