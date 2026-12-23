@@ -526,6 +526,8 @@ viewer could ask for a keyframe when newer packets arrive and no picture does; a
 
 ## 22. Memory over a long time (2026-12-22)
 
-49 -> 63 MB in the 60 min soak is **no leak**. Two soaks with the heap's own numbers beside RSS, at 20 min: the program uses 8 to 11 MB, and 29 to 34 MB are freed memory that
-glibc keeps. 86 messages or 26542 messages in that time end at the same RSS (56 to 60 and 59 to 62 MB); it grows in steps with files of 20 MB, less each time. In the 60 min soak it was
-level from minute 43 on. History (500 messages) and the list against repeats (4096) have limits. Giving memory back (`malloc_trim`) would need unsafe code for about 30 MB; not done.
+49 -> 63 MB in the 60 min soak: **no sign of a leak that grows with messages or time in a call**. Two soaks of 40 min with a call, 13 files of 20 MB and the heap's own numbers
+beside RSS: one with 166 messages, one with 52874. Both end at the same RSS (60 to 64 MB), of which the program uses 9 to 11 MB and 34 to 36 MB are freed memory that glibc keeps.
+RSS goes up in steps with files, less each time; what the program uses rose by 0.1 to 1.2 MB in the last 20 min and 6 files, not looked into further. In the 60 min soak
+RSS was level from minute 43 on. History (500 messages) and the list against repeats (4096) have limits. Giving memory back (`malloc_trim`) would need
+unsafe code for about 30 MB; not done.
