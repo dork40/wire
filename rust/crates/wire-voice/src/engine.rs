@@ -11,6 +11,7 @@ use std::time::Instant;
 use opus::{Application, Bitrate, Channels, Decoder, Encoder, Signal};
 use sonora::config::{
     AdaptiveDigital, EchoCanceller, GainController2, HighPassFilter, NoiseSuppression, NoiseSuppressionLevel,
+    TransparentModeType,
 };
 use sonora::{AudioProcessing, Config, StreamConfig};
 
@@ -24,6 +25,8 @@ const MOST_BITRATE: i32 = 64_000;
 const NOISE_EVERY: u32 = 20;
 /// 200 ms of what was played, for the echo canceller.
 const PLAYED: usize = 10;
+/// Between what a normal microphone needs (about 0) and a quiet one (15 and more). It goes on from there by itself.
+const FIRST_GAIN_DB: f32 = 8.0;
 /// Without it Opus adds no copies for repairs.
 const LEAST_LOSS: i32 = 5;
 
@@ -55,13 +58,17 @@ impl Effects {
             2 => NoiseSuppressionLevel::Moderate,
             _ => NoiseSuppressionLevel::High,
         };
+        let volume = AdaptiveDigital { initial_gain_db: FIRST_GAIN_DB, ..Default::default() };
         let config = Config {
             high_pass_filter: Some(HighPassFilter::default()),
-            echo_canceller: self.echo.then(EchoCanceller::default),
+            // Notices headphones. The default does not, and then takes our words for echo while the others talk.
+            echo_canceller: self
+                .echo
+                .then(|| EchoCanceller { transparent_mode: TransparentModeType::Hmm, ..Default::default() }),
             noise_suppression: (self.noise > 0).then(|| NoiseSuppression { level, ..Default::default() }),
             gain_controller2: self
                 .gain
-                .then(|| GainController2 { adaptive_digital: Some(AdaptiveDigital::default()), ..Default::default() }),
+                .then(|| GainController2 { adaptive_digital: Some(volume), ..Default::default() }),
             ..Default::default()
         };
         let mono = || StreamConfig::new(RATE as u32, 1);
@@ -490,6 +497,10 @@ mod tests {
         })
     }
 
+    fn tone(pitch: f32, loud: f32) -> Sound {
+        std::array::from_fn(|n| (loud * (n as f32 / RATE as f32 * std::f32::consts::TAU * pitch).sin()) as i16)
+    }
+
     /// How much of this pitch is in the sound, compared with everything in it. 0 to 1.
     fn share_of(sound: &[i16], pitch: f32) -> f32 {
         let (mut re, mut im, mut all) = (0.0_f32, 0.0_f32, 0.0_f32);
@@ -615,6 +626,70 @@ mod tests {
         println!("echo energy left: {left:.4} of speech, {tones:.4} of a single tone");
         assert!(left < 0.01, "{left} of the energy is left");
         assert!(echo_left(PLAIN, speech) > 0.5, "the test hears an echo without the canceller");
+    }
+
+    /// Many frequencies in syllables, unlike a tone, as the canceller expects it from speech. `seed` makes another voice.
+    fn babble(frame: usize, seed: u32, loud: f32) -> Sound {
+        let mut state = (frame as u32 + 1).wrapping_mul(7919).wrapping_mul(seed);
+        let on = !(frame + seed as usize * 5).is_multiple_of(23) && (frame / 9 + seed as usize) % 4 != 3;
+        let mut low = 0.0;
+        std::array::from_fn(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            low += 0.2 * (((state >> 16) as i16) as f32 / 32_768.0 - low);
+            (low * if on { loud * 3.0 } else { 0.0 } + f32::from((state >> 8) as i8) / 32.0) as i16
+        })
+    }
+
+    /// With headphones nothing comes back. Then nobody may lose words because the other one talks, too.
+    #[test]
+    fn both_can_talk_at_once_with_headphones() {
+        let (mut far, mut me) = (side(PLAIN, &[("me", true)]), side(Effects { echo: true, ..PLAIN }, &[("far", true)]));
+        let (mut said, mut kept) = (0.0, 0.0);
+        for frame in 0..600 {
+            for (_, data) in far.say(&babble(frame, 3, 6000.0)) {
+                me.engine.received("far", &data);
+            }
+            me.speaker.play();
+            let mine = if frame > 200 { babble(frame, 5, 3000.0) } else { babble(frame, 5, 0.0) };
+            let clean = me.microphone.clean(&mine).unwrap();
+            if frame > 220 {
+                (said, kept) = (said + energy(&mine), kept + energy(&clean));
+            }
+        }
+        assert!(kept / said > 0.6, "{:.2} of the own voice is left", kept / said);
+    }
+
+    /// The first words must not be much louder than the rest, nor much quieter with a quiet microphone.
+    #[test]
+    fn the_volume_starts_near_where_it_ends() {
+        for (loud, most) in [(5000.0, 7.0), (1000.0, 9.0)] {
+            let mut me = side(Effects { gain: true, ..PLAIN }, &[]);
+            let gain: Vec<f64> = (0..1500)
+                .map(|frame| {
+                    let mine = babble(frame, 5, loud);
+                    let clean = me.microphone.clean(&mine).unwrap();
+                    (energy(&mine), energy(&clean))
+                })
+                .collect::<Vec<_>>()
+                .chunks(50)
+                .map(|second| {
+                    let (before, after) = second.iter().fold((0.0, 0.0), |sum, x| (sum.0 + x.0, sum.1 + x.1));
+                    10.0 * (after / before).log10()
+                })
+                .collect();
+            let (first, last) = (gain[0], gain[gain.len() - 1]);
+            assert!((first - last).abs() < most, "first {first:.1} dB, later {last:.1} dB at {loud}");
+        }
+    }
+
+    /// The breath of an "H" swells over 100 ms before the voice, and begins as quietly as the room.
+    #[test]
+    fn a_soft_beginning_is_not_cut_off() {
+        const BREATH: [f32; 5] = [22.0, 40.0, 60.0, 80.0, 130.0];
+        let mut me = side(PLAIN, &[("bob", true)]);
+        (0..150).for_each(|_| drop(me.say(&tone(700.0, 8.0))));
+        let late = BREATH.iter().take_while(|loud| me.say(&tone(1500.0, **loud)).is_empty()).count();
+        assert!(late <= 2, "the first {} ms are missing", late * 20);
     }
 
     #[test]

@@ -4,7 +4,8 @@ use crate::Sound;
 /// 300 ms, so that ends of words and short pauses are not cut off.
 const HOLD: u32 = 15;
 const ABOVE_NOISE_DB: f32 = 9.0;
-const QUIETEST_DB: f32 = -55.0;
+/// Words can begin with little more than a breath. Python takes -55 and cuts up to 40 ms off quiet voices.
+const QUIETEST_DB: f32 = -62.0;
 
 pub struct Detector {
     noise: f32,
