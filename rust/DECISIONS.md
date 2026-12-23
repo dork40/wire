@@ -474,3 +474,29 @@ Otherwise it offers VP8, VP9 and AV1. wire used to answer that and then wait for
 - The end of a share now says what happened: ended by the other person, connection lost, never connected, or connected without a picture.
 - Proven with aiortc's libvpx as sender (1080p60, 60.0 pictures/s, longest gap 71 ms) and in tests that turn the picture during the share. **Not yet
   with the app itself**; that is on the phone's list.
+
+## 20. How calls sound (2026-12-22)
+
+Synthetic speech (Piper; voices LibriTTS-R, CC BY 4.0, and LJ Speech, public domain; no sound is in the repository) through real calls between two
+clients on virtual devices, scored with ViSQOL (Apache-2.0; 1 to 5) and STOI (MIT; 0 to 1). Ten sentences, microphones with a hiss of -72 dBFS, 20 ms delay
+each way with loss or jitter. "Both" = the two sides talk at the same time all the time, much more than people do.
+
+| | Rust: ViSQOL, STOI | Python: ViSQOL, STOI |
+|---|---|---|
+| one talks, clean line | 3.97, 0.97 | 3.89, 0.95 |
+| 2 % / 5 % loss | 3.92, 0.92 / 3.87, 0.96 | 3.67, 0.91 / 3.74, 0.97 |
+| 20 ms jitter | 3.92, 0.92 | 3.82, 0.92 |
+| both, clean line | 3.46 and 3.16, 0.93 and 0.90 | 2.47 and 1.48, 0.80 and 0.69 |
+| both, 5 % loss | 3.32 and 2.89, 0.80 and 0.84 | 2.50 and 1.68, 0.78 and 0.70 |
+
+- **Both at once: the echo canceller takes own words for echo.** It now uses WebRTC's other detector for headphones (`TransparentModeType::Hmm`).
+  Mean of eight ways the voices can overlap, no echo: 2925 -> 2189 ms of speech lost out of about 31 s, STOI 0.75 -> 0.86. With a real echo
+  nothing changes (1605 ms; Python 2871 ms), neither does the echo that is left (-28 to -51 dB), also when the echo starts in the middle of a call.
+  What is still lost is mostly in the first sentence, about 1 s, while the canceller learns the room. Other settings of it gave nothing or let echo through.
+- **Volume:** the automatic one began 15 dB up, so the first sentence was 9 dB too loud. It begins at 8 dB now: 4 dB too loud with a normal microphone, about 6 dB too
+  quiet with a very quiet one. Python ends up 10 dB louder than Rust and clips up to 2 % of a sentence.
+- **Beginnings of words:** the voice gate lost 20 to 40 ms of quiet voices without automatic volume; its floor is -62 dBFS now (was -55). Holding the sound back
+  by 40 ms gave no more. Noise of a room opens it as rarely as before.
+- **EasyEffects** takes over every recording; its gate turned 52 to 91 % of a quiet room into digital silence. A microphone **picked** with `/voice input` is now
+  recorded directly (`node.dont-move`). The system's default still goes the way the desktop wants it.
+- **Not judged by anybody's ears.**

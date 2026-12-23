@@ -6,8 +6,8 @@ use std::os::unix::net::UnixStream;
 use futures_executor::block_on;
 use pulseaudio::protocol::stream::{BufferAttr, StreamFlags};
 use pulseaudio::protocol::{
-    ChannelMap, ChannelVolume, DEFAULT_SINK, DEFAULT_SOURCE, PlaybackStreamParams, RecordStreamParams, SampleFormat,
-    SampleSpec,
+    ChannelMap, ChannelVolume, DEFAULT_SINK, DEFAULT_SOURCE, PlaybackStreamParams, Props, RecordStreamParams,
+    SampleFormat, SampleSpec,
 };
 use pulseaudio::{AsPlaybackSource, Client, PlaybackStream, RecordStream};
 
@@ -92,8 +92,17 @@ fn known(devices: &[Info], wanted: Option<&str>, default: &CStr) -> CString {
 /// 16 bits, 48 kHz. `heard` gets bytes in pieces of any length and must not wait.
 pub fn record(what: What<'_>, channels: u8, heard: impl FnMut(&[u8]) + Send + 'static) -> Result<Recording> {
     let client = connect()?;
+    let mut props = Props::new();
     let source = match what {
-        What::Microphone(wanted) => known(&list()?.microphones, wanted, DEFAULT_SOURCE),
+        What::Microphone(wanted) => {
+            let source = known(&list()?.microphones, wanted, DEFAULT_SOURCE);
+            // Picked by the user: EasyEffects and others must not put their own in its place. PipeWire knows this word,
+            // PulseAudio ignores it. The default one follows the desktop.
+            if source.as_c_str() != DEFAULT_SOURCE {
+                props.set_bytes(c"node.dont-move", c"true".to_bytes_with_nul());
+            }
+            source
+        }
         What::Played => {
             let server = block_on(client.server_info()).map_err(|error| format!("no sound: {error}"))?;
             let sink = server.default_sink_name.ok_or("there is no speaker")?;
@@ -105,6 +114,7 @@ pub fn record(what: What<'_>, channels: u8, heard: impl FnMut(&[u8]) + Send + 's
         sample_spec,
         channel_map,
         source_name: Some(source),
+        props,
         buffer_attr: BufferAttr { fragment_size: frame_bytes(channels), ..Default::default() },
         flags: StreamFlags { adjust_latency: true, ..Default::default() },
         cvolume,

@@ -122,3 +122,37 @@ fn a_call_survives_the_loss_of_its_devices() {
     assert_eq!(pactl(&["list", "short", "source-outputs"]).lines().count(), 1);
     drop(running);
 }
+
+/// Programs like EasyEffects take every recording to themselves, and their noise gate swallows quiet voices. Who picks a
+/// microphone here gets that one. Who does not follows the desktop, as before.
+#[test]
+#[ignore = "needs PipeWire with WirePlumber, pactl and unshare"]
+fn a_picked_microphone_is_not_taken_away_by_other_programs() {
+    if !in_lab("a_picked_microphone_is_not_taken_away_by_other_programs") {
+        return;
+    }
+    let source_of = |name: &str| {
+        let list = pactl(&["list", "short", "sources"]);
+        list.lines().find(|line| line.contains(name)).unwrap().split_whitespace().next().unwrap().to_owned()
+    };
+    for (picked, stays) in [(Some("far.monitor"), true), (None, false)] {
+        let (engine, microphone, speaker) = engine::start(PLAIN, |_: &str, _: &[u8]| ()).unwrap();
+        engine.add("bob", true, 1.0).unwrap();
+        let choice = Choice { microphone: picked.map(str::to_owned), speaker: None };
+        let running = device::open(choice, microphone, speaker, |_| {}).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let stream = || {
+            let line = pactl(&["list", "short", "source-outputs"]);
+            let mut words = line.split_whitespace().map(str::to_owned);
+            (words.next().unwrap(), words.next().unwrap())
+        };
+        let (number, before) = stream();
+        let other = source_of(if picked.is_some() { "room.monitor" } else { "far.monitor" });
+        assert_ne!(before, other);
+        pactl(&["move-source-output", &number, &other]);
+        std::thread::sleep(Duration::from_millis(700));
+        let after = stream().1;
+        assert_eq!(after == before, stays, "picked {picked:?}: {before} -> {after}, asked for {other}");
+        drop(running);
+    }
+}
