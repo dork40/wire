@@ -4268,15 +4268,28 @@ class Wire:
         return None
 
     def p2p_expect(self, name: str, public: bytes, purpose: str) -> threading.Event:
+        """Let this person connect. Whoever waits for the event calls p2p_give_up when nobody came."""
         with self.p2p_lock:
             entry = self.p2p_expected.get(name.lower())
-            if entry and entry["public"] == public:
-                if purpose == "room":
-                    entry["purpose"] = "room"
-                return entry["event"]
-            entry = {"public": public, "purpose": purpose, "event": threading.Event()}
-            self.p2p_expected[name.lower()] = entry
+            if not entry or entry["public"] != public:
+                entry = {"public": public, "purpose": purpose, "event": threading.Event(), "waiting": []}
+                self.p2p_expected[name.lower()] = entry
+            if purpose == "room":
+                entry["purpose"] = "room"
+            entry["waiting"].append(purpose)
             return entry["event"]
+
+    def p2p_give_up(self, name: str, event: threading.Event, purpose: str) -> bool:
+        """One attempt timed out; they stay expected while another one waits. True if that is for a room."""
+        with self.p2p_lock:
+            entry = self.p2p_expected.get(name.lower())
+            if not entry:
+                return False
+            if entry["event"] is event:
+                entry["waiting"].remove(purpose)
+                if not entry["waiting"]:
+                    self.p2p_expected.pop(name.lower())
+            return "room" in entry["waiting"]
 
     def p2p_handshake(self, name: str, sock) -> Peer:
         """Run Wire's signed v3 handshake over a fresh data channel.
@@ -4292,6 +4305,7 @@ class Wire:
         return peer
 
     def p2p_ready(self, name: str, sock) -> None:
+        event = None
         try:
             with self.p2p_lock:
                 entry = self.p2p_expected.get(name.lower())
@@ -4301,15 +4315,17 @@ class Wire:
                     raise ValueError("unexpected peer-to-peer connection")
                 public, _ = self.verify_directory_peer(name, member.get("public"), member.get("sign_public"),
                                                        member.get("identity_signature"))
-                self.p2p_expect(name, public, "link")
+                event = self.p2p_expect(name, public, "link")
                 with self.p2p_lock:
-                    entry = self.p2p_expected.get(name.lower())
+                    entry = self.p2p_expected[name.lower()]
             peer = self.p2p_handshake(name, sock)
             if not hmac.compare_digest(peer.public_key, entry["public"]):
                 raise ValueError("peer key does not match the directory")
             self.p2p_bind_voice(peer, sock)
         except Exception as exc:
             sock.close()
+            if event:
+                self.p2p_give_up(name, event, "link")
             if not self.closing.is_set() and not isinstance(exc, (ConnectionError, OSError)):
                 say(f"connection refused: {safe_terminal_text(exc)}")
             return
@@ -4350,9 +4366,9 @@ class Wire:
     def p2p_incoming(self, name: str, sock) -> None:
         self.p2p_ready(name, sock)
 
-    def p2p_dial(self, name: str) -> None:
+    def p2p_dial(self, name: str, again: bool = False) -> None:
         try:
-            sock = self.p2p.connect(name, timeout=P2P_CONNECT_SECONDS - 5)
+            sock = self.p2p.connect(name, timeout=P2P_CONNECT_SECONDS - 5, again=again)
         except Exception:
             return
         self.p2p_ready(name, sock)
@@ -4379,7 +4395,9 @@ class Wire:
 
     def open_p2p_room(self, name: str, event: threading.Event, ask: int) -> None:
         if self.p2p and self.p2p.offers_to(name):
-            self.p2p_dial(name)
+            # Both sides have just agreed on the room, so an earlier call that
+            # is still unanswered was probably lost.
+            self.p2p_dial(name, again=True)
         elif self.p2p and not event.wait(P2P_RING_SECONDS) and not self.closing.is_set():
             # They should have called by now. They do not if they still see an
             # old group connection to us, so ask; ignored if they are at it.
@@ -4389,12 +4407,9 @@ class Wire:
                 pass
         if event.wait(P2P_CONNECT_SECONDS) or self.closing.is_set():
             return
-        with self.p2p_lock:
-            entry = self.p2p_expected.get(name.lower())
-            if entry and entry["event"] is event:
-                self.p2p_expected.pop(name.lower(), None)
         self.forget_room(name, ask)
-        say(f"connection refused: could not reach {safe_terminal_text(name)} peer-to-peer")
+        if not self.p2p_give_up(name, event, "room"):
+            say(f"connection refused: could not reach {safe_terminal_text(name)} peer-to-peer")
 
     def ensure_link(self, member: dict) -> Peer:
         name = str(member.get("name", ""))
@@ -4411,12 +4426,15 @@ class Wire:
         if self.p2p.offers_to(name):
             self.p2p_dial(name)
         else:
-            self.p2p.ring(name)
+            try:
+                self.p2p.ring(name)
+            except (OSError, ConnectionError):
+                self.p2p_give_up(name, event, "link")
+                raise
         event.wait(P2P_CONNECT_SECONDS)
         peer = self.peers.get(key) or self.links.get(key)
         if not peer:
-            with self.p2p_lock:
-                self.p2p_expected.pop(key, None)
+            self.p2p_give_up(name, event, "link")
             raise ConnectionError(f"could not reach {name} peer-to-peer")
         return peer
 
@@ -5352,7 +5370,11 @@ def run_client() -> None:
                 elif command == "signup":
                     app.signup(argument or input("username: ").strip())
                 elif command == "login":
-                    app.login(argument or input("username: ").strip())
+                    name = argument or input("username: ").strip()
+                    if app.name and name.lower() != app.name.lower():
+                        # The open rooms belong to this account: the others would go on seeing its name.
+                        raise ValueError(f"signed in as {app.name}; type /logout first")
+                    app.login(name)
                 elif command == "private":
                     if not argument:
                         configured = load_directory_config()

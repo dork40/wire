@@ -375,7 +375,7 @@ class P2PConnector:
         self.runtime = runtime()
         self.lock = threading.Lock()
         self.answers: dict[str, tuple[str, asyncio.Future]] = {}
-        self.connecting: set[str] = set()
+        self.connecting: dict[str, concurrent.futures.Future] = {}
         self.closed = False
 
     def offers_to(self, other: str) -> bool:
@@ -388,19 +388,24 @@ class P2PConnector:
         """Ask the lower-named side to call us."""
         self.send_signal({"type": "p2p_signal", "to": other, "id": uuid.uuid4().hex, "kind": "ring", "sdp": ""})
 
-    def connect(self, other: str, timeout: float = CONNECT_TIMEOUT) -> DataChannelSocket:
+    def connect(self, other: str, timeout: float = CONNECT_TIMEOUT, again: bool = False) -> DataChannelSocket:
+        """Call them. `again` replaces a call that has not been answered yet."""
         key = other.lower()
         with self.lock:
-            if key in self.connecting:
+            running = self.connecting.get(key)
+            if running and not (again and (running.cancel() or running.exception())):
                 raise ConnectionError("a connection to that person is already starting")
-            self.connecting.add(key)
+            call = self.connecting[key] = self.runtime.submit(self._offer(other, timeout))
         try:
-            return self.runtime.submit(self._offer(other, timeout)).result(timeout + 10)
+            return call.result(timeout + 10)
+        except concurrent.futures.CancelledError as exc:
+            raise ConnectionError("replaced by a newer connection") from exc
         except concurrent.futures.TimeoutError as exc:
             raise ConnectionError("peer-to-peer connection timed out") from exc
         finally:
             with self.lock:
-                self.connecting.discard(key)
+                if self.connecting.get(key) is call:
+                    del self.connecting[key]
 
     async def _offer(self, other: str, timeout: float) -> DataChannelSocket:
         loop = asyncio.get_running_loop()
@@ -426,7 +431,7 @@ class P2PConnector:
             await pc.close()
             if isinstance(exc, asyncio.TimeoutError):
                 raise ConnectionError("peer-to-peer connection timed out") from exc
-            if isinstance(exc, (ConnectionError, OSError)):
+            if isinstance(exc, (ConnectionError, OSError, asyncio.CancelledError)):
                 raise
             raise ConnectionError(f"peer-to-peer connection failed: {exc}") from exc
         finally:

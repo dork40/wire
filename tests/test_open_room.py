@@ -50,12 +50,12 @@ class LostLinkTests(test_p2p.TwoClients):
         setattr(type(self), name, new)
         self.addCleanup(old.close)
 
-    def open_between(self, asks, answers):
+    def open_between(self, asks, answers, seconds=40):
         answers.requests.clear()
         asks.server_send({"type": "open", "to": answers.name})
         test_p2p.wait_until(lambda: asks.name in answers.requests, message="room request")
         answers.server_send({"type": "accept", "from": asks.name})
-        test_p2p.wait_until(lambda: answers.name in asks.peers and asks.name in answers.peers, 40, "room")
+        test_p2p.wait_until(lambda: answers.name in asks.peers and asks.name in answers.peers, seconds, "room")
 
     def check_room(self, one, other):
         """Both ends use the same connection: what one sends reaches the other's room."""
@@ -70,16 +70,18 @@ class LostLinkTests(test_p2p.TwoClients):
     def test_the_one_who_calls_was_restarted(self):
         self.group_link()
         self.restart("alice")  # alice, the lower name, always starts the connection
+        lost = self.bob.links["alice"]
         self.open_between(self.alice, self.bob)
-        test_p2p.wait_until(lambda: not self.bob.links, 5, "the new connection to become the room")
+        test_p2p.wait_until(lambda: not self.bob.links and self.bob.peers.get("alice") not in (lost, None), 5, "the new connection to become the room")
         self.check_room(self.alice, self.bob)
         self.check_room(self.bob, self.alice)
 
     def test_the_one_who_is_called_was_restarted(self):
         self.group_link()
         self.restart("bob")  # alice thinks she is connected and does not call
+        lost = self.alice.links["bob"]
         self.open_between(self.bob, self.alice)
-        test_p2p.wait_until(lambda: not self.alice.links, 5, "the new connection to become the room")
+        test_p2p.wait_until(lambda: not self.alice.links and self.alice.peers.get("bob") not in (lost, None), 5, "the new connection to become the room")
         self.check_room(self.bob, self.alice)
         self.check_room(self.alice, self.bob)
 
@@ -89,6 +91,24 @@ class LostLinkTests(test_p2p.TwoClients):
         self.open_between(self.alice, self.bob)
         self.assertIs(self.bob.peers["alice"], link)
         self.check_room(self.alice, self.bob)
+
+    def test_a_second_try_does_not_wait_for_a_lost_first_one(self):
+        """The first call got lost on the way. Opening the room again calls again at once."""
+        for app in (self.alice, self.bob):
+            for peer in [*app.peers.values(), *app.links.values()]:
+                peer.sock.close()
+        test_p2p.wait_until(lambda: not any((self.alice.peers, self.bob.peers, self.alice.links, self.bob.links)), message="no room")
+        lost = threading.Event()
+        with mock.patch.object(self.bob.p2p, "handle_signal", lambda *_args: lost.set()):
+            self.bob.requests.clear()
+            self.alice.server_send({"type": "open", "to": "bob"})
+            test_p2p.wait_until(lambda: "alice" in self.bob.requests, message="room request")
+            self.bob.server_send({"type": "accept", "from": "alice"})
+            self.assertTrue(lost.wait(20), "alice did not call")
+        self.open_between(self.alice, self.bob, 20)
+        self.check_room(self.alice, self.bob)
+        self.check_room(self.bob, self.alice)
+        test_p2p.wait_until(lambda: not self.alice.p2p.connecting, 5, "the first call to end")
 
 
 class GroupChatTests(unittest.TestCase):
@@ -113,7 +133,8 @@ class FailedRoomTests(unittest.TestCase):
     def setUp(self):
         self.app = wire.Wire()
         self.app.name, self.app.room = "ann", "bob"
-        for patcher in (mock.patch.object(wire, "say"), mock.patch.object(wire, "redraw_prompt"),
+        self.said = []
+        for patcher in (mock.patch.object(wire, "say", self.said.append), mock.patch.object(wire, "redraw_prompt"),
                         mock.patch.object(wire, "P2P_CONNECT_SECONDS", 0.01), mock.patch.object(wire, "P2P_RING_SECONDS", 0.01)):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -141,6 +162,62 @@ class FailedRoomTests(unittest.TestCase):
                 self.app.ask_room(name, {"type": "open", "to": name})
                 self.app.open_p2p_room("Cat", threading.Event(), ask)
                 self.assertEqual(self.app.room_wanted, name)
+
+    def try_again(self, first, second):
+        """Runs two attempts to reach cat. The first ends while the second still waits; returns what lets that one end."""
+        waits, ends = [threading.Event(), threading.Event()], [threading.Event(), threading.Event()]
+
+        class NobodyConnects(threading.Event):
+            """Each attempt times out when the test says so."""
+            def wait(self, _timeout=None):
+                number = threads.index(threading.current_thread())
+                waits[number].set()
+                ends[number].wait(10)
+                return self.is_set()
+
+        def expect(*args):
+            event = wire.Wire.p2p_expect(self.app, *args)
+            event.__class__ = NobodyConnects
+            return event
+
+        def attempt(kind):
+            if kind == "room":
+                self.app.open_p2p_room("Cat", self.app.p2p_expect("Cat", b"k" * 32, "room"), self.app.want_room("Cat"))
+            else:
+                with self.assertRaises(ConnectionError):
+                    self.app.ensure_link({"name": "Cat"})
+
+        self.app.p2p = mock.Mock(offers_to=lambda _name: False)
+        threads = [threading.Thread(target=attempt, args=(kind,), daemon=True) for kind in (first, second)]
+        with mock.patch.object(self.app, "verify_directory_peer", lambda *_args: (b"k" * 32, b"k" * 32)), \
+                mock.patch.object(self.app, "p2p_expect", expect):
+            for thread, waiting in zip(threads, waits):
+                thread.start()
+                self.assertTrue(waiting.wait(5))
+        ends[0].set()
+        threads[0].join(5)
+        return lambda: (ends[1].set(), threads[1].join(5))
+
+    def test_a_second_try_outlives_the_first(self):
+        for first, second in (("room", "room"), ("link", "room"), ("room", "link")):
+            with self.subTest(first=first, second=second):
+                self.said.clear()
+                end = self.try_again(first, second)
+                with mock.patch.object(self.app, "is_blocked", lambda _name: False):
+                    self.assertTrue(self.app.p2p_allowed("cat"), "a connection from cat would be refused")
+                self.assertEqual(self.app.room_wanted, "cat" if second == "room" else "")
+                refused = [line for line in self.said if "could not reach Cat" in line]
+                self.assertEqual(len(refused), int(second == "link"))  # nothing has failed while a new try runs
+                end()
+                self.assertEqual((self.app.p2p_expected, self.app.room_wanted), ({}, ""))
+                self.assertEqual(len([line for line in self.said if "could not reach Cat" in line]), 1)
+
+    def test_a_group_call_that_cannot_ring_leaves_nothing_behind(self):
+        self.app.p2p = mock.Mock(offers_to=lambda _name: False, ring=mock.Mock(side_effect=ConnectionError("offline")))
+        with mock.patch.object(self.app, "verify_directory_peer", lambda *_args: (b"k" * 32, b"k" * 32)):
+            with self.assertRaises(ConnectionError):
+                self.app.ensure_link({"name": "Cat"})
+        self.assertEqual(self.app.p2p_expected, {})
 
     def test_the_directory_is_offline(self):
         with self.assertRaises(ConnectionError):
@@ -271,6 +348,30 @@ class RealRoomsTests(unittest.TestCase):
         cat.login()
         cat_connects()
         self.arrives(ann, "still for bob", bob, cat)
+
+    def test_another_account_does_not_take_over_the_rooms(self):
+        """Signing out forgets rooms and requests; signing in as someone else needs that first."""
+        ann, bob, cat = self.people
+        port = test_p2p.free_port()
+        self.ask(ann, bob)
+        self.answer(bob, ann)
+        ann.cmd("/open roomcat", "waiting for roomcat")
+        cat.cmd("/logout", "signed out")
+        mark = bob.mark()
+        ann.send("/login roomcat")
+        ann.wait("/logout first", 20)
+        self.arrives(ann, "still as ann", bob, cat)
+        self.assertIn("roomann >", "\n".join(bob.lines[mark:]))
+        ann.cmd("/logout", "signed out")
+        ann.login()
+        self.assertIn("no peers", ann.cmd("/peers", "no peers"))
+        cat.login()
+        self.ask(bob, ann)
+        self.answer(ann, bob)
+        ann.cmd(f"/listen {port}", "listening on TCP")
+        mark = ann.mark()
+        cat.send(f"/connect roomann 127.0.0.1 {port}")
+        self.assertIn("room ready: roomcat", ann.wait(re.compile("room (open|ready): roomcat").search, 20, mark))
 
 
 if __name__ == "__main__":
