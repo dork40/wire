@@ -20,6 +20,8 @@ Added, marked `Wire:` in the source (`register_nack.rs`, `register.rs`, `receive
 - `StreamRx::round_trip`: the round trip time measured from answered repeat requests when the other side sends no
   reports for it (aiortc does not). Retries then come after 15 ms instead of 45 ms on a 10 ms path.
 
+- `StreamTx::round_trip`: from the last report of the viewer. A long one shows a queue in the network (`wire-media/src/feedback.rs`).
+
 For changing networks (`lib.rs`, `sctp/snap.rs`), tested by `wire-cli/tests/moving.rs`:
 
 - `Rtc::take_new_address`: the peer speaks from an address it had not used before.

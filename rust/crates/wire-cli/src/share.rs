@@ -11,6 +11,7 @@ use wire_core::store::{DataDir, Local};
 use wire_core::{Error, Result, new_id, printable};
 use wire_media::codec;
 use wire_media::desktop::{self, CAMERA_SIZE, Camera, Target, Targets};
+use wire_media::feedback::Far;
 use wire_media::quality::Wish;
 use wire_media::session::{self, Event, Events, OpenSource, OpenViewer, Report, Running};
 use wire_media::software::VP8_ENGINE;
@@ -808,7 +809,21 @@ fn describe(report: &Report, done: &str) -> String {
         report.total_longest_gap_ms,
         report.megabits,
         report.engine
-    )
+    ) + &report.far.map(over_there).unwrap_or_default()
+}
+
+/// What sends well can still arrive badly. Nothing when all is well.
+fn over_there(far: Far) -> String {
+    let ms = |time: Duration| time.as_millis();
+    let mut text = String::new();
+    if far.waits > 0 {
+        let times = if far.waits == 1 { "once".into() } else { format!("{} times", far.waits) };
+        text += &format!("; their picture stood still {times}, up to {} ms", ms(far.longest_wait));
+    }
+    if far.latest > Duration::from_millis(500) {
+        text += &format!("; the line holds pictures up by {} ms now, {} ms at worst", ms(far.late), ms(far.latest));
+    }
+    text
 }
 
 #[cfg(test)]
@@ -853,6 +868,18 @@ mod tests {
             Some(Target::Monitor("eDP-1".into())),
             "that display is not connected"
         );
+    }
+
+    #[test]
+    fn trouble_on_the_other_side_is_named_and_nothing_else() {
+        let ms = Duration::from_millis;
+        let far = Far { waits: 0, longest_wait: ms(0), late: ms(80), latest: ms(300) };
+        assert_eq!(over_there(far), "");
+        let far = Far { waits: 1, longest_wait: ms(700), ..far };
+        assert_eq!(over_there(far), "; their picture stood still once, up to 700 ms");
+        let far = Far { waits: 3, latest: ms(2100), ..far };
+        let late = "; the line holds pictures up by 80 ms now, 2100 ms at worst";
+        assert_eq!(over_there(far), format!("; their picture stood still 3 times, up to 700 ms{late}"));
     }
 
     #[test]

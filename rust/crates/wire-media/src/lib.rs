@@ -3,6 +3,7 @@ mod camera;
 pub mod clock;
 pub mod codec;
 pub mod desktop;
+pub mod feedback;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod playout;

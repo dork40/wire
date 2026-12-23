@@ -500,3 +500,7 @@ each way with loss or jitter. "Both" = the two sides talk at the same time all t
 - **EasyEffects** takes over every recording; its gate turned 52 to 91 % of a quiet room into digital silence. A microphone **picked** with `/voice input` is now
   recorded directly (`node.dont-move`). The system's default still goes the way the desktop wants it.
 - **Not judged by anybody's ears.**
+- **Through the air** (laptop's own microphone and speakers, 78 s in all, peak -31 dBFS; the PC could not speak because its output was a headset): one
+  recording, in memory only, through the old settings, the new ones and Python's processing: all within 1 dB, echo -52 -> about -57 dBFS between 200 and 7000 Hz, which is
+  the room's own noise. So the headphone detector does no harm there, but how much echo is left below that noise is unknown. **Open:** in the live call before it, the second
+  of two passes with the canceller sent back as much as without it (-59 dBFS, first pass -63). Not explained, maybe noise of the room. Not tried: louder, both sides talking.

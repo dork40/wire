@@ -1333,6 +1333,11 @@ impl StreamTx {
         }
     }
 
+    /// Wire: the round trip time from the last report of the other side.
+    pub fn round_trip(&self) -> Option<Duration> {
+        self.stats.rtt()
+    }
+
     /// Wire: forgets everything that has not been sent yet, also repeats. The numbers of the dropped
     /// packets are used again, so the receiver sees no gap. They were never sent, so no SRTP
     /// packet index is used twice.

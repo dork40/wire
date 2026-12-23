@@ -1,6 +1,6 @@
 //! Carries a share to one viewer: a WebRTC connection of its own with one track, H.264 or, only for watching, VP8. str0m packs, paces,
 //! repeats and measures; this file decides when to ask for a keyframe and which bitrate to use.
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use str0m::bwe::{Bitrate, BweKind};
@@ -14,6 +14,7 @@ use tokio::time::{sleep_until, timeout};
 use wire_p2p::network::{Datagram, IceServers, Network};
 
 use crate::clock::now_us;
+use crate::feedback::{Far, Feedback};
 use crate::rate::Rate;
 use crate::video::{Coding, Encoded, Result};
 
@@ -53,6 +54,8 @@ const STEP: Duration = Duration::from_millis(1);
 /// Packets of sound that wait at most, 20 ms each.
 const SOUNDS: usize = 16;
 const SOUND_SAMPLES: u64 = 960;
+/// Pictures that wait for the decoder at most: some seconds. So many can come at once when one packet was missing for long.
+const WAITING: usize = 240;
 /// Packets kept for repeating: over a second at 50 Mbit/s.
 const HISTORY: usize = 6000;
 
@@ -72,6 +75,8 @@ pub struct Outgoing {
     pub sound: mpsc::Sender<Vec<u8>>,
     pub requests: mpsc::UnboundedReceiver<Request>,
     pub high_profile: bool,
+    /// What is known about the picture on the other side.
+    pub far: Arc<Mutex<Far>>,
 }
 
 /// The watching side. `None` from `pictures` means the share is over.
@@ -198,8 +203,11 @@ impl PendingShare {
         });
         let rate = Rate::new(self.bitrate);
         let driver = Driver::new(self.rtc, self.network);
-        tokio::spawn(driver.send((self.mid, pt), from_encoder, (opus, from_speakers), to_encoder, rate));
-        Ok(Outgoing { pictures, sound, requests, high_profile })
+        let feedback = Feedback::default();
+        let far = feedback.far();
+        let sound_out = (opus, from_speakers);
+        tokio::spawn(driver.send((self.mid, pt), from_encoder, sound_out, to_encoder, (rate, feedback)));
+        Ok(Outgoing { pictures, sound, requests, high_profile, far })
     }
 }
 
@@ -220,7 +228,7 @@ pub async fn answer(offer: &str, servers: &IceServers) -> Result<(Incoming, Stri
     let answer = rtc.sdp_api().accept_offer(offer).map_err(text)?;
     // When something was held up on the way, the pictures behind it come all at once. Decoding takes a fraction of the time
     // showing does, so the decoder catches up. Dropping them would cost a keyframe, which holds things up again.
-    let (to_decoder, pictures) = mpsc::channel(32);
+    let (to_decoder, pictures) = mpsc::channel(WAITING);
     let (stats_out, stats) = mpsc::unbounded_channel();
     let damaged = Arc::new(Notify::new());
     let (to_speakers, sound) = mpsc::channel(SOUNDS);
@@ -374,7 +382,7 @@ impl Driver {
         mut pictures: mpsc::Receiver<Encoded>,
         (opus, mut sound): (Option<(Mid, Pt)>, mpsc::Receiver<Vec<u8>>),
         requests: mpsc::UnboundedSender<Request>,
-        mut rate: Rate,
+        (mut rate, mut feedback): (Rate, Feedback),
     ) -> std::result::Result<(), RtcError> {
         self.tick()?;
         // Room to repeat packets and to send a keyframe quickly. str0m paces at the estimate, so the
@@ -391,8 +399,12 @@ impl Driver {
             let deadline = loop {
                 match self.next().await? {
                     Err(deadline) => break deadline,
-                    Ok(Event::Connected) => drop(requests.send(Request::Connected)),
+                    Ok(Event::Connected) => {
+                        feedback.connected(Instant::now());
+                        let _ = requests.send(Request::Connected);
+                    }
                     Ok(Event::KeyframeRequest(_)) => {
+                        feedback.asked(Instant::now());
                         crate::note(&format!("{} keyframe wanted", now_us() / 1000));
                         // One is on its way: another would only push it back, again and again on a slow line.
                         if keyframe_sent.is_none_or(|at: Instant| at.elapsed() > LATE_AFTER_KEYFRAME)
@@ -419,6 +431,16 @@ impl Driver {
             if let Some(bitrate) = rate.decide(Instant::now()) {
                 crate::note(&format!("{} bitrate {bitrate}", now_us() / 1000));
                 let _ = requests.send(Request::Bitrate(bitrate));
+            }
+            if let Some(time) = self.rtc.direct_api().stream_tx_by_mid(mid, None).and_then(|tx| tx.round_trip()) {
+                feedback.round_trip(time, Instant::now());
+            }
+            if self.connected && feedback.jammed(Instant::now()) && !rate.lowest() {
+                crate::note(&format!("{} the line is jammed", now_us() / 1000));
+                self.drop_late(mid, Duration::ZERO);
+                need_keyframe = true;
+                let _ = requests.send(Request::Bitrate(rate.congested(Instant::now())));
+                let _ = requests.send(Request::Keyframe);
             }
             if self.connected && rate.ask_for_more(Instant::now()) {
                 // str0m sends a short burst at up to twice its estimate whenever more is desired than before.

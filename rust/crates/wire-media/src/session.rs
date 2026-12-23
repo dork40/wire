@@ -11,6 +11,7 @@ use tokio::sync::mpsc::error::TryRecvError;
 use tokio::time::timeout;
 
 use crate::clock::now_us;
+use crate::feedback::Far;
 use crate::quality::{Quality, Wish};
 use crate::transport::{Incoming, Outgoing, Request};
 use crate::video::{Coding, Result, Settings, Source, Viewer};
@@ -46,6 +47,8 @@ pub struct Report {
     pub total_longest_gap_ms: f64,
     pub total: u64,
     pub megabits: f64,
+    /// Only when sending: what is known about the picture on the other side.
+    pub far: Option<Far>,
 }
 
 #[derive(Default)]
@@ -58,6 +61,7 @@ struct Counter {
     count: u64,
     engine: &'static str,
     settings: Option<Settings>,
+    far: Option<Arc<Mutex<Far>>>,
 }
 
 impl Counter {
@@ -90,6 +94,7 @@ impl Counter {
         let gaps = self.recent.iter().zip(self.recent.iter().skip(1)).map(|(a, b)| b - a);
         Report {
             engine: self.engine,
+            far: self.far.as_ref().map(|far| *far.lock().unwrap_or_else(PoisonError::into_inner)),
             settings: self.settings,
             fps: self.recent.len().saturating_sub(1) as f64 / recent,
             longest_gap_ms: gaps.max().unwrap_or(0) as f64 / 1000.0,
@@ -185,6 +190,7 @@ fn sending(
             _ => std::thread::sleep(Duration::from_millis(5)),
         }
     }
+    shared.counter().far = Some(link.far.clone());
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let mut quality = Quality::new(wish, original, link.high_profile);
     let mut software = false;

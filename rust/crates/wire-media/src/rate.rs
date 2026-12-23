@@ -67,6 +67,11 @@ impl Rate {
         self.highest
     }
 
+    /// Less is not possible.
+    pub fn lowest(&self) -> bool {
+        self.current <= LOWEST
+    }
+
     pub fn low(&self) -> bool {
         self.current <= LOW
     }

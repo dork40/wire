@@ -34,6 +34,7 @@ struct Pair {
     sending: mpsc::Receiver<Event>,
     watching: mpsc::Receiver<Event>,
     seen: Arc<Mutex<Seen>>,
+    damaged: Arc<tokio::sync::Notify>,
 }
 
 async fn pair(open: OpenSource, wish: Wish) -> Pair {
@@ -41,6 +42,7 @@ async fn pair(open: OpenSource, wish: Wish) -> Pair {
     let (pending, offer) = transport::offer(&servers, 10_000_000, false).await.unwrap();
     let (incoming, answer) = transport::answer(&offer, &servers).await.unwrap();
     let outgoing = pending.accept(&answer).unwrap();
+    let damaged = incoming.damaged.clone();
     let (tell_sender, sending) = events();
     let (tell_viewer, watching) = events();
     let seen = Arc::new(Mutex::new(Seen::default()));
@@ -52,6 +54,7 @@ async fn pair(open: OpenSource, wish: Wish) -> Pair {
         sending,
         watching,
         seen,
+        damaged,
     }
 }
 
@@ -165,6 +168,62 @@ async fn nothing_is_captured_before_the_viewer_is_connected() {
     let asked = Instant::now();
     drop(sender);
     assert!(asked.elapsed() < Duration::from_millis(200));
+}
+
+/// Its keyframes do not come through between two moments, as on a line that is full.
+struct Lossy(MadeUp, Instant);
+
+impl Source for Lossy {
+    fn next(&mut self, limit: Duration) -> Result<Option<Encoded>> {
+        self.0.next(limit)
+    }
+    fn want_keyframe(&mut self) {
+        if !(Duration::from_secs(3)..Duration::from_millis(4600)).contains(&self.1.elapsed()) {
+            self.0.want_keyframe();
+        }
+    }
+    fn change(&mut self, settings: Settings) -> Result<()> {
+        // The new encoder would begin with a keyframe.
+        if self.1.elapsed() > Duration::from_millis(4600) { self.0.change(settings) } else { Ok(()) }
+    }
+    fn settings(&self) -> Settings {
+        self.0.settings()
+    }
+    fn software(&self) -> bool {
+        true
+    }
+    fn cost(&self) -> Duration {
+        self.0.cost()
+    }
+    fn engine(&self) -> &'static str {
+        "lossy"
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sender_learns_that_the_picture_stands_still_over_there_and_sends_less() {
+    let open: OpenSource =
+        Box::new(|settings, _, _| Ok(Box::new(Lossy(MadeUp::open(SIZE, settings)?, Instant::now()))));
+    let pair = pair(open, SMALL).await;
+    wait_for(&pair.watching, |event| matches!(event, Event::Started(_)));
+    tokio::time::sleep(Duration::from_millis(3200)).await;
+    let sender = pair.sender.as_ref().unwrap();
+    assert_eq!(sender.report().far.unwrap().waits, 0);
+    // The viewer lost something.
+    pair.damaged.notify_one();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let (report, watching) = (sender.report(), pair.viewer.as_ref().unwrap().report());
+    let far = report.far.unwrap();
+    println!("{far:?}, the viewer says {:.0} ms", watching.longest_gap_ms);
+    assert_eq!(far.waits, 1);
+    let wait = far.longest_wait.as_secs_f64() * 1000.0;
+    assert!(
+        wait > 800.0 && (wait - watching.longest_gap_ms).abs() < 300.0,
+        "{wait}, really {}",
+        watching.longest_gap_ms
+    );
+    assert!(report.settings.unwrap().bitrate < 2_000_000, "{:?}", report.settings);
+    assert!(watching.far.is_none());
 }
 
 /// One picture, then nothing moves.
