@@ -17,6 +17,7 @@ import wire
 
 def make_client(directory: Path) -> wire.Wire:
     client = wire.Wire.__new__(wire.Wire)
+    client.received_ids = {}
     client.history_lock = threading.Lock()
     client.history_key = wire.Fernet.generate_key()
     client.name = "alice"

@@ -1753,6 +1753,7 @@ class Wire:
         self.history_lock = threading.Lock()
         self.contacts_lock = threading.RLock()
         self.peers: dict[str, Peer] = {}
+        self.received_ids: dict[str, dict[str, None]] = {}
         self.room: Optional[str] = None
         self.listener: Optional[socket.socket] = None
         self.server: Optional[socket.socket] = None
@@ -1779,6 +1780,8 @@ class Wire:
         self.incoming_files: dict[str, dict] = {}
         self.pending_shares: dict[str, dict] = {}
         self.webrtc_shares: dict[str, WebRTCShare] = {}
+        # Shares we are WATCHING (also in webrtc_shares); our own share and a viewed one can run at once.
+        self.viewing_shares: set[str] = set()
         self.share_peers: dict[str, str] = {}
         self.share_viewers: dict[str, mp.Process] = {}
         self.share_viewer_stops: dict[str, object] = {}
@@ -3301,7 +3304,7 @@ class Wire:
         options = options or {}
         if os.name != "nt" and os.environ.get("WAYLAND_DISPLAY") and not wayland_capture_available():
             raise ValueError("Wayland screen sharing needs wf-recorder (wlroots/Hyprland/Sway); install it and try again")
-        if self.webrtc_shares:
+        if any(sid not in self.viewing_shares for sid in self.webrtc_shares):
             raise ValueError("you are already sharing a screen")
         share_id = uuid.uuid4().hex
         resolution = options.get("res") or STREAM_RESOLUTIONS[self.settings["stream_resolution"]]
@@ -3325,7 +3328,7 @@ class Wire:
             window_hwnd = None  # Linux capture looks the window up by title
         if self.settings.get("stream_source") == "window" and not window_name and "monitor" not in options:
             raise ValueError("choose an application window in /setting before sharing")
-        media = WebRTCShare(lambda _: None, lambda _: None, lambda state: say(f"screen share: {state}"), *resolution, fps, monitor, self.settings["stream_codec"], STREAM_BITRATES[self.settings["stream_bitrate"]] * 1_000_000, self.settings["stream_hardware"], quality == "auto", system_audio, window_name, window_hwnd)
+        media = WebRTCShare(lambda _: None, lambda _: None, lambda state: self.own_share_state(share_id, state), *resolution, fps, monitor, self.settings["stream_codec"], STREAM_BITRATES[self.settings["stream_bitrate"]] * 1_000_000, self.settings["stream_hardware"], quality == "auto", system_audio, window_name, window_hwnd)
         self.webrtc_shares[share_id] = media
         self.share_peers[share_id] = peer.name
         try:
@@ -3338,29 +3341,36 @@ class Wire:
             raise
         say(f"WebRTC screen-share offer sent to {peer.name}; waiting for them to accept")
 
-    def stop_screen_share(self) -> None:
-        """Cancel an unanswered offer or end an active share immediately."""
-        had_webrtc = bool(self.webrtc_shares)
+    def own_share_state(self, share_id: str, state: str) -> None:
+        say(f"screen share: {state}")
+        if state in ("closed", "failed") and share_id in self.webrtc_shares:
+            # Their side vanished: without this the next /share said "already sharing". Not on this
+            # thread, it is the one that closes the connection.
+            self.start_worker(self.stop_share_id, share_id)
+
+    def drop_unanswered_shares(self, peer: Peer) -> None:
+        """The room is gone, and with it an offer nobody accepted yet."""
         for share_id, media in list(self.webrtc_shares.items()):
-            peer_name = self.share_peers.get(share_id)
-            peer = self.peers.get(str(peer_name).lower()) if peer_name else None
+            if share_id not in self.viewing_shares and media.stats.state == "new" \
+                    and str(self.share_peers.get(share_id, "")).lower() == peer.name.lower():
+                self.stop_share_id(share_id)
+                say("screen share offer withdrawn: the connection was lost")
+
+    def stop_screen_share(self) -> None:
+        """End your own share or its unanswered offer. Without one, stop watching theirs."""
+        own = [share_id for share_id in list(self.webrtc_shares) if share_id not in self.viewing_shares]
+        targets = own or list(self.webrtc_shares)
+        if not targets:
+            say("no screen share is active")
+            return
+        for share_id in targets:
+            peer = self.peers.get(str(self.share_peers.get(share_id, "")).lower())
             if peer:
                 try: peer.send_control({"kind": "webrtc_stop", "id": share_id})
                 except (OSError, ConnectionError): pass
-            media.close()
-        self.webrtc_shares.clear()
-        self.share_peers.clear()
-        for stop in list(self.share_viewer_stops.values()):
-            stop.set()
-        for viewer in list(self.share_viewers.values()):
-            if viewer.is_alive(): viewer.join(timeout=3)
-            if viewer.is_alive(): viewer.terminate()
-        self.share_viewers.clear()
-        self.share_viewer_stops.clear()
-        if not had_webrtc:
-            say("no screen share is active")
-            return
-        say("screen share stopped")
+            self.stop_share_id(share_id)
+        watching = any(share_id in self.viewing_shares for share_id in self.webrtc_shares)
+        say("screen share stopped" + ("; you are still watching theirs (/share stop again closes it)" if own and watching else ""))
 
     def answer_share_offer(self, code: str, accept: bool) -> None:
         matches = [key for key in self.pending_shares if key.startswith(code.lower())]
@@ -3399,6 +3409,7 @@ class Wire:
             say(f"screen share: {status}")
             if status in ("closed", "failed", "stream ended"): stream_ended.set()
         media = WebRTCShare(lambda _: None, on_frame, on_state, *(offer.get("resolution") or [1280, 720]), int(offer.get("fps", 30)), codec=offer.get("codec", "auto"))
+        self.viewing_shares.add(share_id)
         self.webrtc_shares[share_id] = media
         self.share_peers[share_id] = peer.name
         try:
@@ -3419,6 +3430,7 @@ class Wire:
             say(f"screen share failed: {exc}")
             report_background_failure("screen share", exc)
         finally:
+            self.viewing_shares.discard(share_id)
             self.share_viewers.pop(share_id, None)
             self.share_viewer_stops.pop(share_id, None)
             self.share_peers.pop(share_id, None)
@@ -4149,6 +4161,10 @@ class Wire:
             return
         message_id = packet.get("id") if valid_transfer_id(packet.get("id")) else uuid.uuid4().hex
         reply_to = packet.get("reply_to") if valid_transfer_id(packet.get("reply_to")) else None
+        if self.already_received(peer.name, message_id):
+            # Its receipt got lost with a dropped connection, so they sent it again: answer, but show it once.
+            peer.send_control({"kind": "message_read", "id": message_id})
+            return
         self.record_history(peer.name, peer.name, text, message_id, reply_to)
         # Wire renders incoming room messages immediately, so that is the
         # honest moment to acknowledge them as read. One receipt is enough:
@@ -4160,6 +4176,20 @@ class Wire:
         redraw_prompt()
         if self.notifications_allowed():
             toast(f"new message from {peer.name}")
+
+    def already_received(self, name: str, message_id: str) -> bool:
+        """True when this person's message was shown before (also before a restart, if history is kept)."""
+        key = name.lower()
+        seen = self.received_ids.get(key)
+        if seen is None:
+            seen = self.received_ids[key] = {str(record.get("id")): None for record in self.read_history(name)[-1000:]
+                                             if str(record.get("from", "")).lower() == key}
+        if message_id in seen:
+            return True
+        seen[message_id] = None
+        while len(seen) > 1000:
+            del seen[next(iter(seen))]
+        return False
 
     def apply_message_control(self, peer: Peer, control: dict) -> None:
         message_id = control.get("id")
@@ -4221,6 +4251,7 @@ class Wire:
             self.drop_call(peer)
             if not self.closing.is_set() and (was_room or not link):
                 say(f"\n{peer.name} disconnected")
+                self.drop_unanswered_shares(peer)
 
     # -- peer-to-peer connections ------------------------------------------
     def p2p_allowed(self, name: str) -> bool:
@@ -5051,7 +5082,7 @@ HELP_SECTIONS = [
         ("/share accept|decline <code>", "Answer a screen-share request."),
         ("/share pause|resume", "Freeze or continue your outgoing picture."),
         ("/share stats", "fps, encoder, bitrate, loss and latency."),
-        ("/share stop", "End the share (/share close works too)."),
+        ("/share stop", "End your share, or stop watching theirs (/share close works too)."),
     ]),
     ("GROUPS", [
         ("/group list", "Your groups and who is online."),

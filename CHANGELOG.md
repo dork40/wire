@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- You can share your screen while watching the other person's.
+- `/share stop` ends only your own share and leaves theirs open. When you are not
+  sharing, it closes the share you are watching.
+- After the other side vanished during your share, `/share` works again without
+  `/share stop` first.
+- A message that is sent again after a dropped connection is shown once.
 - A contacts or history file that cannot be read is no longer treated as empty
   and saved over. Wire tells you, saves a copy next to it
   (`<file>.unreadable-...`), and leaves the bytes alone. Damaged history: new

@@ -303,6 +303,7 @@ class UnansweredCallTests(Voice):
         self.apps = {}
         for name in ("ann", "bob"):
             app = self.apps[name] = wire.Wire.__new__(wire.Wire)
+            app.webrtc_shares, app.viewing_shares, app.share_peers = {}, set(), {}
             app.name, app.settings, app.voice_hub = name, wire.parse_settings({}), None
             app.calls, app.peers, app.links = {}, {}, {}
             app.refresh_typing_status = lambda: None
