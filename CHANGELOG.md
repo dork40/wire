@@ -10,6 +10,10 @@
 - After the other side vanished during your share, `/share` works again without
   `/share stop` first.
 - A message that is sent again after a dropped connection is shown once.
+- `/open` or `/accept` typed again while the first try is still running now starts
+  over. Before, the second try hung on the lost first one and usually failed too.
+- `/login` with another name while signed in asks you to `/logout` first. Before,
+  open rooms stayed open and the others still saw the old name.
 - A contacts or history file that cannot be read is no longer treated as empty
   and saved over. Wire tells you, saves a copy next to it
   (`<file>.unreadable-...`), and leaves the bytes alone. Damaged history: new
