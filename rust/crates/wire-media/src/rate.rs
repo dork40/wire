@@ -3,7 +3,12 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-const LOWEST: u32 = 400_000;
+/// The pacer lets out what the estimate says, which can be less than any limit set here. An encoder that makes more than that fills the
+/// queue again and again, so this is low.
+const LOWEST: u32 = 150_000;
+/// Nothing is known about the line yet. Too much here fills the queue of a mobile cell with seconds of pictures, and the
+/// sender hears about it only after the same seconds. A good line gets more after a moment.
+const START: u32 = 1_000_000;
 const LOW: u32 = 1_500_000;
 /// The rest is for repeated packets, headers and keyframes.
 const SHARE_OF_ESTIMATE: f64 = 0.8;
@@ -16,6 +21,9 @@ const CONGESTED: f64 = 0.25;
 const SHARE_WHILE_FALLING: f64 = 0.4;
 const PAUSE_DOWN: Duration = Duration::from_millis(500);
 const PAUSE_UP: Duration = Duration::from_secs(2);
+/// Until something was too much for the first time.
+const FIRST_PAUSE_UP: Duration = Duration::from_millis(700);
+const FIRST_STEADY: Duration = Duration::from_millis(300);
 /// After going up was a mistake the pause doubles, up to this.
 const LONGEST_PAUSE_UP: Duration = Duration::from_secs(6);
 /// Going up was a mistake when it has to be taken back within this time.
@@ -44,6 +52,8 @@ pub struct Rate {
     recent: VecDeque<(Instant, u64)>,
     congested: Option<Instant>,
     asked: Option<Instant>,
+    /// Nothing has been too much so far.
+    beginning: bool,
     /// The bitrate that was too much, since when, and for how long that counts.
     too_much: Option<(f64, Instant, Duration)>,
 }
@@ -59,8 +69,18 @@ impl Rate {
             recent: VecDeque::new(),
             congested: None,
             asked: None,
+            beginning: false,
             too_much: None,
         }
+    }
+
+    /// For a line nobody knows yet.
+    pub fn careful(highest: u32) -> Rate {
+        Rate { current: highest.min(START), beginning: true, ..Rate::new(highest) }
+    }
+
+    pub fn current(&self) -> u32 {
+        self.current
     }
 
     pub fn highest(&self) -> u32 {
@@ -86,10 +106,12 @@ impl Rate {
     pub fn decide(&mut self, now: Instant) -> Option<u32> {
         let latest = self.recent.back()?.1;
         // The last one before the window still held when it began.
-        while self.recent.get(1).is_some_and(|(at, _)| now.saturating_duration_since(*at) >= STEADY) {
+        let (steady_for, pause_up) =
+            if self.beginning { (FIRST_STEADY, FIRST_PAUSE_UP) } else { (STEADY, self.pause_up) };
+        while self.recent.get(1).is_some_and(|(at, _)| now.saturating_duration_since(*at) >= steady_for) {
             self.recent.pop_front();
         }
-        let held = now.saturating_duration_since(self.recent.front()?.0) >= STEADY;
+        let held = now.saturating_duration_since(self.recent.front()?.0) >= steady_for;
         let steady = self.recent.iter().map(|(_, estimate)| *estimate).min()?;
         let believe = self.congested.is_none_or(|at| now.saturating_duration_since(at) >= STILL_FALLING);
 
@@ -105,7 +127,7 @@ impl Rate {
         }
         let better = wanted(steady).min(self.next_step(now));
         let worth_it = better > current * UP || better >= f64::from(self.highest) && self.current < self.highest;
-        if !(worth_it && held && believe && since >= self.pause_up) {
+        if !(worth_it && held && believe && since >= pause_up) {
             return None;
         }
         self.current = better as u32;
@@ -129,6 +151,7 @@ impl Rate {
     }
 
     fn down(&mut self, bitrate: u32, now: Instant) {
+        self.beginning = false;
         self.pause_up = match self.went_up.take() {
             Some(at) if now.saturating_duration_since(at) < MISTAKE => (self.pause_up * 2).min(LONGEST_PAUSE_UP),
             Some(_) => PAUSE_UP,
@@ -164,9 +187,10 @@ impl Rate {
     /// Whether to find out now if the network carries more. Without that the estimate stays where it is, because it only
     /// grows with what is sent.
     pub fn ask_for_more(&mut self, now: Instant) -> bool {
-        let pause = ASK_EVERY.max(self.pause_up / 2);
+        let every = if self.beginning { FIRST_PAUSE_UP } else { ASK_EVERY };
+        let pause = if self.beginning { every } else { every.max(self.pause_up / 2) };
         let recently = |at: Option<Instant>, pause| at.is_some_and(|at| now.saturating_duration_since(at) < pause);
-        if self.current >= self.highest || recently(self.changed, ASK_EVERY) || recently(self.asked, pause) {
+        if self.current >= self.highest || recently(self.changed, every) || recently(self.asked, pause) {
             return false;
         }
         self.asked = Some(now);
@@ -194,7 +218,7 @@ mod tests {
         assert_eq!(rate.decide(after(3400)), None);
         assert_eq!(rate.decide(after(3500)), Some(8_000_000), "held, without another estimate");
         assert_eq!(rate.decide(after(5500)), Some(16_000_000), "at most twice as much at a time");
-        assert_eq!(rate.estimate(0, after(9000)), Some(400_000));
+        assert_eq!(rate.estimate(0, after(9000)), Some(150_000));
     }
 
     #[test]
@@ -223,6 +247,22 @@ mod tests {
         rate.estimate(10 * M, after(3100));
         assert_eq!(rate.decide(after(6900)), None);
         assert_eq!(rate.decide(after(7000)), Some(8_000_000));
+    }
+
+    #[test]
+    fn begins_low_and_climbs_quickly_until_something_was_too_much() {
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let mut rate = Rate::careful(20_000_000);
+        assert_eq!(rate.current(), 1_000_000);
+        rate.estimate(40 * M, start);
+        let up: Vec<_> = (0..60).filter_map(|n| rate.decide(after(n * 100))).collect();
+        assert_eq!(up, [2_000_000, 4_000_000, 8_000_000, 16_000_000, 20_000_000]);
+        let mut rate = Rate::careful(20_000_000);
+        rate.congested(start);
+        rate.estimate(40 * M, start);
+        assert_eq!(rate.decide(after(2400)), None);
+        assert_eq!(Rate::careful(600_000).current(), 600_000, "never above what was chosen");
     }
 
     #[test]

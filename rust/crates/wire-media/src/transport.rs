@@ -75,6 +75,8 @@ pub struct Outgoing {
     pub sound: mpsc::Sender<Vec<u8>>,
     pub requests: mpsc::UnboundedReceiver<Request>,
     pub high_profile: bool,
+    /// The bitrate to begin with.
+    pub start: u32,
     /// What is known about the picture on the other side.
     pub far: Arc<Mutex<Far>>,
 }
@@ -159,7 +161,7 @@ pub async fn offer_in(
 ) -> Result<(PendingShare, String)> {
     let network = Network::open(servers).await.map_err(text)?;
     // Rate keeps a reserve below the estimate; this makes the first estimate just good enough.
-    let start = Bitrate::bps(u64::from(bitrate) * 13 / 10);
+    let start = Bitrate::bps(u64::from(Rate::careful(bitrate).current()) * 13 / 10);
     let mut rtc = builder(coding).enable_bwe(Some(start)).set_bwe_smoothing(false).build(Instant::now());
     network.add_candidates(&mut rtc);
     let mut change = rtc.sdp_api();
@@ -201,13 +203,14 @@ impl PendingShare {
             let mut opus = params.filter(|p| p.spec().codec == Codec::Opus && remote.contains(&p.pt()));
             Some((mid, opus.next()?.pt()))
         });
-        let rate = Rate::new(self.bitrate);
+        let rate = Rate::careful(self.bitrate);
+        let start = rate.current();
         let driver = Driver::new(self.rtc, self.network);
         let feedback = Feedback::default();
         let far = feedback.far();
         let sound_out = (opus, from_speakers);
         tokio::spawn(driver.send((self.mid, pt), from_encoder, sound_out, to_encoder, (rate, feedback)));
-        Ok(Outgoing { pictures, sound, requests, high_profile, far })
+        Ok(Outgoing { pictures, sound, requests, high_profile, far, start })
     }
 }
 
