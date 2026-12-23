@@ -927,6 +927,8 @@ pub struct Rtc {
     session: Session,
     remote_fingerprint: Option<Fingerprint>,
     remote_addrs: Vec<SocketAddr>,
+    /// Wire: see `take_new_address`.
+    new_address: bool,
     send_addr: Option<SendAddr>,
     need_init_time: bool,
     last_now: Instant,
@@ -1305,6 +1307,7 @@ impl Rtc {
             stats: config.stats_interval.map(Stats::new),
             remote_fingerprint: None,
             remote_addrs: vec![],
+            new_address: false,
             send_addr: None,
             need_init_time: true,
             last_now: start,
@@ -1420,6 +1423,18 @@ impl Rtc {
         // ICE is an external crate and can't take a `Wake`; see above.
         self.wake_all();
         self.ice.add_remote_candidate(c);
+    }
+
+    /// Wire: whether the peer has been heard at an address it had not used before, since the last call. Only packets with the
+    /// peer's ICE password count.
+    pub fn take_new_address(&mut self) -> bool {
+        std::mem::take(&mut self.new_address)
+    }
+
+    /// Wire: tries all pairs of addresses again, also those given up, and forgets which one was in use.
+    pub fn check_paths_again(&mut self) {
+        self.wake_all();
+        self.ice.recreate_candidate_pairs();
     }
 
     /// Checks if we are connected.
@@ -1646,6 +1661,7 @@ impl Rtc {
                 IceAgentEvent::DiscoveredRecv { proto, source } => {
                     debug!("ICE remote address: {:?}/{:?}", Pii(source), proto);
                     self.remote_addrs.push(source);
+                    self.new_address = true;
                     while self.remote_addrs.len() > 20 {
                         self.remote_addrs.remove(0);
                     }

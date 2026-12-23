@@ -2,13 +2,14 @@
 # Two home networks behind routers, on a small internet of their own. Run inside `unshare -rnm`:
 # nothing here can touch, or be reached from, the computer's real network.
 #
-#   nat_lab.sh open|relay-only <command...>
+#   nat_lab.sh open|relay-only|lan <command...>
 #
 #   netns a 192.168.11.2 -- nata 203.0.113.11 --+
 #                                               +-- 203.0.113.1 (this shell: servers)
 #   netns b 192.168.12.2 -- natb 203.0.113.12 --+
 #
 # With relay-only the routers forward to and from 203.0.113.1 and nowhere else.
+# With lan there are no routers: a is 203.0.113.11 and b is 203.0.113.12.
 set -e
 paths=$1
 shift
@@ -28,7 +29,18 @@ ip link add nowhere type dummy
 ip link set nowhere up
 ip route add default dev nowhere
 number=11
-for side in a b; do
+if [ "$paths" = lan ]; then
+    for side in a b; do
+        ip netns add $side
+        ip link add wan$side type veth peer name eth0 netns $side
+        ip link set wan$side master br0 up
+        ip -n $side addr add 203.0.113.$number/24 dev eth0
+        ip -n $side link set lo up
+        ip -n $side link set eth0 up
+        number=$((number + 1))
+    done
+fi
+for side in $([ "$paths" = lan ] || echo a b); do
     ip netns add $side
     ip netns add nat$side
     ip link add wan$side type veth peer name wan netns nat$side

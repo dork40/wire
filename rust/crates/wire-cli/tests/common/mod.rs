@@ -342,6 +342,24 @@ pub fn chat(one: &mut Client, two: &mut Client) {
     one.wait(&format!("{} > réponse 🙂", two.name));
 }
 
+/// Runs this same test again inside nat_lab.sh. True when we are already there.
+pub fn in_net_lab(paths: &str, test: &str) -> bool {
+    if std::env::var_os("WIRE_LAB").is_some() {
+        return true;
+    }
+    let status = Command::new("unshare")
+        .args(["-rnm", "sh"])
+        .arg(checkout("rust/crates/wire-cli/tests/nat_lab.sh"))
+        .arg(paths)
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--include-ignored", "--nocapture"])
+        .env("WIRE_LAB", "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    false
+}
+
 /// `first` sorts lower and therefore creates the WebRTC offer; `second` answers.
 pub fn friends_and_chat(first: Program, second: Program) {
     friends_and_chat_in([None, None], first, second, Server::start(), "");

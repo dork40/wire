@@ -26,6 +26,8 @@ pub(super) fn webrtc_transport_config(local_max_message_size: u32) -> Arc<Transp
         TransportConfig::default()
             .with_max_init_retransmits(None)
             .with_max_data_retransmits(None)
+            // Wire: after an outage the pause between attempts would have grown to a minute.
+            .with_rto_max_ms(3000)
             .with_max_receive_buffer_size(max_receive_buffer_size)
             .with_max_receive_message_size(max_receive_message_size),
     )

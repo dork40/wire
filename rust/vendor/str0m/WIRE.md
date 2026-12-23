@@ -20,5 +20,11 @@ Added, marked `Wire:` in the source (`register_nack.rs`, `register.rs`, `receive
 - `StreamRx::round_trip`: the round trip time measured from answered repeat requests when the other side sends no
   reports for it (aiortc does not). Retries then come after 15 ms instead of 45 ms on a 10 ms path.
 
+For changing networks (`lib.rs`, `sctp/snap.rs`), tested by `wire-cli/tests/moving.rs`:
+
+- `Rtc::take_new_address`: the peer speaks from an address it had not used before.
+- `Rtc::check_paths_again`: ICE forgets pairs of addresses after about 20 s without an answer; this brings them back.
+- The longest pause between SCTP's attempts is 3 s instead of 60 s.
+
 To update: copy the new version, apply the changes, run the share benchmark with loss. If str0m makes them
 configurable, delete this folder and the `[patch]` in `rust/Cargo.toml`.

@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
@@ -28,6 +28,10 @@ const SEND_BUFFER: usize = 1024 * 1024;
 const LOW_WATER: usize = 256 * 1024;
 /// ICE may lose the path for a moment (Wi-Fi roaming) and find it again.
 const RECONNECT_GRACE: Duration = Duration::from_secs(15);
+/// The same with a peer who follows us into another network, and we them (`MOVES` in the hello). Time to get there.
+const MOVING_GRACE: Duration = Duration::from_secs(120);
+/// While there is no path, all of them are tried again this often.
+const TRY_AGAIN: Duration = Duration::from_secs(4);
 /// Messages the owner has not taken yet. Above this we stop reading and SCTP slows the peer down.
 const INCOMING_LIMIT: usize = 512;
 /// The largest voice message the Python client takes.
@@ -47,6 +51,48 @@ pub struct Link {
     /// The packets go through a TURN server, ours or the peer's.
     pub relayed: bool,
     pub voice: Voice,
+    pub(crate) path: Path,
+    /// Bytes given to `sender` so far, for comparing with `Path::arrived`.
+    pub(crate) given: u64,
+}
+
+/// What the owner and the task of a connection tell each other about the way to the peer.
+#[derive(Clone, Default)]
+pub(crate) struct Path(Arc<PathState>);
+
+#[derive(Default)]
+struct PathState {
+    patient: AtomicBool,
+    lost: AtomicBool,
+    changed: Notify,
+    /// How many of the bytes from `Link::sender` have arrived for certain.
+    arrived: AtomicU64,
+}
+
+impl Path {
+    /// The peer can follow us into another network: worth waiting for.
+    pub fn be_patient(&self) {
+        self.0.patient.store(true, Ordering::Relaxed);
+    }
+
+    pub fn lost(&self) -> bool {
+        self.0.lost.load(Ordering::Relaxed)
+    }
+
+    /// Resolves when `lost` may have changed.
+    pub async fn changed(&self) {
+        self.0.changed.notified().await;
+    }
+
+    pub fn arrived(&self) -> u64 {
+        self.0.arrived.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_lost(&self, lost: bool) {
+        if self.0.lost.swap(lost, Ordering::Relaxed) != lost {
+            self.0.changed.notify_one();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -58,7 +104,8 @@ impl Link {
         let (_, voice_receiver) = mpsc::channel(8);
         let (ready, wanted) = (Arc::default(), Arc::default());
         let voice = Voice { sender: voice_sender, receiver: voice_receiver, ready, wanted };
-        (Link { sender, receiver, unread: Decoder::default(), relayed: false, voice }, sent, to_us)
+        let path = Path::default();
+        (Link { sender, receiver, unread: Decoder::default(), relayed: false, voice, path, given: 0 }, sent, to_us)
     }
 }
 
@@ -171,6 +218,7 @@ enum Step {
     Speak(Option<Vec<u8>>),
     Deliver,
     Tick,
+    Look,
     GiveUp,
 }
 
@@ -193,6 +241,10 @@ struct Driver {
     outgoing: VecDeque<u8>,
     incoming: VecDeque<Vec<u8>>,
     lost_at: Option<Instant>,
+    tried: Instant,
+    path: Path,
+    /// Bytes taken from the owner.
+    taken: u64,
     /// Set when the owner has gone.
     close_by: Option<Instant>,
     said_goodbye: bool,
@@ -214,6 +266,7 @@ impl Driver {
             ready: voice_ready.clone(),
             wanted: voice_wanted.clone(),
         };
+        let path = Path::default();
         Driver {
             offerer: endpoint.offerer,
             voice: None,
@@ -225,7 +278,18 @@ impl Driver {
             network: endpoint.network,
             peer_relays: endpoint.peer_relays,
             opened: Some(opened),
-            link: Some(Link { sender, receiver, unread: Decoder::default(), relayed: false, voice }),
+            link: Some(Link {
+                sender,
+                receiver,
+                unread: Decoder::default(),
+                relayed: false,
+                voice,
+                path: path.clone(),
+                given: 0,
+            }),
+            path,
+            taken: 0,
+            tried: Instant::now(),
             channel: None,
             from_owner,
             to_owner,
@@ -251,7 +315,10 @@ impl Driver {
             if self.write_piece()? || self.finish_closing()? {
                 continue;
             }
-            let give_up = self.close_by.or(self.lost_at.map(|at| at + RECONNECT_GRACE));
+            self.note_arrived();
+            let patience = if self.path.0.patient.load(Ordering::Relaxed) { MOVING_GRACE } else { RECONNECT_GRACE };
+            let give_up = self.close_by.or(self.lost_at.map(|at| at + patience));
+            let look = self.network.next_look();
             let step = tokio::select! {
                 datagram = self.network.receive(), if self.incoming.len() < INCOMING_LIMIT => Step::Datagram(datagram),
                 data = self.from_owner.recv(), if self.channel.is_some() && self.close_by.is_none() && self.outgoing.is_empty() => Step::Send(data),
@@ -265,6 +332,7 @@ impl Driver {
                 }
                 () = sleep_until(give_up.unwrap_or(deadline).into()), if give_up.is_some() => Step::GiveUp,
                 () = abandoned(&mut self.opened), if self.opened.is_some() => Step::GiveUp,
+                () = sleep_until(look.into()), if self.channel.is_some() => Step::Look,
                 () = sleep_until(deadline.into()) => Step::Tick,
             };
             match step {
@@ -273,9 +341,16 @@ impl Driver {
                     if let Ok(contents) = data.as_slice().try_into() {
                         let receive = Receive { proto: Protocol::Udp, source, destination: local, contents };
                         self.rtc.handle_input(Input::Receive(Instant::now(), receive))?;
+                        // The peer has moved. The old path would look usable for another 20 s.
+                        if self.rtc.take_new_address() && self.channel.is_some() {
+                            self.try_all_paths();
+                        }
                     }
                 }
-                Step::Send(Some(data)) => self.outgoing.extend(data),
+                Step::Send(Some(data)) => {
+                    self.taken += data.len() as u64;
+                    self.outgoing.extend(data);
+                }
                 Step::Send(None) => self.close_by = Some(Instant::now() + CLOSE_DRAIN),
                 Step::OpenVoice => {
                     let reliability = Reliability::MaxRetransmits { retransmits: 0 };
@@ -295,6 +370,12 @@ impl Driver {
                 Step::Speak(None) => self.voice_from_owner = None,
                 Step::Deliver => {}
                 Step::Tick => self.rtc.handle_input(Input::Timeout(Instant::now()))?,
+                Step::Look => {
+                    let moved = self.network.look(&mut self.rtc).await;
+                    if moved || (self.lost_at.is_some() && self.tried.elapsed() > TRY_AGAIN) {
+                        self.try_all_paths();
+                    }
+                }
                 // The peer is too slow to take the rest. Say goodbye, or it waits for the connection to time out.
                 Step::GiveUp if self.close_by.is_some() && !self.said_goodbye => {
                     self.said_goodbye = true;
@@ -326,6 +407,7 @@ impl Driver {
         match event {
             Event::ChannelOpen(id, label) if self.channel.is_none() && label != VOICE_CHANNEL => {
                 self.channel = Some(id);
+                self.rtc.take_new_address(); // Those of the beginning are no news.
                 if let Some(mut channel) = self.rtc.channel(id) {
                     channel.set_buffered_amount_low_threshold(LOW_WATER);
                 }
@@ -349,9 +431,26 @@ impl Driver {
             Event::Closed => self.closed = true,
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
                 self.lost_at.get_or_insert_with(Instant::now);
+                self.path.set_lost(true);
             }
-            Event::IceConnectionStateChange(_) => self.lost_at = None,
+            Event::IceConnectionStateChange(IceConnectionState::Connected | IceConnectionState::Completed) => {
+                self.lost_at = None;
+                self.path.set_lost(false);
+            }
             _ => {}
+        }
+    }
+
+    fn try_all_paths(&mut self) {
+        self.tried = Instant::now();
+        self.rtc.check_paths_again();
+    }
+
+    /// Everything taken so far has arrived when SCTP waits for no confirmation any more.
+    fn note_arrived(&mut self) {
+        let waiting = self.channel.and_then(|id| self.rtc.channel(id)).map(|mut channel| channel.buffered_amount());
+        if waiting == Some(0) && self.outgoing.is_empty() {
+            self.path.0.arrived.store(self.taken, Ordering::Relaxed);
         }
     }
 

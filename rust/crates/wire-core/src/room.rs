@@ -133,6 +133,11 @@ impl Room {
         &self.session
     }
 
+    /// See `History::undelivered`.
+    pub fn undelivered(&mut self, ids: &[String]) -> Result<usize> {
+        self.history.undelivered(ids)
+    }
+
     pub fn history(&self) -> &[Record] {
         self.history.records()
     }
@@ -279,6 +284,7 @@ impl Room {
                     if news {
                         record.delivered = true;
                         record.read |= read;
+                        record.undelivered = false;
                     }
                     news
                 })?;
@@ -433,6 +439,22 @@ mod tests {
         let receipt = deliver(&mut a, &received.reply.unwrap());
         assert_eq!(receipt.event, Some(RoomEvent::Read { id }));
         assert!(a.history()[0].read && a.history()[0].delivered);
+    }
+
+    #[test]
+    fn only_what_was_not_confirmed_is_marked_as_not_delivered() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut a, mut b) = rooms(folder.path());
+        let (read, wire) = a.send("read", None).unwrap();
+        let receipt = deliver(&mut b, &wire).reply.unwrap();
+        deliver(&mut a, &receipt);
+        let (lost, late) = a.send("lost", None).unwrap();
+        assert_eq!(a.undelivered(&[read, lost]).unwrap(), 1);
+        assert_eq!(a.history().iter().map(|record| record.undelivered).collect::<Vec<_>>(), [false, true]);
+        // It arrives after all.
+        let receipt = deliver(&mut b, &late).reply.unwrap();
+        deliver(&mut a, &receipt);
+        assert!(!a.history()[1].undelivered && a.history()[1].read);
     }
 
     #[test]

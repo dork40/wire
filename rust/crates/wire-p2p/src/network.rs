@@ -2,7 +2,7 @@
 //! through STUN, and a TURN relay for when no direct path exists.
 use std::collections::VecDeque;
 use std::future::pending;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,10 @@ const STUN_LIMIT: Duration = Duration::from_secs(2);
 const STUN_REST: Duration = Duration::from_millis(250);
 const TURN_LIMIT: Duration = Duration::from_secs(4);
 const DATAGRAMS: usize = 1024;
+/// How often to look whether this computer is in another network now.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+/// An address that has been away this long is given up when there are others.
+const GONE_LIMIT: Duration = Duration::from_secs(5);
 /// Packets for a peer the relay has not opened for yet.
 const WAITING: usize = 16;
 /// A picture arrives as a burst of packets; the system default can be too small for one.
@@ -65,11 +69,52 @@ pub struct Datagram {
 }
 
 pub struct Network {
-    sockets: Vec<Arc<UdpSocket>>,
+    sockets: Vec<Socket>,
     reflexive: Vec<(SocketAddr, SocketAddr)>,
     received: mpsc::Receiver<Datagram>,
+    /// For the readers of sockets opened later.
+    arriving: mpsc::Sender<Datagram>,
     relay: Option<Relay>,
-    _readers: JoinSet<()>,
+    turn: Option<Turn>,
+    /// A relay for the network we have moved to.
+    next_relay: Option<JoinHandle<Option<Relay>>>,
+    looked: Instant,
+}
+
+struct Socket {
+    socket: Arc<UdpSocket>,
+    local: SocketAddr,
+    reader: JoinHandle<()>,
+    /// Since when this computer does not have the address any more.
+    gone: Option<Instant>,
+}
+
+impl Socket {
+    fn new(socket: Arc<UdpSocket>, out: mpsc::Sender<Datagram>) -> Option<Socket> {
+        let local = socket.local_addr().ok()?;
+        Some(Socket { reader: tokio::spawn(read_socket(socket.clone(), local, out)), socket, local, gone: None })
+    }
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+/// The addresses of this computer that others may reach.
+fn own_addresses() -> std::io::Result<Vec<IpAddr>> {
+    let usable = |interface: &if_addrs::Interface| !interface.is_loopback() && !interface.is_link_local();
+    Ok(if_addrs::get_if_addrs()?.iter().filter(|interface| usable(interface)).map(if_addrs::Interface::ip).collect())
+}
+
+async fn open_relay(turn: &Turn) -> Option<Relay> {
+    for url in &turn.urls {
+        if let Ok(Ok(relay)) = timeout(TURN_LIMIT, Relay::open(url, turn)).await {
+            return Some(relay);
+        }
+    }
+    None
 }
 
 /// Which kinds of addresses others could reach us at: `host`, `srflx` (found through STUN) and `relay`.
@@ -84,11 +129,7 @@ pub async fn kinds_of_addresses(servers: &IceServers) -> Result<Vec<&'static str
 impl Network {
     /// Opens the sockets and finds the addresses. Helpers that do not answer are left out.
     pub async fn open(servers: &IceServers) -> Result<Network> {
-        let mut addresses: Vec<_> = if_addrs::get_if_addrs()?
-            .iter()
-            .filter(|interface| !interface.is_loopback() && !interface.is_link_local())
-            .map(if_addrs::Interface::ip)
-            .collect();
+        let mut addresses = own_addresses()?;
         if addresses.is_empty() {
             addresses.push(Ipv4Addr::LOCALHOST.into()); // offline: both people on this computer
         }
@@ -97,26 +138,81 @@ impl Network {
         if sockets.is_empty() {
             return Err(Error::Invalid("no usable network address"));
         }
-        let relay = async {
-            let turn = servers.turn.as_ref()?;
-            for url in &turn.urls {
-                if let Ok(Ok(relay)) = timeout(TURN_LIMIT, Relay::open(url, turn)).await {
-                    return Some(relay);
-                }
-            }
-            None
-        };
+        let relay = async { open_relay(servers.turn.as_ref()?).await };
         let (reflexive, relay) = tokio::join!(public_addresses(&sockets, servers.stun.as_deref()), relay);
-        let (sender, received) = mpsc::channel(DATAGRAMS);
-        let mut readers = JoinSet::new();
-        for socket in &sockets {
-            readers.spawn(read_socket(socket.clone(), sender.clone()));
+        let (arriving, received) = mpsc::channel(DATAGRAMS);
+        let sockets = sockets.into_iter().filter_map(|socket| Socket::new(socket, arriving.clone())).collect();
+        let (turn, looked) = (servers.turn.clone(), Instant::now());
+        Ok(Network { sockets, reflexive, received, arriving, relay, turn, next_relay: None, looked })
+    }
+
+    /// When `look` wants to be called again.
+    pub fn next_look(&self) -> Instant {
+        self.looked + LOOK_EVERY
+    }
+
+    /// Looks whether this computer has moved to another network, and if so goes on from there. True when there is something new
+    /// to try. Nobody has to be told: the peer learns our new address from the first packet that comes from it.
+    pub async fn look(&mut self, rtc: &mut Rtc) -> bool {
+        self.looked = Instant::now();
+        let Ok(addresses) = own_addresses() else { return false };
+        let mut news = false;
+        for ip in &addresses {
+            if self.sockets.iter().all(|socket| socket.local.ip() != *ip)
+                && let Some(socket) = bind((*ip, 0).into()).ok().and_then(|new| Socket::new(new, self.arriving.clone()))
+            {
+                if let Ok(candidate) = Candidate::host(socket.local, "udp") {
+                    rtc.add_local_candidate(candidate);
+                }
+                self.sockets.push(socket);
+                news = true;
+            }
         }
-        Ok(Network { sockets, reflexive, received, relay, _readers: readers })
+        // The same address often comes back a moment later, and routers then still know its port. It is given up when there is
+        // another one to use.
+        self.sockets.retain_mut(|socket| {
+            let here = socket.local.ip().is_loopback() || addresses.contains(&socket.local.ip());
+            socket.gone = if here { None } else { socket.gone.or(Some(Instant::now())) };
+            let over = socket.gone.is_some_and(|at| news || (!addresses.is_empty() && at.elapsed() > GONE_LIMIT));
+            if over && let Ok(candidate) = Candidate::host(socket.local, "udp") {
+                rtc.direct_api().invalidate_candidate(&candidate);
+            }
+            !over
+        });
+        news | self.look_after_relay(rtc, &addresses).await
+    }
+
+    async fn look_after_relay(&mut self, rtc: &mut Rtc, addresses: &[IpAddr]) -> bool {
+        let Some(turn) = &self.turn else { return false };
+        let works = self.relay.as_ref().is_some_and(|relay| addresses.contains(&relay.local.ip()));
+        if works || addresses.is_empty() {
+            return false;
+        }
+        match self.next_relay.take_if(|opening| opening.is_finished()) {
+            Some(opened) => {
+                let Ok(Some(relay)) = opened.await else { return false };
+                let candidate = |relay: &Relay| Candidate::relayed(relay.address, relay.address, "udp");
+                if let Some(Ok(old)) = self.relay.as_ref().map(candidate) {
+                    rtc.direct_api().invalidate_candidate(&old);
+                }
+                if let Ok(new) = candidate(&relay) {
+                    rtc.add_local_candidate(new);
+                }
+                self.relay = Some(relay);
+                true
+            }
+            None => {
+                if self.next_relay.is_none() {
+                    let turn = turn.clone();
+                    self.next_relay = Some(tokio::spawn(async move { open_relay(&turn).await }));
+                }
+                false
+            }
+        }
     }
 
     pub fn add_candidates(&self, rtc: &mut Rtc) {
-        let hosts = self.sockets.iter().filter_map(|s| s.local_addr().ok()).map(|a| Candidate::host(a, "udp"));
+        let hosts = self.sockets.iter().map(|socket| Candidate::host(socket.local, "udp"));
         let public = self.reflexive.iter().map(|(public, base)| Candidate::server_reflexive(*public, *base, "udp"));
         let relayed = self.relay.iter().map(|relay| Candidate::relayed(relay.address, relay.address, "udp"));
         for candidate in hosts.chain(public).chain(relayed).flatten() {
@@ -157,8 +253,8 @@ impl Network {
     pub async fn send(&mut self, packet: &Transmit) {
         if let Some(relay) = self.relay.as_mut().filter(|relay| relay.address == packet.source) {
             relay.send(&packet.contents, packet.destination);
-        } else if let Some(socket) = self.sockets.iter().find(|s| s.local_addr().is_ok_and(|a| a == packet.source)) {
-            let _ = socket.send_to(&packet.contents, packet.destination).await;
+        } else if let Some(socket) = self.sockets.iter().find(|socket| socket.local == packet.source) {
+            let _ = socket.socket.send_to(&packet.contents, packet.destination).await;
         }
     }
 }
@@ -173,8 +269,7 @@ fn bind(address: SocketAddr) -> std::io::Result<Arc<UdpSocket>> {
     Ok(Arc::new(UdpSocket::from_std(socket)?))
 }
 
-async fn read_socket(socket: Arc<UdpSocket>, out: mpsc::Sender<Datagram>) {
-    let Ok(local) = socket.local_addr() else { return };
+async fn read_socket(socket: Arc<UdpSocket>, local: SocketAddr, out: mpsc::Sender<Datagram>) {
     let mut buffer = vec![0; 2048];
     loop {
         match socket.recv_from(&mut buffer).await {
@@ -517,6 +612,12 @@ impl Relay {
                 Transport::Stream { outgoing, .. } => drop(outgoing.try_send(packet.message.to_vec())),
             }
         }
+    }
+}
+
+impl Drop for Network {
+    fn drop(&mut self) {
+        self.next_relay.iter().for_each(JoinHandle::abort);
     }
 }
 

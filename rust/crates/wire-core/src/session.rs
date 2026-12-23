@@ -16,13 +16,18 @@ use crate::{Error, MAX_MESSAGE_CHARS, Result, valid_id};
 const MAX_CLOCK_SKEW: u64 = 120;
 const REPLAY_WINDOW: usize = 4096;
 /// Features this client really has.
-const CAPS: &[&str] =
-    if cfg!(any(target_os = "linux", windows)) { &[VOICE_CHANNEL, "file-bin", CAMERA] } else { &["file-bin"] };
+const CAPS: &[&str] = if cfg!(any(target_os = "linux", windows)) {
+    &[VOICE_CHANNEL, "file-bin", CAMERA, MOVES]
+} else {
+    &["file-bin", MOVES]
+};
 /// Sound on a channel of its own, where a lost packet does not hold up the next ones.
 pub const VOICE_CHANNEL: &str = "voice-dc";
 /// This client can show a camera : it shows such an offer as a camera, next to a screen share. Older ones would call it a
 /// screen, so they are not asked.
 pub const CAMERA: &str = "camera";
+/// Keeps a connection when either side gets into another network, and waits longer for the other one.
+pub const MOVES: &str = "moves";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hello {

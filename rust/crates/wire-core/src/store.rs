@@ -368,6 +368,9 @@ pub struct Record {
     pub delivered: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub read: bool,
+    /// The connection ended before it arrived. The Python client keeps this but does not show it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub undelivered: bool,
     #[serde(flatten)]
     other: Map<String, Value>,
 }
@@ -385,6 +388,7 @@ impl Record {
             deleted: false,
             delivered: false,
             read: false,
+            undelivered: false,
             other: Map::new(),
         }
     }
@@ -432,6 +436,19 @@ impl History {
             self.save()?;
         }
         Ok(changed)
+    }
+
+    /// Notes that these messages did not arrive. Returns how many: what was confirmed is left out.
+    pub fn undelivered(&mut self, ids: &[String]) -> Result<usize> {
+        let mut count = 0;
+        for record in self.records.iter_mut().filter(|record| ids.contains(&record.id)) {
+            record.undelivered = !record.delivered && !record.read;
+            count += usize::from(record.undelivered);
+        }
+        if count > 0 {
+            self.save()?;
+        }
+        Ok(count)
     }
 
     fn save(&self) -> Result<()> {

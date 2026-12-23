@@ -6,7 +6,7 @@ use wire_core::room::RoomEvent;
 use wire_core::store::Record;
 use wire_core::transfer::TransferEvent;
 use wire_core::{Result, printable, printable_line, printable_message};
-use wire_p2p::client::ClientEvent;
+use wire_p2p::client::{ClientEvent, PathNews};
 
 use crate::{App, Connected, Place, SignedIn, TYPING_LASTS, notify};
 
@@ -27,6 +27,7 @@ pub fn render(record: &Record, ids: bool) -> String {
     }
     line += if record.edited { "  edited" } else { "" };
     line += match (record.read, record.delivered) {
+        _ if record.undelivered => "  not delivered",
         (true, _) => "  read",
         (_, true) => "  delivered",
         _ => "",
@@ -188,6 +189,26 @@ impl App {
                 }
                 let connected = Connected { name: peer.clone(), fingerprint, safety_number };
                 self.rooms.insert(peer.to_lowercase(), connected);
+            }
+            // A link that only carries group messages looks after itself.
+            ClientEvent::Path { peer, path } => match path {
+                PathNews::StillLost => self.calls.peer_left(&peer).await,
+                _ if !self.rooms.contains_key(&peer.to_lowercase()) => {}
+                PathNews::Lost => {
+                    say!(
+                        "connection to {peer} interrupted; looking for another path. What you write is kept until then"
+                    );
+                }
+                PathNews::Back => say!("connection to {peer} is back"),
+            },
+            ClientEvent::NotDelivered { peer, messages, changes } => {
+                if messages > 0 {
+                    let (what, were) = if messages == 1 { ("message", "was") } else { ("messages", "were") };
+                    say!("{messages} {what} to {peer} {were} not delivered; /history {peer} shows which");
+                }
+                if changes > 0 {
+                    say!("{changes} edits, reactions or deletions may not have reached {peer}");
+                }
             }
             ClientEvent::RoomClosed { peer } => {
                 let key = peer.to_lowercase();

@@ -12,25 +12,6 @@ use common::*;
 const INTERNET: &str = "203.0.113.1";
 const SECRET: &str = "a secret for the test server only, 0123456789";
 
-/// Runs this same test again inside the lab. True when we are already there.
-fn in_lab(paths: &str, test: &str) -> bool {
-    if std::env::var_os("WIRE_LAB").is_some() {
-        return true;
-    }
-    let script = checkout("rust/crates/wire-cli/tests/nat_lab.sh");
-    let status = Command::new("unshare")
-        .args(["-rnm", "sh"])
-        .arg(script)
-        .arg(paths)
-        .arg(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--include-ignored", "--nocapture"])
-        .env("WIRE_LAB", "1")
-        .status()
-        .unwrap();
-    assert!(status.success());
-    false
-}
-
 struct Helper(Child);
 
 impl Helper {
@@ -82,7 +63,7 @@ fn through_turn(first: Program, second: Program, url: &'static str) {
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON and WIRE_TEST_TURNSERVER"]
 fn stun_rust_offers() {
-    if in_lab("open", "stun_rust_offers") {
+    if in_net_lab("open", "stun_rust_offers") {
         through_stun(Program::Rust, Program::Python);
     }
 }
@@ -90,7 +71,7 @@ fn stun_rust_offers() {
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON and WIRE_TEST_TURNSERVER"]
 fn stun_python_offers() {
-    if in_lab("open", "stun_python_offers") {
+    if in_net_lab("open", "stun_python_offers") {
         through_stun(Program::Python, Program::Rust);
     }
 }
@@ -98,7 +79,7 @@ fn stun_python_offers() {
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON and WIRE_TEST_TURNSERVER"]
 fn turn_over_udp_rust_offers() {
-    if in_lab("relay-only", "turn_over_udp_rust_offers") {
+    if in_net_lab("relay-only", "turn_over_udp_rust_offers") {
         through_turn(Program::Rust, Program::Python, "turn:203.0.113.1:3478?transport=udp");
     }
 }
@@ -106,7 +87,7 @@ fn turn_over_udp_rust_offers() {
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON and WIRE_TEST_TURNSERVER"]
 fn turn_over_tcp_python_offers() {
-    if in_lab("relay-only", "turn_over_tcp_python_offers") {
+    if in_net_lab("relay-only", "turn_over_tcp_python_offers") {
         through_turn(Program::Python, Program::Rust, "turn:203.0.113.1:3478?transport=tcp");
     }
 }
@@ -114,7 +95,7 @@ fn turn_over_tcp_python_offers() {
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON and WIRE_TEST_TURNSERVER"]
 fn turn_between_two_rust_clients() {
-    if in_lab("relay-only", "turn_between_two_rust_clients") {
+    if in_net_lab("relay-only", "turn_between_two_rust_clients") {
         through_turn(Program::Rust, Program::Rust, "turn:203.0.113.1:3478?transport=udp");
     }
 }
@@ -200,7 +181,7 @@ fn through_tls(first: Program, second: Program) {
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON and WIRE_TEST_TURNSERVER"]
 fn turn_over_tls_with_python() {
-    if in_lab("relay-only", "turn_over_tls_with_python") {
+    if in_net_lab("relay-only", "turn_over_tls_with_python") {
         through_tls(Program::Python, Program::Rust);
     }
 }
@@ -208,7 +189,7 @@ fn turn_over_tls_with_python() {
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON and WIRE_TEST_TURNSERVER"]
 fn turn_over_tls_between_two_rust_clients() {
-    if in_lab("relay-only", "turn_over_tls_between_two_rust_clients") {
+    if in_net_lab("relay-only", "turn_over_tls_between_two_rust_clients") {
         through_tls(Program::Rust, Program::Rust);
     }
 }
