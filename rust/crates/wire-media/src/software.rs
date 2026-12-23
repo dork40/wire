@@ -8,7 +8,7 @@ use openh264::encoder::{
 use openh264::formats::{YUVSlices, YUVSource};
 
 use crate::codec;
-use crate::video::{Encoded, Result, Settings};
+use crate::video::{Coding, Encoded, Result, Settings};
 
 fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
@@ -237,7 +237,14 @@ impl OneSize {
     }
 }
 
-pub struct SoftDecoder(Decoder);
+pub struct SoftDecoder(Kind);
+
+enum Kind {
+    H264(Box<Decoder>),
+    Vp8(Box<vp8_decoder::Decoder>),
+}
+
+pub const VP8_ENGINE: &str = "CPU (VP8)";
 
 /// A decoded picture, 4 bytes per pixel without gaps.
 pub struct Decoded {
@@ -247,13 +254,45 @@ pub struct Decoded {
 }
 
 impl SoftDecoder {
+    /// For H.264.
     pub fn new() -> Result<SoftDecoder> {
-        Ok(SoftDecoder(Decoder::with_api_config(codec::api()?, DecoderConfig::new()).map_err(text)?))
+        SoftDecoder::open(Coding::H264)
+    }
+
+    /// VP8 needs nothing from Cisco.
+    pub fn open(coding: Coding) -> Result<SoftDecoder> {
+        Ok(SoftDecoder(match coding {
+            Coding::H264 => {
+                Kind::H264(Box::new(Decoder::with_api_config(codec::api()?, DecoderConfig::new()).map_err(text)?))
+            }
+            Coding::Vp8 => Kind::Vp8(Box::default()),
+        }))
+    }
+
+    /// For people.
+    pub fn name(&self) -> &'static str {
+        match self.0 {
+            Kind::H264(_) => "CPU (OpenH264)",
+            Kind::Vp8(_) => VP8_ENGINE,
+        }
     }
 
     /// `None` when the decoder needs more data first. `reuse` is an old picture whose memory may be taken.
     pub fn decode(&mut self, data: &[u8], reuse: Option<Decoded>) -> Result<Option<Decoded>> {
-        let Some(planes) = self.0.decode(data).map_err(text)? else { return Ok(None) };
+        let decoder = match &mut self.0 {
+            Kind::H264(decoder) => decoder,
+            Kind::Vp8(decoder) => {
+                let Some(picture) = decoder.decode(data).map_err(text)? else { return Ok(None) };
+                let (width, height) = (picture.width as usize, picture.height as usize);
+                let mut pixels = reuse.map(|old| old.data).unwrap_or_default();
+                let planes =
+                    [(picture.y, picture.y_stride), (picture.u, picture.uv_stride), (picture.v, picture.uv_stride)];
+                // BT.601 is what the format prescribes.
+                Yuv { width, height, planes, packed: false, right: 2, down: 2, full: false }.to_pixels(&mut pixels);
+                return Ok(Some(Decoded { data: pixels, width, height }));
+            }
+        };
+        let Some(planes) = decoder.decode(data).map_err(text)? else { return Ok(None) };
         let (width, height) = planes.dimensions();
         let mut pixels = reuse.map(|old| old.data).unwrap_or_default();
         pixels.resize(width * height * 4, 0);
@@ -282,7 +321,7 @@ fn to_pixels(y: &[u8], u: &[u8], v: &[u8], line: &mut [u8]) {
     }
 }
 
-/// A picture from a camera: brightness and colour as BT.601, what webcams send.
+/// A picture from a camera or in VP8: brightness and colour as BT.601.
 pub struct Yuv<'a> {
     pub width: usize,
     pub height: usize,

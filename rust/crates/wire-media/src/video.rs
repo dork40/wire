@@ -5,7 +5,16 @@ use std::time::Duration;
 /// Problems are for people to read; nothing can be decided from them except to try something else.
 pub type Result<T> = std::result::Result<T, String>;
 
-/// One H.264 picture in Annex B form. A keyframe starts with its parameter sets.
+/// How the pictures of a share are coded. We only send H.264.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Coding {
+    #[default]
+    H264,
+    /// What every WebRTC program can send. The CPU decodes it.
+    Vp8,
+}
+
+/// One picture. H.264 is in Annex B form, and a keyframe starts with its parameter sets.
 #[derive(Clone, Debug)]
 pub struct Encoded {
     pub data: Vec<u8>,

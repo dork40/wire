@@ -13,7 +13,7 @@ use tokio::time::timeout;
 use crate::clock::now_us;
 use crate::quality::{Quality, Wish};
 use crate::transport::{Incoming, Outgoing, Request};
-use crate::video::{Result, Settings, Source, Viewer};
+use crate::video::{Coding, Result, Settings, Source, Viewer};
 
 /// How long the numbers in a report look back.
 const WINDOW: i64 = 10_000_000;
@@ -161,7 +161,7 @@ pub type Events = Arc<dyn Fn(Event) + Send + Sync>;
 /// user; the last argument says when to give up.
 pub type OpenSource = Box<dyn Fn(Settings, bool, &dyn Fn() -> bool) -> Result<Box<dyn Source>> + Send>;
 /// Opens a window. The flag asks for decoding without the video engine.
-pub type OpenViewer = Box<dyn Fn(bool) -> Result<Box<dyn Viewer>> + Send>;
+pub type OpenViewer = Box<dyn Fn(bool, Coding) -> Result<Box<dyn Viewer>> + Send>;
 
 /// Starts sending once the viewer is connected. The screen or camera is not touched before.
 pub fn send(link: Outgoing, open: OpenSource, wish: Wish, original: (u32, u32), events: Events) -> Running {
@@ -281,8 +281,9 @@ fn watching(
     open: &OpenViewer,
     events: &Events,
 ) -> Result<Option<String>> {
-    let mut viewer = open(false)?;
-    let (mut software, mut refused, mut started) = (false, 0, false);
+    let mut viewer = open(false, link.coding)?;
+    // Only H.264 can be tried in two ways.
+    let (mut software, mut refused, mut started) = (link.coding != Coding::H264, 0, false);
     while !shared.stopped() {
         if viewer.closed() {
             return Ok(None);
@@ -290,7 +291,7 @@ fn watching(
         let wait = viewer.due().unwrap_or(Duration::MAX).min(Duration::from_millis(5));
         match runtime.block_on(async { timeout(wait, link.pictures.recv()).await }) {
             Err(_) => {}
-            Ok(None) => return Ok(Some("the other person ended it".into())),
+            Ok(None) => return Ok(Some(link.why_over().into())),
             Ok(Some(picture)) => {
                 shared.counter().bytes(picture.data.len());
                 match viewer.add(&picture) {
@@ -306,7 +307,7 @@ fn watching(
         if refused >= REFUSED && !software {
             software = true;
             refused = 0;
-            viewer = open(true)?;
+            viewer = open(true, link.coding)?;
         }
         viewer.idle(Duration::ZERO)?;
         let shown = viewer.shown();

@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::clock::now_us;
 use crate::software::{Decoded, Pixels, SoftDecoder, SoftEncoder};
 use crate::stamp;
-use crate::video::{Encoded, Result, Settings, Shown, Source, Viewer, fit};
+use crate::video::{Coding, Encoded, Result, Settings, Shown, Source, Viewer, fit};
 
 /// Text-like speckle, gradients and hard edges, two screens high.
 pub struct Scenery {
@@ -63,8 +63,8 @@ pub struct Hidden {
 }
 
 impl Hidden {
-    pub fn open(seen: Arc<Mutex<Seen>>) -> Result<Hidden> {
-        Ok(Hidden { decoder: SoftDecoder::new()?, seen, spare: None, shown: Vec::new(), count: 0 })
+    pub fn open(seen: Arc<Mutex<Seen>>, coding: Coding) -> Result<Hidden> {
+        Ok(Hidden { decoder: SoftDecoder::open(coding)?, seen, spare: None, shown: Vec::new(), count: 0 })
     }
 
     fn seen(&self) -> MutexGuard<'_, Seen> {

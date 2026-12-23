@@ -4,6 +4,7 @@
     python share_peer.py receive <folder>         the same without a window
     python share_peer.py send <folder> <seconds>  share made-up moving pictures with the time in the corner
     python share_peer.py send-with-sound ...      the same, with what the default speaker plays
+    python share_peer.py send-vp8 ...             the same in VP8, made by libvpx on the CPU
 
 Offer and answer go through files in the folder. Nothing on the screen is captured, no account is used, and no
 STUN server is asked. Needs a Python with Wire's dependencies.
@@ -117,10 +118,10 @@ def view(folder, window):
           f"decoded per second, longest gap {gaps[-1]:.0f} ms, drawn to decoded {ages[len(ages) // 2]:.0f} ms")
 
 
-def send(folder, seconds, sound=False):
+def send(folder, seconds, sound=False, codec="auto"):
     wire_webrtc.LatestFrameCapture = MadeUpCapture
     share = wire_webrtc.WebRTCShare(lambda _: None, lambda _: None, lambda _: None, WIDTH, HEIGHT, FPS, bitrate=12_000_000,
-                                    system_audio=sound)
+                                    system_audio=sound, codec=codec, hardware=codec == "auto")
     offer = share.call(share.offer()).result(timeout=35)
     write(folder / "offer", offer["sdp"])
     answer = {"sdp": read(folder / "answer"), "type": "answer"}
@@ -136,6 +137,7 @@ if __name__ == "__main__":
     if sys.argv[1] in ("view", "receive"):
         view(folder, sys.argv[1] == "view")
     else:
-        send(folder, float(sys.argv[3]), sys.argv[1] == "send-with-sound")
+        send(folder, float(sys.argv[3]), sys.argv[1] == "send-with-sound",
+             "VP8" if sys.argv[1] == "send-vp8" else "auto")
     sys.stdout.flush()
     os._exit(0)  # aiortc leaves threads behind

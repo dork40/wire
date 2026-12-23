@@ -15,6 +15,9 @@ pub const NOTICE: &str = "OpenH264 Video Codec provided by Cisco Systems, Inc.";
 /// The licence of the file, unchanged. Cisco asks for it to be shown with other licences.
 pub const LICENCE: &str = include_str!("openh264_binary_license.txt");
 
+/// Of the VP8 decoder, which is part of the program. It has to come with it.
+pub const VP8_LICENCE: &str = include_str!("vp8_licence.txt");
+
 /// The file is checked against the known sums, so nobody on the way can change it. That is why plain HTTP is enough.
 const FROM: &str = "http://ciscobinary.openh264.org";
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

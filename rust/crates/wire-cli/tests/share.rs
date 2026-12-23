@@ -101,6 +101,21 @@ fn a_share_can_be_declined_and_cancelled() {
     });
 }
 
+/// Like a phone without an H.264 encoder and VP8. Nobody waits for pictures that cannot come.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON"]
+fn a_share_nobody_here_can_show_is_refused_and_both_sides_know() {
+    rooms([Program::Rust, Program::Rust], |a, b, home| {
+        std::fs::write(home.join("camera-only-vp9"), "").unwrap();
+        share(a, b, "");
+        b.wait("this screen cannot be shown here: the other program sends VP9, and wire can show H.264 and VP8");
+        a.wait("screen share declined by the other person");
+        b.send("/share stats");
+        b.wait("no active screen share");
+    });
+}
+
 /// The line Windows draws. Elsewhere there is none, and wire says so instead of pretending.
 #[cfg(unix)]
 #[test]

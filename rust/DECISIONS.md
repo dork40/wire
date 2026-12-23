@@ -455,3 +455,22 @@ What does not work:
 - After a change the directory can refuse the login ("already online") until it notices that the old connection is dead. The open
   room is not affected, but new ones are. That needs a change in `wire-server.py`.
 - Quitting wire in the middle of an interruption loses group messages that are waiting: they are only in memory, as before.
+
+## 19. Watching shares in VP8 (2026-12-22)
+
+The Android app sends H.264 only where the phone has an encoder its WebRTC library accepts (a Pixel 10 does, the emulator does not).
+Otherwise it offers VP8, VP9 and AV1. wire used to answer that and then wait for pictures that could not come.
+
+- **H.264 whenever it is offered, else VP8.** The answer names one format only, because WebRTC sends the first one in it: with both, a
+  phone would encode VP8 with its processor although it can do H.264 in hardware. wire itself still sends H.264 only.
+- **VP8 decoder: `vp8-decoder` 0.1.3**, Rust without dependencies, `(MIT OR Apache-2.0) AND BSD-3-Clause` (a port of the decoder in RFC 6386;
+  its notice is part of the program, `/codec licence` shows it). No C compiler, the same on Windows, no download. Its only unsafe code
+  are the SSE2 and NEON loop filters. Checked here: the same bytes as libvpx for 240 pictures each of 1280x720 and 854x1920; 2.1 and 3.3 ms
+  per picture; damaged pictures (proptest) are errors or wrong pictures, never a crash. `vp8-encoder`, same source, is for tests only.
+- Not taken: libvpx (BSD-3, but C with its own build system, hard on Windows), FFmpeg (only where version 9 is installed).
+- **VP9 and AV1 are left out on purpose.** Every WebRTC program has to be able to send VP8 (RFC 7742), so they would reach nobody new. The Rust
+  decoders (`rusty_vp9`, 37000 lines; `rav1d`, 50000 lines) have much unsafe code, and it would read what strangers send.
+- **Nothing in common** (only VP9, say): refused at once, both sides are told, and ours says which formats were offered.
+- The end of a share now says what happened: ended by the other person, connection lost, never connected, or connected without a picture.
+- Proven with aiortc's libvpx as sender (1080p60, 60.0 pictures/s, longest gap 71 ms) and in tests that turn the picture during the share. **Not yet
+  with the app itself**; that is on the phone's list.

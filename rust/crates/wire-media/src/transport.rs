@@ -1,6 +1,6 @@
-//! Carries a share to one viewer: a WebRTC connection of its own with one H.264 track. str0m packs, paces,
+//! Carries a share to one viewer: a WebRTC connection of its own with one track, H.264 or, only for watching, VP8. str0m packs, paces,
 //! repeats and measures; this file decides when to ask for a keyframe and which bitrate to use.
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use str0m::bwe::{Bitrate, BweKind};
@@ -15,7 +15,7 @@ use wire_p2p::network::{Datagram, IceServers, Network};
 
 use crate::clock::now_us;
 use crate::rate::Rate;
-use crate::video::{Encoded, Result};
+use crate::video::{Coding, Encoded, Result};
 
 const CONNECT_LIMIT: Duration = Duration::from_secs(40);
 /// A viewer that is there says something several times per second, or every few seconds while nothing moves. After
@@ -82,9 +82,21 @@ pub struct Incoming {
     /// The decoder could not use what it got: skip to a new keyframe.
     pub damaged: Arc<Notify>,
     pub stats: mpsc::UnboundedReceiver<Stats>,
+    pub coding: Coding,
+    over: Arc<OnceLock<&'static str>>,
 }
 
+const GOODBYE: &str = "the other person ended it";
+const NEVER_CONNECTED: &str = "no connection to the other person";
+const LOST: &str = "the connection was lost";
+const NO_PICTURE: &str = "it was connected, but no picture ever arrived";
+
 impl Incoming {
+    /// For people. Only right after `pictures` has ended.
+    pub fn why_over(&self) -> &'static str {
+        self.over.get().copied().unwrap_or(GOODBYE)
+    }
+
     /// The sound is played by somebody else than the pictures.
     pub fn split_sound(mut self) -> (Incoming, mpsc::Receiver<Vec<u8>>) {
         let sound = std::mem::replace(&mut self.sound, mpsc::channel(1).1);
@@ -109,16 +121,18 @@ pub struct PendingShare {
     mid: Mid,
     sound: Option<Mid>,
     bitrate: u32,
+    coding: Coding,
 }
 
 fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-fn builder() -> str0m::RtcConfig {
+fn builder(coding: Coding) -> str0m::RtcConfig {
     Rtc::builder()
         .clear_codecs()
-        .enable_h264(true)
+        .enable_h264(coding == Coding::H264)
+        .enable_vp8(coding == Coding::Vp8)
         .enable_opus(true, false)
         .set_send_buffer_video(HISTORY)
         // The first report also tells the receiver the round trip time, which its repeat requests wait for.
@@ -127,16 +141,27 @@ fn builder() -> str0m::RtcConfig {
 
 /// `bitrate` is the highest one to use. `sound` adds a track for what the computer plays.
 pub async fn offer(servers: &IceServers, bitrate: u32, sound: bool) -> Result<(PendingShare, String)> {
+    offer_in(Coding::H264, servers, bitrate, sound).await
+}
+
+/// Other than H.264 only for tests: nothing here encodes it.
+#[doc(hidden)]
+pub async fn offer_in(
+    coding: Coding,
+    servers: &IceServers,
+    bitrate: u32,
+    sound: bool,
+) -> Result<(PendingShare, String)> {
     let network = Network::open(servers).await.map_err(text)?;
     // Rate keeps a reserve below the estimate; this makes the first estimate just good enough.
     let start = Bitrate::bps(u64::from(bitrate) * 13 / 10);
-    let mut rtc = builder().enable_bwe(Some(start)).set_bwe_smoothing(false).build(Instant::now());
+    let mut rtc = builder(coding).enable_bwe(Some(start)).set_bwe_smoothing(false).build(Instant::now());
     network.add_candidates(&mut rtc);
     let mut change = rtc.sdp_api();
     let mid = change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
     let sound = sound.then(|| change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None));
     let (offer, pending) = change.apply().ok_or("could not create an offer")?;
-    Ok((PendingShare { rtc, network, pending, mid, sound, bitrate }, offer.to_sdp_string()))
+    Ok((PendingShare { rtc, network, pending, mid, sound, bitrate, coding }, offer.to_sdp_string()))
 }
 
 impl PendingShare {
@@ -151,7 +176,11 @@ impl PendingShare {
         let remote = self.rtc.media(self.mid).map(|media| media.remote_pts().to_vec()).unwrap_or_default();
         let usable = |params: &&PayloadParams| {
             let format = &params.spec().format;
-            params.spec().codec == Codec::H264 && format.packetization_mode == Some(1) && remote.contains(&params.pt())
+            let fits = match self.coding {
+                Coding::H264 => params.spec().codec == Codec::H264 && format.packetization_mode == Some(1),
+                Coding::Vp8 => params.spec().codec == Codec::Vp8,
+            };
+            fits && remote.contains(&params.pt())
         };
         let is_high = |params: &PayloadParams| params.spec().format.profile_level_id.is_some_and(|id| id >> 16 == 0x64);
         let formats = || self.rtc.codec_config().params().iter().filter(usable);
@@ -175,11 +204,19 @@ impl PendingShare {
 }
 
 pub async fn answer(offer: &str, servers: &IceServers) -> Result<(Incoming, String)> {
+    let offered = video_codecs(offer);
+    // One of them only, because the sender takes the first in our answer: phones encode H.264 with little power and VP8
+    // with the processor.
+    let coding = [(Coding::H264, "H264"), (Coding::Vp8, "VP8")].into_iter().find(|(_, name)| offered.contains(name));
+    let Some((coding, _)) = coding else {
+        let what = if offered.is_empty() { "no pictures".into() } else { offered.join(" and ") };
+        return Err(format!("the other program sends {what}, and wire can show H.264 and VP8"));
+    };
+    let repeats_apart = has_rtx(offer);
     let offer = SdpOffer::from_sdp_string(offer).map_err(text)?;
     let network = Network::open(servers).await.map_err(text)?;
-    let mut rtc = builder().build(Instant::now());
+    let mut rtc = builder(coding).build(Instant::now());
     network.add_candidates(&mut rtc);
-    let repeats_apart = has_rtx(&offer.to_sdp_string());
     let answer = rtc.sdp_api().accept_offer(offer).map_err(text)?;
     // When something was held up on the way, the pictures behind it come all at once. Decoding takes a fraction of the time
     // showing does, so the decoder catches up. Dropping them would cost a keyframe, which holds things up again.
@@ -188,8 +225,36 @@ pub async fn answer(offer: &str, servers: &IceServers) -> Result<(Incoming, Stri
     let damaged = Arc::new(Notify::new());
     let (to_speakers, sound) = mpsc::channel(SOUNDS);
     let driver = Driver::new(rtc, network);
-    tokio::spawn(driver.receive(to_decoder, to_speakers, stats_out, damaged.clone(), repeats_apart));
-    Ok((Incoming { pictures, sound, damaged, stats }, answer.to_sdp_string()))
+    let over = Arc::new(OnceLock::new());
+    let (why, needed, open) = (over.clone(), damaged.clone(), to_decoder.clone());
+    tokio::spawn(async move {
+        let ended = driver.receive(to_decoder, to_speakers, stats_out, needed, repeats_apart).await;
+        let _ = why.set(ended.unwrap_or(LOST));
+        // Only now does the viewer notice, and can ask why.
+        drop(open);
+    });
+    Ok((Incoming { pictures, sound, damaged, stats, coding, over }, answer.to_sdp_string()))
+}
+
+/// Names of the video formats in an offer, without those that only repair or repeat.
+fn video_codecs(offer: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut video = false;
+    for line in offer.lines() {
+        if line.starts_with("m=") {
+            video = line.starts_with("m=video ");
+        }
+        let Some((_, format)) = line.strip_prefix("a=rtpmap:").filter(|_| video).and_then(|l| l.split_once(' ')) else {
+            continue;
+        };
+        let name = format.split('/').next().unwrap_or(format);
+        // It is shown to people, and a stranger wrote it.
+        let known = ["H264", "H265", "H266", "VP8", "VP9", "AV1"].into_iter().find(|k| k.eq_ignore_ascii_case(name));
+        if let Some(known) = known.filter(|known| !names.contains(known)) {
+            names.push(known);
+        }
+    }
+    names
 }
 
 /// Whether the sender repeats packets in a stream of their own.
@@ -446,7 +511,7 @@ impl Driver {
         out: mpsc::UnboundedSender<Stats>,
         damaged: Arc<Notify>,
         repeats_apart: bool,
-    ) -> std::result::Result<(), RtcError> {
+    ) -> std::result::Result<&'static str, RtcError> {
         self.tick()?;
         let mut stats = Stats::default();
         let mut video = None;
@@ -491,7 +556,7 @@ impl Driver {
                                 }
                                 Err(mpsc::error::TrySendError::Closed(_)) => {
                                     self.goodbye().await;
-                                    return Ok(());
+                                    return Ok(GOODBYE);
                                 }
                             }
                         }
@@ -501,7 +566,12 @@ impl Driver {
                 }
             };
             if self.over() {
-                return Ok(());
+                return Ok(match () {
+                    () if !self.connected => NEVER_CONNECTED,
+                    () if stats.pictures == 0 => NO_PICTURE,
+                    () if self.rtc.is_alive() => LOST,
+                    () => GOODBYE,
+                });
             }
             let mut round_trip = FIRST_ROUND_TRIP;
             if let Some(mid) = video
@@ -535,7 +605,7 @@ impl Driver {
                 () = damaged.notified() => waiting = true,
                 () = pictures.closed() => {
                     self.goodbye().await;
-                    return Ok(());
+                    return Ok(GOODBYE);
                 }
                 () = sleep_until(deadline.into()) => self.tick()?,
             }

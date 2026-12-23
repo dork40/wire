@@ -45,7 +45,7 @@ async fn pair(open: OpenSource, wish: Wish) -> Pair {
     let (tell_viewer, watching) = events();
     let seen = Arc::new(Mutex::new(Seen::default()));
     let inside = seen.clone();
-    let viewer: OpenViewer = Box::new(move |_| Ok(Box::new(Hidden::open(inside.clone())?)));
+    let viewer: OpenViewer = Box::new(move |_, coding| Ok(Box::new(Hidden::open(inside.clone(), coding)?)));
     Pair {
         sender: Some(session::send(outgoing, open, wish, SIZE, tell_sender)),
         viewer: Some(session::watch(incoming, viewer, tell_viewer)),

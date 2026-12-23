@@ -22,6 +22,7 @@ Test files are in `crates/wire-cli/tests/`. This table is about Linux; other sys
 | /voice mute, deafen, volume, mode, talk, devices, input, output, echo, noise, gain, stats | done | voice.rs; input, output, mute, talk and noise with real devices on 2026-12-22 |
 | push-to-talk key | different | a terminal cannot watch keys on Wayland: bind `wire-rs talk on` and `off` in the desktop |
 | /share with its options, stats, pause, resume, stop, leave | done | share.rs, made-up pictures |
+| watching a share in VP8 (phones without H.264) | done | wire-media tests/vp8.rs, also with Python's libvpx; not yet with the app |
 | /share --audio, --no-audio | done | voice.rs, both directions with Python, virtual devices; Linux only |
 | /camera | done | share.rs, made-up camera; both real webcams at once between laptop and PC on 2026-12-22 |
 | /group list, create, open, members, accept, invite, kick, admin, member, leave | done | python_chat.rs, commands.rs |

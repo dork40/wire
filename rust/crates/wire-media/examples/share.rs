@@ -246,7 +246,7 @@ fn view(runtime: &tokio::runtime::Runtime, folder: &Path) -> Result<()> {
     let stamps = Rc::new(RefCell::new(HashMap::new()));
     let seen = stamps.clone();
     let mut viewer = if std::env::var_os("WIRE_VIEW_PLAIN").is_some() {
-        desktop::open_viewer(&title, false)?
+        desktop::open_viewer(&title, false, Default::default())?
     } else {
         desktop::open_measuring_viewer(&title, move |number, stamp| {
             seen.borrow_mut().insert(number, stamp);

@@ -345,6 +345,8 @@ The receiver checks: id is 32 hex and equal to the outer one, width and height 2
 most 2,000,000 characters, codec at most 16 characters. Unknown fields are ignored.
 
 Media: one `sendonly` video track, H.264 preferred, plus one Opus stereo track when `system_audio` is on.
+The Android app offers VP8, VP9 and AV1, and H.264 only on phones with a suitable encoder. The Rust client answers with H.264 when it is
+offered, else with VP8, else it declines.
 
 **UNCLEAR** which H.264 profiles and levels older viewers really decode above 1080p. This needs a media test.
 

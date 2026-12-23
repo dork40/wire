@@ -13,6 +13,7 @@ use wire_media::codec;
 use wire_media::desktop::{self, CAMERA_SIZE, Camera, Target, Targets};
 use wire_media::quality::Wish;
 use wire_media::session::{self, Event, Events, OpenSource, OpenViewer, Report, Running};
+use wire_media::software::VP8_ENGINE;
 use wire_media::synthetic::{Hidden, MadeUp, Seen};
 use wire_media::transport::{self, PendingShare};
 use wire_media::video::fit;
@@ -442,7 +443,11 @@ impl Shares {
     ) -> Result<()> {
         let route = client.share_route(peer).await?;
         let bitrate = wish.highest_bitrate(size);
-        let (pending, sdp) = transport::offer(&route.servers, bitrate, sound).await.map_err(Error::Media)?;
+        let (pending, mut sdp) = transport::offer(&route.servers, bitrate, sound).await.map_err(Error::Media)?;
+        // A test wants an offer nobody here can show.
+        if std::env::var("WIRE_TEST_MEDIA").is_ok_and(|file| std::path::Path::new(&(file + "-only-vp9")).exists()) {
+            sdp = sdp.replace("H264/90000", "VP9/90000");
+        }
         let id = new_id()?;
         let announced = wish.size.map_or(size, |limit| fit(size, limit));
         let fps = wish.fps.unwrap_or(if kind == ShareKind::Camera { 30 } else { 60 });
@@ -480,16 +485,23 @@ impl Shares {
         let (peer, offer) = self.take_offer(code)?;
         let route = client.share_route(&peer).await?;
         say!("opening encrypted {} viewer...", title(offer.kind));
-        let (link, sdp) = transport::answer(&offer.sdp, &route.servers).await.map_err(Error::Media)?;
+        let (link, sdp) = match transport::answer(&offer.sdp, &route.servers).await {
+            Ok(done) => done,
+            Err(problem) => {
+                // Or the other side goes on waiting.
+                client.share_signal(&peer, &ShareSignal::Declined { id: offer.id }).await?;
+                return Err(invalid(format!("this {} cannot be shown here: {problem}", what(offer.kind))));
+            }
+        };
         client.share_signal(&peer, &ShareSignal::Answer { id: offer.id.clone(), sdp }).await?;
         let camera = offer.kind == ShareKind::Camera;
         let title = format!("{}{peer}", if camera { CAMERA_TITLE } else { VIEWER_TITLE });
         let settings = DataDir::default_path().and_then(|path| DataDir::new(path).checked_settings());
         let processor = settings.is_ok_and(|settings| !settings.on("stream_hardware"));
         let open: OpenViewer = if made_up() {
-            Box::new(|_| Ok(Box::new(Hidden::open(Arc::new(Mutex::new(Seen::default())))?)))
+            Box::new(|_, coding| Ok(Box::new(Hidden::open(Arc::new(Mutex::new(Seen::default())), coding)?)))
         } else {
-            Box::new(move |software| desktop::open_viewer(&title, software || processor))
+            Box::new(move |software, coding| desktop::open_viewer(&title, software || processor, coding))
         };
         let (link, sound) = link.split_sound();
         if offer.sound {
@@ -668,6 +680,7 @@ impl Shares {
         match event {
             Event::Started(engine) => {
                 if engine.starts_with("CPU")
+                    && engine != VP8_ENGINE
                     && let Some(problem) = desktop::engine_problem()
                 {
                     say!("{problem}, so the processor does the video work and the quality is lower");
@@ -720,6 +733,7 @@ pub fn codec_command(word: Option<&str>) -> Result<()> {
         }
         Some("licence" | "license") => {
             say!("{}", codec::LICENCE);
+            say!("The VP8 decoder in this program:\n\n{}", codec::VP8_LICENCE);
             return Ok(());
         }
         Some(_) => return Err(invalid("use: /codec | /codec on|off | /codec licence")),

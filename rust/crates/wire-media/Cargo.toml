@@ -19,6 +19,7 @@ bzip2 = "0.6"
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
 str0m.workspace = true
 tokio.workspace = true
+vp8-decoder = "0.1.3"
 ureq = { version = "3", default-features = false }
 wire-p2p.workspace = true
 
@@ -69,4 +70,5 @@ rustix = { version = "1", features = ["event", "fs", "time"] }
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3"
+vp8-encoder = "0.1.3"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

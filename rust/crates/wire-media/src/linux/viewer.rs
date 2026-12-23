@@ -12,17 +12,18 @@ use super::window::Window;
 use crate::playout::Queue;
 use crate::software::{Decoded, SoftDecoder};
 use crate::stamp;
-use crate::video::{Encoded, Result, Shown, Viewer};
+use crate::video::{Coding, Encoded, Result, Shown, Viewer};
 
 /// The best viewer this computer can run. `software` skips the GPU.
-pub fn open(title: &str, software: bool) -> Result<Box<dyn Viewer>> {
-    if !software {
+pub fn open(title: &str, software: bool, coding: Coding) -> Result<Box<dyn Viewer>> {
+    // The GPU part only knows H.264.
+    if !software && coding == Coding::H264 {
         match GpuViewer::open(title) {
             Ok(viewer) => return Ok(Box::new(viewer)),
             Err(error) => crate::note(&format!("watching without the video engine: {error}")),
         }
     }
-    Ok(Box::new(SoftViewer::open(title)?))
+    Ok(Box::new(SoftViewer::open(title, coding)?))
 }
 
 /// A viewer that reads the stamp of every picture (see `stamp`) and tells it with the number of the picture. Costs CPU.
@@ -32,7 +33,7 @@ pub fn open_measuring(
     mut tell: impl FnMut(u64, u32) + 'static,
 ) -> Result<Box<dyn Viewer>> {
     if software {
-        let mut viewer = SoftViewer::open(title)?;
+        let mut viewer = SoftViewer::open(title, Coding::H264)?;
         viewer.inspect(Box::new(move |picture, number| {
             if let Some(stamp) = stamp::read_pixels(&picture.data, picture.width * 4, picture.width) {
                 tell(number, stamp);
@@ -170,10 +171,10 @@ pub struct SoftViewer {
 pub type SoftInspector = Box<dyn FnMut(&Decoded, u64)>;
 
 impl SoftViewer {
-    pub fn open(title: &str) -> Result<SoftViewer> {
+    pub fn open(title: &str, coding: Coding) -> Result<SoftViewer> {
         Ok(SoftViewer {
             window: Window::open(title, "wire-share", (1280, 720))?,
-            decoder: SoftDecoder::new()?,
+            decoder: SoftDecoder::open(coding)?,
             memory: None,
             waiting: Queue::default(),
             spare: None,
@@ -244,6 +245,6 @@ impl Viewer for SoftViewer {
     }
 
     fn engine(&self) -> &'static str {
-        "CPU (OpenH264)"
+        self.decoder.name()
     }
 }

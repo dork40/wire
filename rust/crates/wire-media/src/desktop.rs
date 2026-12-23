@@ -1,7 +1,7 @@
 //! Screens, windows and viewers of whatever desktop this is.
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::video::{Result, Settings, Source, Viewer};
+use crate::video::{Coding, Result, Settings, Source, Viewer};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Window {
@@ -174,8 +174,8 @@ mod imp {
         Ok(Box::new(CameraSource::open(id, settings, software || software_only())?))
     }
 
-    pub fn open_viewer(title: &str, software: bool) -> Result<Box<dyn Viewer>> {
-        viewer::open(title, software || software_only())
+    pub fn open_viewer(title: &str, software: bool, coding: Coding) -> Result<Box<dyn Viewer>> {
+        viewer::open(title, software || software_only(), coding)
     }
 
     /// See `viewer::open_measuring`.
@@ -232,8 +232,8 @@ mod imp {
         Ok(Box::new(CameraSource::open(id, settings, software || software_only())?))
     }
 
-    pub fn open_viewer(title: &str, software: bool) -> Result<Box<dyn Viewer>> {
-        viewer::open(title, software || software_only())
+    pub fn open_viewer(title: &str, software: bool, coding: Coding) -> Result<Box<dyn Viewer>> {
+        viewer::open(title, software || software_only(), coding)
     }
 
     /// See `viewer::open_measuring`.
@@ -293,7 +293,7 @@ mod missing {
         Err("the camera is not available on this system yet".into())
     }
 
-    pub fn open_viewer(_: &str, _: bool) -> Result<Box<dyn Viewer>> {
+    pub fn open_viewer(_: &str, _: bool, _: Coding) -> Result<Box<dyn Viewer>> {
         Err(MISSING.into())
     }
 
