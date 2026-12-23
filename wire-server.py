@@ -439,6 +439,15 @@ def deliver(username: str, packet: dict) -> bool:
         return False
 
 
+def notice_dead_connections(sock: socket.socket) -> None:
+    """Without this a phone that lost its network stays "online" for hours and cannot sign in again."""
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    # Two minutes when nothing is sent, so phones are not woken often; twenty seconds for data nobody confirms.
+    for name, value in (("TCP_KEEPIDLE", 90), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3), ("TCP_USER_TIMEOUT", 20_000)):
+        if hasattr(socket, name):
+            sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
+
+
 def handle(sock: socket.socket, address: tuple[str, int]) -> None:
     key: str | None = None
     try:
@@ -497,9 +506,13 @@ def handle(sock: socket.socket, address: tuple[str, int]) -> None:
             if known and known.get("sign_public") and known["sign_public"] != sign_public:
                 send(sock, {"type": "error", "message": "username belongs to another identity"})
                 return
-            if key in ONLINE:
-                send(sock, {"type": "error", "message": "username is already online"})
-                return
+            held = key in ONLINE
+        if held:
+            # After a network drop the old connection may be dead without the server knowing. A write brings
+            # that out, so the next attempt gets in. Clients ignore a pong they did not ask for.
+            deliver(key, {"type": "pong"})
+            send(sock, {"type": "error", "message": "username is already online"})
+            return
         nonce = os.urandom(32)
         directory_key = server_signing_key()
         directory_public = directory_key.public_key().public_bytes_raw()
@@ -891,6 +904,7 @@ def main() -> None:
             def serve(connection: socket.socket, peer_address: tuple[str, int]) -> None:
                 try:
                     connection.settimeout(15)
+                    notice_dead_connections(connection)
                     secure = secure_context.wrap_socket(connection, server_side=True)
                     handle(secure, peer_address)
                 except (ssl.SSLError, OSError):

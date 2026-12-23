@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Server: a phone that lost its network can sign in again within seconds. Before, the
+  dead connection could keep its name taken for hours.
 - You can share your screen while watching the other person's.
 - `/share stop` ends only your own share and leaves theirs open. When you are not
   sharing, it closes the share you are watching.
