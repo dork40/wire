@@ -29,5 +29,6 @@ wire-p2p.workspace = true
 wire-voice.workspace = true
 
 [dev-dependencies]
+sha2.workspace = true
 tempfile = "3"
 vt100 = "0.16"

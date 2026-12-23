@@ -3,16 +3,25 @@
 mod common;
 
 use std::fs;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
 use common::*;
+use sha2::{Digest, Sha256};
+
+/// SHA-256, without `sha256sum`: Windows has none.
 fn sum(path: &Path) -> String {
-    let output = Command::new("sha256sum").arg(path).output().unwrap();
-    assert!(output.status.success(), "{path:?}");
-    String::from_utf8(output.stdout).unwrap().trim_start_matches('\\').split_whitespace().next().unwrap().to_owned()
+    let mut hash = Sha256::new();
+    let (mut file, mut piece) = (fs::File::open(path).unwrap(), vec![0; 1 << 20]);
+    loop {
+        match file.read(&mut piece).unwrap() {
+            0 => break,
+            read => hash.update(&piece[..read]),
+        }
+    }
+    hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn downloads(home: &Path) -> PathBuf {

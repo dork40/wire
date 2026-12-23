@@ -12,7 +12,7 @@ use windows::core::{Error, GUID, HRESULT, HSTRING, Interface, PWSTR, Ref, Result
 
 use super::gpu::{Gpu, Picture, kind, pair, start};
 use super::share::Engine;
-use crate::camera::{Mode, Rhythm, SILENCE, best, limited};
+use crate::camera::{Mode, Rhythm, SILENCE, best, limited, summary};
 use crate::desktop::Camera;
 use crate::software::Pixels;
 use crate::video::{Encoded, Result, Settings, Source, fit};
@@ -246,7 +246,7 @@ impl Input {
         let modes = modes(&self.reader);
         let all: Vec<Mode> = modes.iter().map(|(_, mode)| *mode).collect();
         let (native, mode) = &modes[best(&all).ok_or(MF_E_INVALIDMEDIATYPE)?];
-        crate::note(&format!("camera mode: {mode:?}, one of {}", all.len()));
+        crate::note(&format!("camera mode: {mode:?}, one of {}: {}", all.len(), summary(&all)));
         // SAFETY: plain calls with pointers to constants.
         unsafe {
             self.reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;

@@ -216,7 +216,9 @@ impl crate::linux::feed::Feed for Drawn {
         self.pixels.extend_from_slice(self.scenery.at(self.count * 6));
         self.count += 1;
         let taken = now_us();
-        stamp::draw(&mut self.pixels, self.scenery.width * 4, (taken / 1000) as u32);
+        let width = self.scenery.width;
+        // Small pictures get one of full size, as from `MadeUp`.
+        stamp::draw_in(&mut self.pixels, width * 4, width.max(1920), (taken / 1000) as u32);
         Ok(Some(taken))
     }
 

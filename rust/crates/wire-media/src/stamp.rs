@@ -15,12 +15,18 @@ fn word(value: u32) -> u64 {
     SYNC << 40 | u64::from(value) << 8 | u64::from(check)
 }
 
-/// Draws into 4-byte pixels, 1920 per row.
+/// Draws into 4-byte pixels of a picture that is 1920 wide.
 pub fn draw(pixels: &mut [u8], stride: usize, value: u32) {
+    draw_in(pixels, stride, 1920, value);
+}
+
+/// The same for a picture `width` pixels wide.
+pub fn draw_in(pixels: &mut [u8], stride: usize, width: usize, value: u32) {
     let word = word(value);
-    for row in pixels.chunks_mut(stride).take(SQUARE) {
-        for (bit, square) in row.chunks_mut(SQUARE * 4).take(BITS).enumerate() {
-            square.fill(if word >> (BITS - 1 - bit) & 1 == 1 { 255 } else { 0 });
+    for row in pixels.chunks_mut(stride).take(SQUARE * width / 1920) {
+        for (x, pixel) in row.chunks_mut(4).take(WIDTH * width / 1920).enumerate() {
+            let bit = x * 1920 / width / SQUARE;
+            pixel.fill(if word >> (BITS - 1 - bit) & 1 == 1 { 255 } else { 0 });
         }
     }
 }
@@ -52,6 +58,10 @@ mod tests {
         draw(&mut pixels, 1920 * 4, 0xdead_beef);
         let mut brightness: Vec<u8> = pixels.iter().step_by(4).copied().collect();
         assert_eq!(read(&brightness, 1920, 1920), Some(0xdead_beef));
+        let mut wide = vec![90; 2560 * 4 * 30];
+        draw_in(&mut wide, 2560 * 4, 2560, 77);
+        let wide: Vec<u8> = wide.iter().step_by(4).copied().collect();
+        assert_eq!(read(&wide, 2560, 2560), Some(77));
         let half: Vec<u8> = brightness.chunks(1920).step_by(2).flat_map(|row| row.iter().step_by(2)).copied().collect();
         assert_eq!(read(&half, 960, 960), Some(0xdead_beef));
         for row in brightness.chunks_mut(1920) {

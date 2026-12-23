@@ -3,6 +3,8 @@
 //!     share send window|monitor <name> <fps> <Mbit/s> <seconds> <folder>
 //!     share view <folder>
 //!
+//! `made-up <width>x<height>` instead of a window sends pictures of our own through the video engine (Linux only).
+//!
 //!     share clock <own port> <address:port of the other computer>
 //!
 //!     share path <own port> <address:port> <Mbit/s> <seconds>   what the network does to plain packets
@@ -20,7 +22,7 @@ use std::time::Duration;
 use wire_media::clock::{cpu_us, now_us};
 use wire_media::desktop::{self, Target};
 use wire_media::transport::{self, Request};
-use wire_media::video::{Result, Settings};
+use wire_media::video::{Result, Settings, Source};
 use wire_p2p::network::IceServers;
 
 fn read(path: PathBuf) -> String {
@@ -49,7 +51,7 @@ fn main() -> Result<()> {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     match words[..] {
         ["send", kind, name, fps, mbit, seconds, folder] => {
-            let what = target(kind, name)?;
+            let what = if kind == "made-up" { Err(name) } else { Ok(target(kind, name)?) };
             let numbers = [fps, mbit, seconds].map(|word| word.parse().expect("a number"));
             send(&runtime, &what, numbers, Path::new(folder))
         }
@@ -70,7 +72,28 @@ fn target(kind: &str, name: &str) -> Result<Target> {
     window.map(|window| Target::Window(window.id)).ok_or("no such window".into())
 }
 
-fn send(runtime: &tokio::runtime::Runtime, what: &Target, [fps, mbit, seconds]: [u32; 3], folder: &Path) -> Result<()> {
+/// The size of made-up pictures stands in for a target.
+type What<'a> = std::result::Result<Target, &'a str>;
+
+fn open(what: &What<'_>, settings: Settings) -> Result<Box<dyn Source>> {
+    match what {
+        Ok(target) => desktop::open_source(target, settings, false),
+        #[cfg(target_os = "linux")]
+        Err(size) => {
+            let (width, height) = size.split_once('x').ok_or("size?")?;
+            wire_media::synthetic::open_on_gpu((number(width), number(height)), settings)
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(_) => Err("only on Linux".into()),
+    }
+}
+
+fn send(
+    runtime: &tokio::runtime::Runtime,
+    what: &What<'_>,
+    [fps, mbit, seconds]: [u32; 3],
+    folder: &Path,
+) -> Result<()> {
     let bitrate = mbit * 1_000_000;
     let (pending, offer) = runtime.block_on(transport::offer(&IceServers::default(), bitrate, false))?;
     write(folder.join("offer"), &offer);
@@ -79,7 +102,7 @@ fn send(runtime: &tokio::runtime::Runtime, what: &Target, [fps, mbit, seconds]: 
     let side = |name, usual| std::env::var(name).map_or(usual, |side| side.parse().expect("a number"));
     let (width, height) = (side("WIDTH", 1920), side("HEIGHT", 1200));
     let settings = Settings { width, height, fps, bitrate, high_profile: link.high_profile };
-    let mut source = desktop::open_source(what, settings, false)?;
+    let mut source = open(what, settings)?;
     println!("sender: {} {:?}", source.engine(), source.settings());
     if link.requests.blocking_recv() != Some(Request::Connected) {
         return Err("no connection".into());

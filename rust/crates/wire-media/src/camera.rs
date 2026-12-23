@@ -52,6 +52,17 @@ pub struct Mode {
     pub compressed: bool,
 }
 
+/// All of them on one line.
+#[cfg(any(windows, test))]
+pub fn summary(modes: &[Mode]) -> String {
+    let one = |Mode { size, fps, compressed }: &Mode| {
+        format!("{}x{}@{fps:.0}{}", size.0, size.1, if *compressed { " compressed" } else { "" })
+    };
+    let mut all: Vec<String> = modes.iter().map(one).collect();
+    all.dedup();
+    all.join(", ")
+}
+
 /// The mode that is nearest to what is wanted: first smooth, then large enough, then no larger than needed.
 #[cfg(any(windows, test))]
 pub fn best(modes: &[Mode]) -> Option<usize> {
@@ -87,6 +98,7 @@ mod tests {
             mode(1280, 720, 29.97, false),
         ];
         assert_eq!(best(&usual), Some(6), "no decoding where it is not needed");
+        assert_eq!(summary(&usual[4..6]), "1280x720@60 compressed, 1280x720@30 compressed");
         assert_eq!(best(&usual[..6]), Some(4));
         assert_eq!(best(&usual[..4]), Some(3), "larger is fine, it is scaled down");
         assert_eq!(best(&usual[..3]), Some(0), "10 pictures per second are none");
