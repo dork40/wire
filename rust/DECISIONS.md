@@ -504,3 +504,28 @@ each way with loss or jitter. "Both" = the two sides talk at the same time all t
   recording, in memory only, through the old settings, the new ones and Python's processing: all within 1 dB, echo -52 -> about -57 dBFS between 200 and 7000 Hz, which is
   the room's own noise. So the headphone detector does no harm there, but how much echo is left below that noise is unknown. **Open:** in the live call before it, the second
   of two passes with the canceller sent back as much as without it (-59 dBFS, first pass -63). Not explained, maybe noise of the room. Not tried: louder, both sides talking.
+
+## 21. A weak line the sender cannot see (2026-12-22)
+
+On mobile data pictures leave here in time and then wait in a queue of the network. The sender said "22 pictures/s, longest gap 100 ms" while the viewer got 2.6 pictures/s
+and gaps of 4 s. `feedback.rs` uses what comes back anyway: a viewer who keeps asking for a keyframe, and a round trip 600 ms above the best one. Then the bitrate goes down
+at once, and `/share stats` says that their picture stood still or that the line holds it up.
+
+Made-up pictures, CPU encoder, network namespaces with a queue of 2.5 s (`bench-share/rust/weakset.sh`); not a real mobile line and not the phone. Longest gap after the first
+second, median (all runs), 5 runs before and 4 or 5 after:
+
+| Line | before | after |
+|---|---|---|
+| automatic, 2.5 -> 0.6 -> 1.5 Mbit/s | 2.6 s (0.5 to 3.1) | 2.4 s (1.7 to 4.8): **not better** |
+| 720p fixed, 0.6 Mbit/s | 2.6 s (1.8 to 6.6), 17 pictures/s | 2.5 s (0.8 to 7.3), 21 pictures/s: gaps **not better** |
+| automatic, 1 Mbit/s, 2 % loss | 2.0 s (0.6 to 2.2) | 0.9 s (0.6 to 3.1): probably better, few runs |
+| the same, packets out of order | not one picture shown, 5 of 5 | 0.5 s (0.3 to 0.5), 21 pictures/s: **solved** |
+
+**Still open:** while the viewer waits for one lost packet to be repeated it asks for nothing, so the sender does not know: one gap of 7.3 s was told as 0.4 s. The Rust
+viewer could ask for a keyframe when newer packets arrive and no picture does; a phone does what WebRTC does.
+
+## 22. Memory over a long time (2026-12-22)
+
+49 -> 63 MB in the 60 min soak is **no leak**. Two soaks with the heap's own numbers beside RSS, at 20 min: the program uses 8 to 11 MB, and 29 to 34 MB are freed memory that
+glibc keeps. 86 messages or 26542 messages in that time end at the same RSS (56 to 60 and 59 to 62 MB); it grows in steps with files of 20 MB, less each time. In the 60 min soak it was
+level from minute 43 on. History (500 messages) and the list against repeats (4096) have limits. Giving memory back (`malloc_trim`) would need unsafe code for about 30 MB; not done.
