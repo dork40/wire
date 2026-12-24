@@ -173,4 +173,5 @@ wire then uses a TURN relay, which only passes along encrypted data. Self-hoster
 
 ## License
 
-No license file has been added yet.
+[MIT](LICENSE). In short: free to use, change and fork, without any warranty, and at your own risk.
+See the [disclaimer](DISCLAIMER.md).
