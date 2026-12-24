@@ -254,6 +254,10 @@ def probe_h264_hardware():
         return _H264_HARDWARE_ENCODER
 
 
+_HARDWARE_MIN_BITRATE = 3_000_000
+_HARDWARE_MIN_PIXELS = 800_000
+
+
 def _wire_h264_encode_frame(self, frame, force_keyframe):
     """Use a verified hardware H.264 encoder, with transparent x264 fallback."""
     if self.codec and (frame.width != self.codec.width or frame.height != self.codec.height
@@ -262,7 +266,10 @@ def _wire_h264_encode_frame(self, frame, force_keyframe):
         self.buffer_pts = None
         self.codec = None
     frame.pict_type = av.video.frame.PictureType.I if force_keyframe else av.video.frame.PictureType.NONE
-    hardware_name = probe_h264_hardware() if _PREFER_H264_HARDWARE else None
+    # Every share begins with little, and a weak line stays there. The CPU does that easily, while the video engine of an AMD card
+    # hung twice right after a new encoder for a small picture with little bitrate.
+    worth_it = self.target_bitrate >= _HARDWARE_MIN_BITRATE and frame.width * frame.height >= _HARDWARE_MIN_PIXELS
+    hardware_name = probe_h264_hardware() if _PREFER_H264_HARDWARE and worth_it else None
     if self.codec is None and hardware_name:
         try:
             self.codec = _configure_h264_context(hardware_name, frame.width, frame.height, self.target_bitrate)
@@ -361,11 +368,15 @@ class AdaptiveBitrate:
     shows a softer picture instead of a frozen one.
     """
     SCALES = (1.0, 0.75, 0.5, 0.375)
+    # Nothing is known about the line at first. A mobile cell with 1 Mbit/s
+    # keeps a start at 20 in a queue of seconds, and the picture stands still.
+    START = 1_000_000
 
     def __init__(self, max_bitrate, min_bitrate=300_000):
         self.max_bitrate = int(max_bitrate)
         self.min_bitrate = min(int(min_bitrate), self.max_bitrate)
-        self.bitrate = self.max_bitrate
+        self.bitrate = min(self.START, self.max_bitrate)
+        self.climbing = self.bitrate < self.max_bitrate  # until something was too much
         self.level = 0
         self.low = self.high = 0
         self.base_rtt = None
@@ -383,6 +394,15 @@ class AdaptiveBitrate:
             # A queue building up in the router shows as rising RTT before loss.
             congested = rtt_ms > self.base_rtt * 2 + 40
         self.congested = congested
+        if self.climbing:
+            if loss > 0.02 or congested:
+                # The report is older than the last doubling, so go below the one before it.
+                self.climbing = False
+                self.bitrate = int(max(self.min_bitrate, self.bitrate / 4))
+            else:
+                self.bitrate = min(self.bitrate * 2, self.max_bitrate)
+                self.climbing = self.bitrate < self.max_bitrate
+            return self.bitrate, self.scale
         if loss > 0.10:
             self.bitrate *= 1 - 0.5 * loss
         elif loss > 0.02 or congested:
@@ -1292,16 +1312,20 @@ class WebRTCShare:
         self.stats = ShareStats()
         self.audio_frames = 0
         if self.adaptive:
-            # Start high and let loss/RTT pull the rate down: aiortc's REMB
-            # estimate ramps far too slowly to find a LAN's capacity itself.
+            # The most it may reach. AdaptiveBitrate gets there by itself: aiortc's
+            # REMB estimate ramps far too slowly to find a LAN's capacity.
             self.target_bitrate = max(self.target_bitrate, 20_000_000)
         self.rate = AdaptiveBitrate(self.target_bitrate)
+        self.beginning = True
         # The "auto" profile hands resolution and fps to the quality ladder.
         self.ladder = QualityLadder(max(width, 1920), max(height, 1080), 60) if self.adaptive else None
         if self.ladder:
             hardware = probe_h264_hardware() if self.hardware_requested else None
-            self.width, self.height, self.fps, _ = self.ladder.initial(self.target_bitrate, bool(hardware))
+            self.offered = self.ladder.initial(self.target_bitrate, bool(hardware))[:3]
+            self.width, self.height, self.fps, _ = self.ladder.initial(self.rate.bitrate, bool(hardware))
             self.adaptation = f"auto: {self.ladder.label}"
+        else:
+            self.offered = (self.width, self.height, self.fps)
         self.network = {}
         self.closed = threading.Event(); self.close_lock = threading.Lock()
         self.thread = threading.Thread(target=self._run, daemon=True); self.thread.start()
@@ -1393,7 +1417,7 @@ class WebRTCShare:
             self.audio_capture = SystemAudioCapture()
             pc.addTransceiver(SystemAudioTrack(self.audio_capture), direction="sendonly")
         offer = await pc.createOffer(); await pc.setLocalDescription(offer)
-        return {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type, "resolution": [self.width, self.height], "fps": self.fps, "codec": self.codec_used, "bitrate": self.target_bitrate, "system_audio": self.system_audio, "source": "window" if self.window_name else "monitor"}
+        return {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type, "resolution": list(self.offered[:2]), "fps": self.offered[2], "codec": self.codec_used, "bitrate": self.target_bitrate, "system_audio": self.system_audio, "source": "window" if self.window_name else "monitor"}
     async def answer(self, offer):
         pc = await self._pc(); await pc.setRemoteDescription(RTCSessionDescription(offer["sdp"], offer["type"]))
         answer = await pc.createAnswer(); await pc.setLocalDescription(answer)
@@ -1464,9 +1488,17 @@ class WebRTCShare:
         target = self.capture.fps
         # Encoder overrun: frames arrive but the encoder can't send them in time.
         overrun = capture_rate >= target * 0.75 and send_rate < target * 0.70
-        if self._ladder_warmup <= 3:
+        if self.beginning:
+            # The size goes along with the bitrate, both ways, until the line is known.
+            self.beginning = self.rate.climbing
+            before = self.ladder.level
+            hardware = _H264_HARDWARE_ENCODER if self.hardware_requested else None
+            level = self.ladder.initial(bitrate, bool(hardware))
+            level = level if level != before else None
+        elif self._ladder_warmup <= 3:
             return
-        level = self.ladder.update(loss, self.rate.congested, overrun, bitrate)
+        else:
+            level = self.ladder.update(loss, self.rate.congested, overrun, bitrate)
         if level:
             width, height, fps, _ = level
             self.capture.set_quality(width, height, fps)
@@ -1516,7 +1548,7 @@ class WebRTCShare:
                 return
             encoder = getattr(self.sender, "_RTCRtpSender__encoder", None) if self.sender else None
             if encoder and hasattr(encoder, "target_bitrate"):
-                set_encoder_bitrate(encoder, self.target_bitrate)
+                set_encoder_bitrate(encoder, self.rate.bitrate)
                 self._update_encoder_name(encoder)
                 return
             await asyncio.sleep(0.05)

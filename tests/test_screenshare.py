@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest import mock
 
 import os as _os
 import sys as _sys
@@ -8,6 +9,7 @@ import sys as _sys
 _sys.path.insert(0, _os.path.join(_os.path.dirname(__file__), ".."))
 
 import wire
+import wire_webrtc
 from wire_webrtc import QualityLadder, AdaptiveBitrate, capture_overloaded, h264_encoder_candidates, interval_loss, parse_hyprland_clients, scaled_size, select_h264_encoder
 
 
@@ -59,6 +61,8 @@ class AdaptiveBitrateTests(unittest.TestCase):
 
     def test_bandwidth_estimate_caps_rate(self):
         rate = AdaptiveBitrate(8_000_000)
+        for _ in range(3):
+            rate.update(0.0, 20)
         self.assertEqual(rate.update(0.0, 20, estimate_bps=2_000_000)[0], 8_000_000)  # clean link: ignored
         self.assertEqual(rate.update(0.05, 20, estimate_bps=2_000_000)[0], 2_000_000)
 
@@ -67,9 +71,65 @@ class AdaptiveBitrateTests(unittest.TestCase):
         rate.update(0.0, 20)
         self.assertLess(rate.update(0.0, 300)[0], 8_000_000)
 
+    def test_begins_low_and_doubles_until_something_is_too_much(self):
+        rate = AdaptiveBitrate(20_000_000)
+        self.assertEqual(rate.bitrate, 1_000_000)
+        self.assertEqual([rate.update(0.0, 20)[0] // 1_000_000 for _ in range(5)], [2, 4, 8, 16, 20])
+        weak = AdaptiveBitrate(20_000_000)
+        weak.update(0.0, 90)
+        weak.update(0.0, 95)
+        self.assertEqual(weak.update(0.0, 900)[0], 1_000_000)  # 4 Mbit/s was too much, and so was 2
+        self.assertLess(weak.update(0.0, 95)[0], 1_100_000)  # no more doubling
+        self.assertEqual(AdaptiveBitrate(600_000).bitrate, 600_000)
+
     def test_scaled_size_is_even_and_bounded(self):
         self.assertEqual(scaled_size(1920, 1080, 0.75), (1440, 810))
         self.assertEqual(scaled_size(641, 361, 0.1), (320, 180))
+
+
+class ShareStartTests(unittest.TestCase):
+    def share(self):
+        share = wire_webrtc.WebRTCShare(lambda _: None, lambda _: None, lambda _: None, 1920, 1080, 60, bitrate=8_000_000, hardware=False, adaptive=True)
+        self.addCleanup(share.close)
+        return share
+
+    def test_the_automatic_size_begins_small_and_goes_along_with_the_bitrate(self):
+        share = self.share()
+        self.assertEqual((share.width, share.height, share.fps), (960, 540, 30))
+        self.assertEqual(share.offered, (1920, 1080, 60))  # what the other side is told
+        share.capture = mock.Mock(fps=30)
+        sizes = []
+        for _ in range(5):
+            share._step_ladder(0.0, share.rate.update(0.0, 20)[0])
+            sizes.append((share.width, share.height, share.fps))
+        self.assertEqual(sizes, [(960, 540, 30), (1280, 720, 30), (1600, 900, 30), (1920, 1080, 60), (1920, 1080, 60)])
+
+    def test_the_size_falls_back_at_once_when_the_climb_was_too_much(self):
+        share = self.share()
+        share.capture = mock.Mock(fps=30)
+        for rtt in (90, 95, 95):
+            share._step_ladder(0.0, share.rate.update(0.0, rtt)[0])
+        self.assertEqual(share.height, 900)
+        share._step_ladder(0.0, share.rate.update(0.0, 900)[0])
+        self.assertEqual(share.height, 540)
+
+    def test_the_video_engine_gets_no_small_pictures_and_no_little_bitrate(self):
+        asked = []
+
+        def configure(name, width, height, bitrate, fps=None):
+            asked.append(name)
+            raise KeyboardInterrupt  # far enough
+
+        frame = lambda width, height: wire_webrtc.VideoFrame(width, height, "yuv420p")
+        with mock.patch.object(wire_webrtc, "_configure_h264_context", configure), \
+                mock.patch.object(wire_webrtc, "probe_h264_hardware", lambda: "h264_vaapi"), \
+                mock.patch.object(wire_webrtc, "_PREFER_H264_HARDWARE", True):
+            for bitrate, size in ((1_000_000, (1920, 1080)), (8_000_000, (960, 540)), (8_000_000, (1920, 1080))):
+                encoder = wire_webrtc.aiortc_h264.H264Encoder()
+                wire_webrtc.set_encoder_bitrate(encoder, bitrate)
+                with self.assertRaises(KeyboardInterrupt):
+                    list(encoder._encode_frame(frame(*size), True))
+        self.assertEqual(asked, ["libx264", "libx264", "h264_vaapi"])
 
 
 class WindowListingTests(unittest.TestCase):
