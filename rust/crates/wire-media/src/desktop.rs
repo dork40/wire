@@ -62,15 +62,6 @@ pub fn software_only() -> bool {
     std::env::var_os("WIRE_SOFTWARE_VIDEO").is_some()
 }
 
-/// Whether it is certain before a share begins that the CPU will encode it.
-pub fn without_engine() -> bool {
-    #[cfg(target_os = "linux")]
-    let none = crate::linux::feed::any_gpu().is_err();
-    #[cfg(not(target_os = "linux"))]
-    let none = false;
-    software_only() || none
-}
-
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
@@ -79,7 +70,7 @@ mod imp {
     use crate::linux::share::{ScreenSource, What, size_of};
     use crate::linux::{feed, screen::Screen, viewer, x11};
     use crate::session::OpenSource;
-    use std::sync::{Mutex, PoisonError};
+    use std::sync::{Arc, Mutex, PoisonError};
 
     /// How this desktop lets programs see it.
     enum Way {
@@ -151,7 +142,7 @@ mod imp {
     pub fn opener(target: Target, software: bool) -> OpenSource {
         let software = software || software_only();
         let chosen: Mutex<Option<Chosen>> = Mutex::default();
-        Box::new(move |settings, without_gpu, stopped| {
+        Arc::new(move |settings, without_gpu, stopped| {
             let software = software || without_gpu;
             if asks(&target) {
                 let mut chosen = chosen.lock().unwrap_or_else(PoisonError::into_inner);
@@ -216,6 +207,7 @@ mod imp {
     pub use crate::windows::capture::{allow_outline, size, targets};
     use crate::windows::share::ScreenSource;
     use crate::windows::viewer;
+    use std::sync::Arc;
 
     /// The program itself shows what there is.
     pub fn asks(_: &Target) -> bool {
@@ -224,7 +216,7 @@ mod imp {
 
     /// Opens it as often as necessary.
     pub fn opener(target: Target, software: bool) -> OpenSource {
-        Box::new(move |settings, without_gpu, _| open_source(&target, settings, software || without_gpu))
+        Arc::new(move |settings, without_gpu, _| open_source(&target, settings, software || without_gpu))
     }
 
     pub fn open_source(target: &Target, settings: Settings, software: bool) -> Result<Box<dyn Source>> {
@@ -286,7 +278,7 @@ mod missing {
     }
 
     pub fn opener(target: Target, _: bool) -> crate::session::OpenSource {
-        Box::new(move |settings, software, _| open_source(&target, settings, software))
+        std::sync::Arc::new(move |settings, software, _| open_source(&target, settings, software))
     }
 
     pub fn open_source(_: &Target, _: Settings, _: bool) -> Result<Box<dyn Source>> {

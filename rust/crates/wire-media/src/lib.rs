@@ -4,6 +4,7 @@ pub mod clock;
 pub mod codec;
 pub mod desktop;
 pub mod feedback;
+pub mod handover;
 #[cfg(target_os = "linux")]
 pub mod linux;
 mod live_rate;

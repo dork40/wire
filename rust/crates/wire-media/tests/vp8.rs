@@ -99,11 +99,11 @@ async fn a_share_in_vp8_is_shown_also_after_the_phone_was_turned() {
     let viewer: OpenViewer = Box::new(move |_, coding| Ok(Box::new(Hidden::open(inside.clone(), coding)?)));
     let (tell, watching) = events();
     let _viewer = session::watch(incoming, viewer, tell);
-    let phone: OpenSource = Box::new(|settings, _, _| {
+    let phone: OpenSource = Arc::new(|settings, _, _| {
         Ok(Box::new(Phone { encoder: encoder(SIZE), size: SIZE, settings, count: 0, began: Instant::now() }))
     });
     let wish = Wish { size: None, fps: Some(30), bitrate: Some(2_000_000) };
-    let sender = session::send(pending.accept(&answer).unwrap(), phone, wish, (960, 540), events().0);
+    let sender = session::send(pending.accept(&answer).unwrap(), phone, wish, (960, 540), false, events().0);
     tokio::time::sleep(Duration::from_secs(5)).await;
     drop(sender);
     let ended = std::iter::from_fn(|| watching.recv_timeout(Duration::from_secs(15)).ok())

@@ -33,10 +33,10 @@ fn main() {
     };
     let link = runtime.block_on(async { pending.accept(&answer) }).unwrap();
     let events = Arc::new(|event: Event| eprintln!("event {} {event:?}", wire_media::clock::now_us() / 1000));
-    let open = Box::new(|settings, _, _: &dyn Fn() -> bool| {
+    let open = Arc::new(|settings, _, _: &dyn Fn() -> bool| {
         MadeUp::open(SCREEN, settings).map(|source| Box::new(source) as Box<dyn wire_media::video::Source>)
     });
-    let running = session::send(link, open, wish, SCREEN, events);
+    let running = session::send(link, open, wish, SCREEN, false, events);
     std::thread::sleep(Duration::from_secs(seconds));
     let report = running.report();
     println!(

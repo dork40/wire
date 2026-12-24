@@ -29,6 +29,9 @@ const LEVELS: [Level; 7] = [
 const SOFTWARE_START: usize = 4;
 const WEAK_START: usize = 5;
 
+/// Enough for a size somebody has chosen.
+const PLENTY: u32 = 8_000_000;
+
 /// Of the time between two pictures, the part encoding may take. The rest is for the shared program.
 const BUSY: f64 = 0.6;
 /// What the next better level may take by calculation before it is tried.
@@ -103,8 +106,29 @@ impl Quality {
         self.processor = self.processor.max(if cores < 4 { WEAK_START } else { SOFTWARE_START });
     }
 
+    /// The video engine has the work now, and the CPU no longer limits anything.
+    pub fn engine(&mut self) {
+        self.processor = 0;
+        (self.slow, self.fast) = (None, None);
+    }
+
     pub fn settings(&self) -> Settings {
-        let level = &LEVELS[self.network.max(self.processor)];
+        self.at(self.network.max(self.processor))
+    }
+
+    /// What a video engine would be asked for.
+    pub fn for_engine(&self) -> Settings {
+        self.at(self.network)
+    }
+
+    /// The network carries the best this share can be, or nearly.
+    pub fn full(&self) -> bool {
+        let best = Quality::new(self.wish, self.original, self.high_profile);
+        if self.wish.automatic() { self.network == best.network } else { self.bitrate >= best.bitrate.min(PLENTY) }
+    }
+
+    fn at(&self, level: usize) -> Settings {
+        let level = &LEVELS[level];
         let (size, fps, most) = if self.wish.automatic() {
             (level.size, level.fps, self.wish.bitrate.unwrap_or(level.most))
         } else {

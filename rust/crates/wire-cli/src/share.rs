@@ -172,6 +172,12 @@ fn made_up() -> bool {
     std::env::var_os("WIRE_TEST_MEDIA").is_some()
 }
 
+/// The user does not want the video engine.
+fn by_choice() -> bool {
+    let settings = DataDir::default_path().and_then(|path| DataDir::new(path).checked_settings());
+    settings.is_ok_and(|settings| !settings.on("stream_hardware"))
+}
+
 const MADE_UP: (u32, u32) = (1280, 720);
 
 fn targets() -> Result<Targets> {
@@ -383,9 +389,9 @@ impl Shares {
             return Err(invalid(format!("{peer}'s version of Wire does not support the camera")));
         }
         let open: OpenSource = if made_up() {
-            Box::new(move |settings, _, _| Ok(Box::new(MadeUp::camera(&id, MADE_UP, settings)?)))
+            Arc::new(move |settings, _, _| Ok(Box::new(MadeUp::camera(&id, MADE_UP, settings)?)))
         } else {
-            Box::new(move |settings, software, _| desktop::open_camera(&id, settings, software))
+            Arc::new(move |settings, software, _| desktop::open_camera(&id, settings, software))
         };
         let wish = Wish { bitrate: Some(CAMERA_BITRATE), ..Wish::default() };
         self.offer(client, peer, ShareKind::Camera, CAMERA_SIZE, (wish, false), open).await?;
@@ -414,9 +420,9 @@ impl Shares {
         let kind = if matches!(target, Target::Window(_)) { ShareKind::Window } else { ShareKind::Screen };
         let asks = !made_up() && desktop::asks(&target);
         let open: OpenSource = if made_up() {
-            Box::new(|settings, _, _| {
+            Arc::new(|settings, _software, _| {
                 #[cfg(target_os = "linux")]
-                if std::env::var_os("WIRE_TEST_MEDIA_GPU").is_some() {
+                if !_software && std::env::var_os("WIRE_TEST_MEDIA_GPU").is_some() {
                     return wire_media::synthetic::open_on_gpu(MADE_UP, settings);
                 }
                 Ok(Box::new(MadeUp::open(MADE_UP, settings)?))
@@ -444,12 +450,9 @@ impl Shares {
     ) -> Result<()> {
         let route = client.share_route(peer).await?;
         let bitrate = wish.highest_bitrate(size);
-        let by_choice = !DataDir::new(DataDir::default_path()?).checked_settings()?.on("stream_hardware");
-        let offered = if by_choice || desktop::without_engine() {
-            transport::offer_carefully(&route.servers, bitrate, sound).await
-        } else {
-            transport::offer(&route.servers, bitrate, sound).await
-        };
+        // Every share begins on the CPU, which may need Cisco's file first. Whether that worked shows when the share begins.
+        std::thread::spawn(|| drop(wire_media::codec::api()));
+        let offered = transport::offer_carefully(&route.servers, bitrate, sound).await;
         let (pending, mut sdp) = offered.map_err(Error::Media)?;
         // A test wants an offer nobody here can show.
         if std::env::var("WIRE_TEST_MEDIA").is_ok_and(|file| std::path::Path::new(&(file + "-only-vp9")).exists()) {
@@ -617,7 +620,9 @@ impl Shares {
                 match pending.accept(&sdp) {
                     Ok(link) => {
                         ours.sound = ours.wants_sound.then(|| link.sound.clone());
-                        ours.running = Some(session::send(link, open, ours.wish, ours.size, events));
+                        // A camera cannot be open twice, and its small pictures are no work for the video engine.
+                        let engine = ours.kind != ShareKind::Camera && !desktop::software_only() && !by_choice();
+                        ours.running = Some(session::send(link, open, ours.wish, ours.size, engine, events));
                     }
                     Err(problem) => {
                         say!("{} failed: {problem}", title(ours.kind));

@@ -151,8 +151,8 @@ pub async fn offer(servers: &IceServers, bitrate: u32, sound: bool) -> Result<(P
     offer_in(Coding::H264, servers, bitrate, sound).await
 }
 
-/// The same, but beginning with little and climbing: a line nobody knows yet may be a mobile one. **Only for the CPU encoder:** the
-/// video engine of an AMD card hung with a new encoder at 960x540 and little bitrate (DECISIONS.md, section 17).
+/// The same, but beginning with little and climbing: a line nobody knows yet may be a mobile one. `session::send` keeps the video
+/// engine out of it until the line is good.
 pub async fn offer_carefully(servers: &IceServers, bitrate: u32, sound: bool) -> Result<(PendingShare, String)> {
     offer_with(Coding::H264, servers, Rate::careful(bitrate), sound).await
 }

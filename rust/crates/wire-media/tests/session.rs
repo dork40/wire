@@ -49,7 +49,7 @@ async fn pair(open: OpenSource, wish: Wish) -> Pair {
     let inside = seen.clone();
     let viewer: OpenViewer = Box::new(move |_, coding| Ok(Box::new(Hidden::open(inside.clone(), coding)?)));
     Pair {
-        sender: Some(session::send(outgoing, open, wish, SIZE, tell_sender)),
+        sender: Some(session::send(outgoing, open, wish, SIZE, false, tell_sender)),
         viewer: Some(session::watch(incoming, viewer, tell_viewer)),
         sending,
         watching,
@@ -59,7 +59,7 @@ async fn pair(open: OpenSource, wish: Wish) -> Pair {
 }
 
 fn made_up() -> OpenSource {
-    Box::new(|settings, _, _| Ok(Box::new(MadeUp::open(SIZE, settings)?)))
+    Arc::new(|settings, _, _| Ok(Box::new(MadeUp::open(SIZE, settings)?)))
 }
 
 const SMALL: Wish = Wish { size: Some((960, 540)), fps: Some(30), bitrate: Some(4_000_000) };
@@ -132,7 +132,7 @@ impl Source for Lamp {
 
 fn lamp(on: &Arc<AtomicBool>, opened: Arc<Mutex<u32>>) -> OpenSource {
     let on = on.clone();
-    Box::new(move |settings, _, _| {
+    Arc::new(move |settings, _, _| {
         let mut opened = opened.lock().unwrap();
         *opened += 1;
         assert!(!on.swap(true, Ordering::SeqCst), "opened twice at the same time");
@@ -162,7 +162,7 @@ async fn nothing_is_captured_before_the_viewer_is_connected() {
     let (incoming, answer) = transport::answer(&offer, &servers).await.unwrap();
     drop(incoming);
     let (tell, sending) = events();
-    let sender = session::send(pending.accept(&answer).unwrap(), lamp(&on, opened.clone()), SMALL, SIZE, tell);
+    let sender = session::send(pending.accept(&answer).unwrap(), lamp(&on, opened.clone()), SMALL, SIZE, false, tell);
     assert!(sending.recv_timeout(Duration::from_secs(2)).is_err());
     assert_eq!((*opened.lock().unwrap(), on.load(Ordering::SeqCst)), (0, false));
     let asked = Instant::now();
@@ -203,7 +203,7 @@ impl Source for Lossy {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_sender_learns_that_the_picture_stands_still_over_there_and_sends_less() {
     let open: OpenSource =
-        Box::new(|settings, _, _| Ok(Box::new(Lossy(MadeUp::open(SIZE, settings)?, Instant::now()))));
+        Arc::new(|settings, _, _| Ok(Box::new(Lossy(MadeUp::open(SIZE, settings)?, Instant::now()))));
     let pair = pair(open, SMALL).await;
     wait_for(&pair.watching, |event| matches!(event, Event::Started(_)));
     tokio::time::sleep(Duration::from_millis(3200)).await;
@@ -260,7 +260,7 @@ impl Source for Still {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_picture_that_does_not_move_for_long_is_no_reason_to_end_the_share() {
-    let open: OpenSource = Box::new(|settings, _, _| Ok(Box::new(Still(MadeUp::open(SIZE, settings)?, false))));
+    let open: OpenSource = Arc::new(|settings, _, _| Ok(Box::new(Still(MadeUp::open(SIZE, settings)?, false))));
     let pair = pair(open, SMALL).await;
     wait_for(&pair.watching, |event| matches!(event, Event::Started(_)));
     tokio::time::sleep(Duration::from_secs(25)).await;

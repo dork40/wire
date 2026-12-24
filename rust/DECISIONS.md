@@ -541,3 +541,19 @@ unsafe code for about 30 MB; not done.
   sets both to the same. The first version set the target first, so every step up was refused and quietly cost a new encoder and a keyframe. Now limit up, target, limit down, with a test for both ways.
   This was also why section 12 found that raising it "costs a keyframe too".
 - **A keyframe that is too large is made coarser first** (least quantiser 38, then 44), and only then at half the size.
+
+### Who encodes: the CPU first, the video engine once the line is good (`handover.rs`, `session.rs`)
+
+The video engine of an AMD card hung with a new encoder for 960x540 at 1.4 Mbit/s (section 17), which is just what a careful start asks for. So:
+
+- **Every share begins on the CPU.** The video engine takes over when the line has carried full quality (6.25 Mbit/s for 1080p60) for 0.5 s, or at least 4 Mbit/s for 2 s.
+- **The new source is opened beside the old one**, each on its own thread, and takes over with its first keyframe. So nothing stands still, however long the driver needs. If it
+  brings no picture within 5 s, or there is no video engine, the CPU goes on and it is not tried again in this share.
+- **Below 3 Mbit/s the CPU takes over again.** The video engine is told nothing more then, neither the new bitrate nor the wish for a keyframe. It comes back after 10 s of a good line at the
+  earliest, then 20 s, up to 5 min; when it stopped by itself (a window with a new size) after 3 s, doubling too.
+- **It is never asked for less than 800,000 pixels or 3 Mbit/s.** So small windows, a bitrate chosen below 4 Mbit/s and the camera (720p, 2.5 Mbit/s, and it cannot be opened twice) stay on the CPU.
+  Price: the camera costs a computer with a video engine about a quarter of a core more than before (section 9: 8.6 ms per picture), on old ones more, where size steps down by the measured time.
+- **Exception:** where the CPU cannot encode at all (Cisco's file missing or switched off, a desktop that keeps pictures inside the GPU) the video engine works alone, with at least 4 Mbit/s as before.
+  A weak line freezes there as it always did. The file is fetched when a share is offered.
+- Tested with made-up encoders and a made-up network (`tests/handover.rs`): 1080p60 from the "engine" within 3 s, no gap over 100 ms although it takes 400 ms to open. **Not tried with a real video engine**, on
+  purpose; also open: whether every desktop portal lets one choice be captured twice at the same time (if not, the CPU goes on).
