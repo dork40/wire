@@ -540,7 +540,29 @@ unsafe code for about 30 MB; not done.
 - **Another bitrate without another encoder** (`live_rate.rs`, the only unsafe code of the CPU encoder). OpenH264 refuses a target above its limit, and the crate `openh264`
   sets both to the same. The first version set the target first, so every step up was refused and quietly cost a new encoder and a keyframe. Now limit up, target, limit down, with a test for both ways.
   This was also why section 12 found that raising it "costs a keyframe too".
-- **A keyframe that is too large is made coarser first** (least quantiser 38, then 44), and only then at half the size.
+- **A picture in which everything changes begins without details** (`SoftEncoder`). OpenH264 cannot keep such a picture small. Making it coarser (least quantiser 38, then 44) did,
+  but the limit had to stay for the pictures after it, and those then used a quarter of the bitrate: at 720p and 1.5 Mbit/s 340 to 540 kbit/s. Now the picture is softened (means of 8x8 pixels,
+  a tenth of the bytes) and the next ones bring the details, as fast as 1.5 times the budget of a picture allows: sharp after 13 to 19 pictures, 86 to 114 % of the bitrate used, nothing left out.
+  If that is too much within 2 s, half the size as before. Softening costs 2 ms per 720p picture, only during that time.
+- **Little sent also meant little estimated.** At the first sign of a queue the estimate is cut to 85 % of what arrived; with an encoder that sent a tenth of the line it fell from 3.6 Mbit/s
+  to 0.24. With the bitrate really used this no longer shows. The rule itself is unchanged, so after a still picture it can still happen.
+- **Fewer pictures before smaller ones on a weak line:** 720p at 15 per second from 500 kbit/s, 540p15 from 250. Text stays readable. A slow CPU still gets 540p30, then 360p30.
+
+Made-up lines, a real libwebrtc viewer, 35 s, 3 runs each with a page of text (720p) or, marked *, scenery that changes everywhere:
+
+| line | used, Mbit/s | shown | longest gap |
+|---|---|---|---|
+| 1 Mbit/s | 0.74 to 0.80 | 720p, 15/s | 133 to 267 ms |
+| 1 Mbit/s with 1 % loss * | 0.58 to 0.74 | mostly 540p to 720p, 14 to 15/s | 167 to 217 ms |
+| 1.5 Mbit/s | 1.02 to 1.18 | 720p, 15/s | 133 to 150 ms |
+| 1.5 Mbit/s in bursts, like a mobile cell | 1.04 to 1.07 | 720p, 15/s | 100 to 167 ms |
+| 2.5 Mbit/s * | 1.89 to 1.94 | 720p, 27 to 28/s | 100 to 133 ms |
+| 2.5, then 0.6, then 1.5 * | 0.90 to 0.95 | 360p to 720p, 16 to 17/s | 283 to 300 ms |
+| jumping 0.5 to 2.6 with holes of 0.4 s, 0.3 % loss | 0.68 to 1.19 | mostly 540p to 720p, 15 to 19/s | 233 to 835 ms |
+| Wi-Fi | 2.93 to 2.96 | 720p, 29 to 30/s | 57 to 107 ms |
+
+The version before used 0.29 on the bursts line, at 360p to 720p, and text below 18 px could not be read; now 10 px can. In one of three Wi-Fi runs with scenery the CPU of the laptop (saving power) was too slow and the size went
+to 540p. Not measured again on a real mobile line yet.
 
 ### Who encodes: the CPU first, the video engine once the line is good (`handover.rs`, `session.rs`)
 

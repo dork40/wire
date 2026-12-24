@@ -3,8 +3,7 @@
 use openh264::Timestamp;
 use openh264::decoder::{Decoder, DecoderConfig};
 use openh264::encoder::{
-    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, Profile, QpRange, RateControlMode, UsageType,
-    VuiConfig,
+    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, Profile, RateControlMode, UsageType, VuiConfig,
 };
 use openh264::formats::{YUVSlices, YUVSource};
 
@@ -73,6 +72,57 @@ impl Planes {
             colour(&self.rows[0], &self.rows[1], u, v);
         }
     }
+
+    /// Leaves so much of what is finer than SOFT pixels, of SHARP.
+    fn soften(&mut self, details: u32) {
+        if details < SHARP {
+            soften(&mut self.y, self.width, details);
+            soften(&mut self.u, self.width / 2, details);
+            soften(&mut self.v, self.width / 2, details);
+        }
+    }
+}
+
+/// Mixes every pixel with the mean of its block, with even steps from the middle of one block to the next.
+fn soften(plane: &mut [u8], width: usize, details: u32) {
+    let height = plane.len() / width;
+    let (across, down) = (width.div_ceil(SOFT), height.div_ceil(SOFT));
+    let mut sums = vec![(0u32, 0u32); across * down];
+    for (y, row) in plane.chunks_exact(width).enumerate() {
+        for (block, sum) in row.chunks(SOFT).zip(&mut sums[y / SOFT * across..]) {
+            sum.0 += block.iter().map(|value| u32::from(*value)).sum::<u32>();
+            sum.1 += block.len() as u32;
+        }
+    }
+    let means: Vec<u32> = sums.into_iter().map(|(sum, count)| sum / count).collect();
+    // Two rows or columns of blocks, and how much of the second, of 256.
+    let place = |at: usize, count: usize| {
+        let at = (2 * at + 1) * 128 / SOFT;
+        let block = |at: usize| (at / 256).min(count - 1);
+        (block(at.saturating_sub(128)), block(at + 128), ((at + 128) % 256) as i32)
+    };
+    let half = SOFT / 2;
+    let keep = details as i32;
+    let mut line = vec![0i32; across];
+    let mut smooth = vec![0i32; width + SOFT];
+    for (y, row) in plane.chunks_exact_mut(width).enumerate() {
+        let (above, below, part) = place(y, down);
+        let (above, below) = (&means[above * across..][..across], &means[below * across..][..across]);
+        for ((value, above), below) in line.iter_mut().zip(above).zip(below) {
+            *value = *above as i32 * (256 - part) + *below as i32 * part;
+        }
+        // From the middle of one block to the middle of the next. The outer halves are even.
+        smooth[..half].fill(line[0]);
+        for (block, out) in smooth[half..].as_chunks_mut::<SOFT>().0.iter_mut().take(across).enumerate() {
+            let (left, right) = (line[block], line[(block + 1).min(across - 1)]);
+            for (x, value) in out.iter_mut().enumerate() {
+                *value = left + (right - left) * (2 * x as i32 + 1) / (2 * SOFT as i32);
+            }
+        }
+        for (value, smooth) in row.iter_mut().zip(&smooth) {
+            *value = ((((smooth + 128) >> 8) * (SHARP as i32 - keep) + i32::from(*value) * keep + 128) >> 8) as u8;
+        }
+    }
 }
 
 /// The centre of pixel `to` of `size`, in a picture of size `from`.
@@ -117,40 +167,41 @@ fn colour(top: &[u8], bottom: &[u8], u: &mut [u8], v: &mut [u8]) {
     }
 }
 
-/// One picture may keep the line busy for this many milliseconds, and for the second number while hardly anything moves:
-/// then nobody misses the pictures that have to wait, and text gets sharp again.
-const BUSY: (u64, u64) = (250, 1000);
-/// What is given up for that, one step after the other: first sharpness (the least quantiser OpenH264 may use), then half the size.
-type Step = (u32, u8);
-const STEPS: [Step; 6] = [(1, 0), (1, 38), (1, 44), (2, 38), (2, 44), (2, 51)];
-/// The same for pictures of at most this height, which are not made smaller.
+/// One picture may keep the line busy for this many milliseconds.
+const BUSY: u64 = 250;
+/// Pictures are not made lower than half of this for it.
 const LOWEST: u32 = 360;
-const STEPS_WHEN_LOW: [Step; 4] = [(1, 0), (1, 38), (1, 44), (1, 51)];
-/// After so long the full size is tried again, in microseconds.
+/// Half the size is kept for so long, in microseconds, and twice as long each time the full size was too much again soon.
 const RETRY: i64 = 2_000_000;
+const LONGEST_RETRY: i64 = 32_000_000;
+/// All details, and how many more come with each picture, as long as it stays below this many tenths of what is there for one.
+const SHARP: u32 = 256;
+const SHARPER: u32 = 20;
+const ROOM: u64 = 15;
+/// Without details, only what is larger than so many pixels is left.
+const SOFT: usize = 8;
 
 /// OpenH264 cannot keep a picture small in which everything changes, however low the bitrate is. On a slow line such a
-/// picture stops all others for a second and more. So it is not sent, but made again coarser, and at half the size if need be.
+/// picture stops all others for a second and more. So it is not sent, but made again without details, a tenth as large, and
+/// the next ones bring the details as fast as the bitrate allows. If that is too much too, the size is halved.
 pub struct SoftEncoder {
     settings: Settings,
     now: OneSize,
-    /// While pictures are smaller than wanted.
-    reduced: Option<Reduced>,
-}
-
-struct Reduced {
-    /// Which of STEPS.
-    step: usize,
-    since: i64,
-    /// Made since then.
-    bytes: usize,
-    /// How often the full size was too large even though hardly anything moved.
-    patience: u64,
+    /// Of SHARP.
+    details: u32,
+    /// As many as these pictures can have.
+    limit: u32,
+    /// When it last began without details.
+    soft: Option<i64>,
+    /// Since when it has had half the size.
+    half: Option<i64>,
+    retry: i64,
 }
 
 impl SoftEncoder {
     pub fn new(settings: &Settings) -> Result<SoftEncoder> {
-        Ok(SoftEncoder { settings: *settings, now: OneSize::new(settings, STEPS[0])?, reduced: None })
+        let now = OneSize::new(settings, 1)?;
+        Ok(SoftEncoder { settings: *settings, now, details: SHARP, limit: SHARP, soft: None, half: None, retry: RETRY })
     }
 
     /// Another bitrate alone goes on without a keyframe.
@@ -164,53 +215,55 @@ impl SoftEncoder {
         Ok(())
     }
 
-    /// Pictures are smaller than wanted for now. Keep them coming, even the same one, or it stays that way.
+    /// Pictures are worse than wanted for now. Keep them coming, even the same one, or it stays that way.
     pub fn reduced(&self) -> bool {
-        self.reduced.is_some()
-    }
-
-    fn steps(&self) -> &'static [Step] {
-        if self.settings.width.min(self.settings.height) > LOWEST { &STEPS } else { &STEPS_WHEN_LOW }
-    }
-
-    fn bytes_in(&self, milliseconds: u64) -> u64 {
-        u64::from(self.settings.bitrate) * milliseconds / 8000
+        self.details < self.limit || self.half.is_some()
     }
 
     /// Scales, converts and encodes. The first picture is always a keyframe. `None` when the picture was left out
     /// to keep the bitrate. The size may be smaller than in the settings.
     pub fn encode(&mut self, picture: Pixels<'_>, keyframe: bool, taken: i64) -> Result<Option<Encoded>> {
-        if let Some(Reduced { step, since, bytes, patience }) = self.reduced
-            && taken - since >= RETRY
-        {
-            let calm = (bytes as u64) < self.bytes_in((taken - since) as u64 / 1000) / 5;
-            let most = self.bytes_in(if calm { BUSY.1 * (patience + 1) } else { BUSY.0 });
-            let better = if calm { 0 } else { step - 1 };
-            let mut full = OneSize::new(&self.settings, self.steps()[better])?;
-            let coded = full.encode(picture, true, taken)?;
-            if coded.as_ref().is_some_and(|coded| coded.data.len() as u64 <= most) {
-                self.now = full;
-                self.reduced = (better > 0).then_some(Reduced { step: better, since: taken, bytes: 0, patience: 0 });
-                return Ok(coded);
-            }
-            self.reduced =
-                Some(Reduced { step, since: taken, bytes: 0, patience: if calm { patience + 1 } else { 0 } });
+        let most = u64::from(self.settings.bitrate) * BUSY / 8000;
+        if self.half.is_some_and(|since| taken - since >= self.retry) {
+            (self.half, self.limit) = (None, SHARP);
+            self.begin_soft(1, taken)?;
         }
         loop {
-            let coded = self.now.encode(picture, keyframe, taken)?;
-            let Some(length) = coded.as_ref().map(|coded| coded.data.len()) else { return Ok(None) };
-            let step = self.reduced.as_ref().map_or(0, |reduced| reduced.step) + 1;
-            let next = self.steps().get(step);
-            let Some(next) = next.filter(|_| length as u64 > self.bytes_in(BUSY.0)) else {
-                if let Some(reduced) = &mut self.reduced {
-                    reduced.bytes += length;
+            let coded = self.now.encode(picture, self.details, keyframe, taken)?;
+            let Some(length) = coded.as_ref().map(|coded| coded.data.len() as u64) else { return Ok(None) };
+            let smallest = self.half.is_some() || self.settings.width.min(self.settings.height) <= LOWEST;
+            let soon = self.soft.is_some_and(|at| taken - at < RETRY);
+            if length <= most || smallest && self.details == 0 {
+                let budget = u64::from(self.settings.bitrate / 8 / self.settings.fps.max(1));
+                if self.limit < SHARP && !soon {
+                    self.limit = SHARP;
+                }
+                if length * 10 <= budget * ROOM {
+                    self.details = (self.details + SHARPER).min(self.limit);
                 }
                 return Ok(coded);
-            };
+            }
             // The next one begins with a keyframe, so nobody misses this picture.
-            self.now = OneSize::new(&self.settings, *next)?;
-            self.reduced = Some(Reduced { step, since: taken, bytes: 0, patience: 0 });
+            if smallest {
+                self.limit = if soon { self.details / 2 } else { SHARP };
+                self.begin_soft(if self.half.is_some() { 2 } else { 1 }, taken)?;
+            } else if soon {
+                self.half = Some(taken);
+                self.retry = (self.retry * 2).min(LONGEST_RETRY);
+                self.begin_soft(2, taken)?;
+            } else {
+                if self.soft.is_none_or(|at| taken - at > LONGEST_RETRY) {
+                    self.retry = RETRY;
+                }
+                self.begin_soft(1, taken)?;
+            }
         }
+    }
+
+    fn begin_soft(&mut self, part: u32, taken: i64) -> Result<()> {
+        self.now = OneSize::new(&self.settings, part)?;
+        (self.details, self.soft) = (0, Some(taken));
+        Ok(())
     }
 }
 
@@ -221,7 +274,8 @@ struct OneSize {
 }
 
 impl OneSize {
-    fn new(settings: &Settings, (part, coarse): Step) -> Result<OneSize> {
+    /// `part` divides the size.
+    fn new(settings: &Settings, part: u32) -> Result<OneSize> {
         let config = EncoderConfig::new()
             .bitrate(BitRate::from_bps(settings.bitrate))
             .max_frame_rate(FrameRate::from_hz(settings.fps as f32))
@@ -233,7 +287,6 @@ impl OneSize {
             .profile(Profile::Baseline)
             // Without this it exceeds the bitrate several times over when everything changes.
             .skip_frames(true)
-            .qp(QpRange::new(coarse, 51))
             .adaptive_quantization(false)
             .background_detection(false)
             .num_threads(1)
@@ -243,7 +296,7 @@ impl OneSize {
         Ok(OneSize { encoder, planes: Planes::new(side(settings.width), side(settings.height)) })
     }
 
-    fn encode(&mut self, picture: Pixels<'_>, keyframe: bool, taken: i64) -> Result<Option<Encoded>> {
+    fn encode(&mut self, picture: Pixels<'_>, details: u32, keyframe: bool, taken: i64) -> Result<Option<Encoded>> {
         let enough = picture.width >= 2
             && picture.height >= 2
             && picture.stride >= picture.width * 4
@@ -252,6 +305,7 @@ impl OneSize {
             return Err("the picture is incomplete".into());
         }
         self.planes.fill(picture);
+        self.planes.soften(details);
         if keyframe {
             self.encoder.force_intra_frame();
         }
@@ -427,22 +481,69 @@ mod tests {
         let mut encoder = SoftEncoder::new(&settings).unwrap();
         let mut decoder = SoftDecoder::new().unwrap();
         let mut time = 0;
-        let mut send = |picture: &[u8]| {
+        let mut send = |encoder: &mut SoftEncoder, picture: &[u8]| {
             time += 33_333;
             let coded = encoder.encode(pixels(picture), false, time).unwrap()?;
             let decoded = decoder.decode(&coded.data, None).unwrap().expect("can be decoded without what was left out");
             Some((coded.data.len(), decoded.width))
         };
         let calm = picture(1);
-        assert_eq!(send(&calm).unwrap().1, 1280);
-        let (_, width) = send(&noise(1)).unwrap();
-        assert_eq!(width, 640, "half the size");
-        // While everything goes on changing it stays small, and no picture keeps the line busy for longer than allowed.
-        assert!((2..90).filter_map(|n| send(&noise(n))).all(|(length, width)| width == 640 && length <= 31_250));
-        // When it is calm the full size comes back.
-        let widths: Vec<usize> = (0..200).filter_map(|_| send(&calm)).map(|(_, width)| width).collect();
-        assert_eq!(widths.last(), Some(&1280));
-        assert!(widths.iter().take_while(|width| **width == 640).count() < 130, "within some seconds");
+        assert_eq!(send(&mut encoder, &calm).unwrap().1, 1280);
+        // While everything changes no picture keeps the line busy for longer than allowed.
+        let wild: Vec<_> = (1..180).filter_map(|n| send(&mut encoder, &noise(n))).collect();
+        assert!(wild.iter().all(|(length, _)| *length <= 31_250), "{:?}", wild.iter().max());
+        let half = wild.iter().filter(|(_, width)| *width == 640).count();
+        assert!(half * 10 > wild.len() * 8, "{half} of {}", wild.len());
+        // When it is calm the full size comes back, with everything.
+        let widths: Vec<usize> = (0..400).filter_map(|_| send(&mut encoder, &calm)).map(|(_, width)| width).collect();
+        assert_eq!((widths.last(), encoder.reduced()), (Some(&1280), false));
+    }
+
+    /// Something new everywhere, as when a share begins, on lines with little bitrate.
+    #[test]
+    fn after_a_full_change_the_bitrate_is_used_and_no_picture_left_out() {
+        let scenery = crate::synthetic::Scenery::new(SIZE.0, SIZE.1);
+        for (width, height, bitrate) in
+            [(640, 360, 400_000), (960, 540, 1_000_000), (1280, 720, 1_500_000), (1280, 720, 2_500_000)]
+        {
+            let mut encoder = SoftEncoder::new(&Settings { bitrate, ..settings(width, height) }).unwrap();
+            let mut sharp = None;
+            let sizes: Vec<usize> = (0..90)
+                .map(|n| {
+                    let coded = encoder.encode(pixels(scenery.at(n * 6)), false, n as i64 * 33_333).unwrap();
+                    sharp = sharp.or((!encoder.reduced()).then_some(n));
+                    coded.map_or(0, |coded| coded.data.len())
+                })
+                .collect();
+            let left_out = sizes.split(|size| *size > 0).map(<[usize]>::len).max();
+            let used = sizes.iter().sum::<usize>() * 8 / 3;
+            println!(
+                "{height}: {used} of {bitrate} bit/s, sharp after {sharp:?} pictures, largest {:?}",
+                sizes.iter().max()
+            );
+            assert!(sizes.iter().all(|size| *size as u32 <= bitrate / 32), "{sizes:?}");
+            assert!(left_out <= Some(2), "{left_out:?}: {sizes:?}");
+            assert!(used * 10 > bitrate as usize * 7, "{used} of {bitrate}");
+            assert!(sharp.is_some_and(|n| n < 60), "{sharp:?}");
+        }
+    }
+
+    #[test]
+    fn softening_keeps_even_steps_and_removes_what_is_fine() {
+        for (width, height) in [(160, 90), (100, 50), (8, 6), (2, 2)] {
+            let even: Vec<u8> = (0..width * height).map(|n| (n % width) as u8).collect();
+            let mut soft = even.clone();
+            soften(&mut soft, width, 0);
+            let off = |n: usize| i32::from(soft[n]).abs_diff(i32::from(even[n]));
+            assert!((0..soft.len()).filter(|n| (4..width.max(4) - 4).contains(&(n % width))).all(|n| off(n) <= 2));
+            let lines: Vec<u8> = (0..width * height).map(|n| (n % width % 2 * 200) as u8).collect();
+            let mut soft = lines.clone();
+            soften(&mut soft, width, 0);
+            assert!(soft.iter().all(|value| value.abs_diff(100) <= 2), "{soft:?}");
+            let mut half = lines.clone();
+            soften(&mut half, width, 128);
+            assert!(half.iter().zip(&lines).all(|(value, was)| value.abs_diff(if *was > 0 { 150 } else { 50 }) <= 2));
+        }
     }
 
     #[test]

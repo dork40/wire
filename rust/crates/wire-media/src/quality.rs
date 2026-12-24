@@ -9,25 +9,39 @@ struct Level {
     fps: u32,
     least: u32,
     most: u32,
+    who: Who,
 }
 
-const fn level(width: u32, fps: u32, least: u32, most: u32) -> Level {
+/// Whose shortage a level is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Who {
+    Both,
+    Network,
+    Processor,
+}
+
+const fn level(width: u32, fps: u32, least: u32, most: u32, who: Who) -> Level {
     // 16:10, so that laptop screens keep their full width too.
-    Level { size: (width, width * 10 / 16), fps, least, most }
+    Level { size: (width, width * 10 / 16), fps, least, most, who }
 }
 
-const LEVELS: [Level; 7] = [
-    level(2560, 60, 12_000_000, 30_000_000),
-    level(1920, 60, 5_000_000, 20_000_000),
-    level(1600, 60, 3_500_000, 14_000_000),
-    level(1280, 60, 2_200_000, 9_000_000),
-    level(1280, 30, 1_200_000, 5_000_000),
-    level(960, 30, 600_000, 2_500_000),
-    level(640, 30, 0, 1_200_000),
+/// On a weak line a sharp picture counts for more than a smooth one: text has to stay readable. A slow CPU gets smaller
+/// pictures instead, as half as many would be a waste of a good line.
+const LEVELS: [Level; 10] = [
+    level(2560, 60, 12_000_000, 30_000_000, Who::Both),
+    level(1920, 60, 5_000_000, 20_000_000, Who::Both),
+    level(1600, 60, 3_500_000, 14_000_000, Who::Both),
+    level(1280, 60, 2_200_000, 9_000_000, Who::Both),
+    level(1280, 30, 1_200_000, 5_000_000, Who::Both),
+    level(1280, 15, 500_000, 2_500_000, Who::Network),
+    level(960, 30, 0, 2_500_000, Who::Processor),
+    level(960, 15, 250_000, 1_500_000, Who::Network),
+    level(640, 30, 0, 1_200_000, Who::Processor),
+    level(640, 15, 0, 800_000, Who::Both),
 ];
 /// Where a computer without a video engine begins: 720p30, or 540p30 with few cores.
 const SOFTWARE_START: usize = 4;
-const WEAK_START: usize = 5;
+const WEAK_START: usize = 6;
 
 /// Enough for a size somebody has chosen.
 const PLENTY: u32 = 8_000_000;
@@ -146,13 +160,15 @@ impl Quality {
     /// The network's estimate has changed.
     pub fn network(&mut self, bitrate: u32) {
         self.bitrate = bitrate;
-        let fits = |level: &Level| level.least <= bitrate;
+        let ours = |level: &Level| level.who != Who::Processor;
+        let fits = |level: &Level| ours(level) && level.least <= bitrate;
         let now = &LEVELS[self.network];
         if !fits(now) {
             self.network = LEVELS.iter().position(fits).unwrap_or(LEVELS.len() - 1).max(self.network);
         } else {
             // Better again only with some room, or it would go back and forth.
-            let better = LEVELS.iter().position(|level| f64::from(level.least) * 1.25 <= f64::from(bitrate));
+            let better =
+                LEVELS.iter().position(|level| ours(level) && f64::from(level.least) * 1.25 <= f64::from(bitrate));
             let best = Quality::new(self.wish, self.original, self.high_profile).network;
             self.network = self.network.min(better.unwrap_or(self.network).max(best));
         }
@@ -170,12 +186,14 @@ impl Quality {
         let cost = cost.as_secs_f64();
         if share(cost, &LEVELS[current]) > BUSY {
             self.fast = None;
-            if now.duration_since(*self.slow.get_or_insert(now)) < SLOW_AFTER || current + 1 == LEVELS.len() {
+            let slow = now.duration_since(*self.slow.get_or_insert(now)) >= SLOW_AFTER;
+            let Some(less) = (current + 1..LEVELS.len()).find(|n| LEVELS[*n].who != Who::Network).filter(|_| slow)
+            else {
                 return false;
-            }
+            };
             self.slow = None;
             self.failed = Some(now);
-            self.processor = current + 1;
+            self.processor = less;
             return true;
         }
         self.slow = None;
@@ -183,7 +201,8 @@ impl Quality {
         if self.processor <= self.network {
             return false;
         }
-        let next = &LEVELS[self.processor - 1];
+        let Some(more) = (0..self.processor).rfind(|n| LEVELS[*n].who != Who::Network) else { return false };
+        let next = &LEVELS[more];
         let predicted = share(cost * pixels(next) / pixels(&LEVELS[current]), next);
         let best = Quality::new(self.wish, self.original, self.high_profile).processor;
         if self.processor == best || predicted > ROOM {
@@ -195,7 +214,7 @@ impl Quality {
             return false;
         }
         self.fast = None;
-        self.processor -= 1;
+        self.processor = more;
         true
     }
 }
@@ -219,13 +238,13 @@ mod tests {
         assert_eq!(size(&quality), (1600, 1000, 60));
         assert_eq!(quality.settings().bitrate, 4_000_000);
         quality.network(1_000_000);
-        assert_eq!(size(&quality), (960, 600, 30));
+        assert_eq!(size(&quality), (1280, 800, 15), "fewer pictures before smaller ones");
         quality.network(1_300_000);
-        assert_eq!(size(&quality), (960, 600, 30), "too little room to go up");
+        assert_eq!(size(&quality), (1280, 800, 15), "too little room to go up");
         quality.network(18_000_000);
         assert_eq!(size(&quality), (1920, 1200, 60));
         quality.network(50_000);
-        assert_eq!(size(&quality), (640, 400, 30));
+        assert_eq!(size(&quality), (640, 400, 15));
     }
 
     #[test]
@@ -256,6 +275,23 @@ mod tests {
         assert!(!quality.processor(ms(3), after(9000)));
         assert!(!quality.processor(ms(3), after(30_000)), "not again so soon");
         assert!(quality.processor(ms(3), after(70_000)));
+    }
+
+    #[test]
+    fn a_weak_line_and_a_slow_cpu_have_their_own_steps() {
+        let start = Instant::now();
+        let mut quality = Quality::new(Wish::default(), SCREEN, true);
+        quality.software(8);
+        for second in 0..60 {
+            quality.processor(Duration::from_millis(200), start + Duration::from_secs(second));
+        }
+        assert_eq!(size(&quality), (640, 400, 15), "there is always a last step");
+        let mut quality = Quality::new(Wish::default(), SCREEN, true);
+        quality.software(8);
+        for (bitrate, wanted) in [(1_000_000, (1280, 800, 15)), (400_000, (960, 600, 15)), (200_000, (640, 400, 15))] {
+            quality.network(bitrate);
+            assert_eq!(size(&quality), wanted);
+        }
     }
 
     #[test]
