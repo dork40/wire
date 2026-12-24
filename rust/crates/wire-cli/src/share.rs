@@ -530,9 +530,9 @@ impl Shares {
             return Ok(());
         }
         for Ours { id, peer, running, .. } in ours {
-            finish(running).await;
-            // The room may be closed already.
-            let _ = client.share_signal(&peer, &ShareSignal::Stopped { id }).await;
+            // At the same time: whoever only sees the connection end cannot tell why. The room may be closed already.
+            let stopped = ShareSignal::Stopped { id };
+            let _ = tokio::join!(client.share_signal(&peer, &stopped), finish(running));
         }
         say!("{}", if camera { "camera off" } else { "screen share stopped" });
         Ok(())
@@ -550,8 +550,8 @@ impl Shares {
         }
         for id in ids {
             let Some(Watching { peer, running, .. }) = self.watching.remove(&id) else { continue };
-            finish(running).await;
-            let _ = client.share_signal(&peer, &ShareSignal::Stopped { id }).await;
+            let stopped = ShareSignal::Stopped { id };
+            let _ = tokio::join!(client.share_signal(&peer, &stopped), finish(running));
             say!("no longer watching {peer}{}", if camera { "'s camera" } else { "" });
         }
         Ok(())

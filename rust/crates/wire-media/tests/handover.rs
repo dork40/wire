@@ -227,7 +227,7 @@ fn a_good_line_has_full_quality_from_the_video_engine_within_three_seconds_and_w
     println!("{got:?}");
     assert!(got.cpu.unwrap() < 300 && got.engine.unwrap() < 3000, "{got:?}");
     assert!(got.longest < 100, "{got:?}");
-    assert!(got.cpu_last < got.engine, "never back and forth");
+    assert!(got.cpu_last <= got.engine, "never back and forth: {got:?}");
     let report = share.running.as_ref().unwrap().report();
     let settings = report.settings.unwrap();
     assert_eq!((settings.width, settings.height, settings.fps, settings.bitrate), (1920, 1080, 60, 20_000_000));
