@@ -306,6 +306,7 @@ class UnansweredCallTests(Voice):
             app.webrtc_shares, app.viewing_shares, app.share_peers = {}, set(), {}
             app.name, app.settings, app.voice_hub = name, wire.parse_settings({}), None
             app.calls, app.peers, app.links = {}, {}, {}
+            app.room_asks, app.requests = {}, {}
             app.refresh_typing_status = lambda: None
             app.call_requests, app.calls_asked, app.incoming_files, app.room = {}, {}, {}, None
             app.closing = threading.Event()

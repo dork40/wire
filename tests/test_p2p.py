@@ -88,6 +88,8 @@ class TwoClients(unittest.TestCase):
             "say": cls.lines.append, "redraw_prompt": lambda: None, "toast": lambda text: None,
             "restart_blank_prompt_after_background_output": lambda *a, **k: None,
             "ice_configuration": lambda: RTCConfiguration(iceServers=[]),
+            # A client that loses this directory looks for it here again, never on the public server.
+            "load_directory_config": lambda: {"mode": "private", "host": "127.0.0.1", "port": cls.port},
         }.items()]
         for item in cls.patches:
             item.start()
@@ -122,9 +124,9 @@ class TwoClients(unittest.TestCase):
     @classmethod
     def open_room(cls):
         cls.bob.requests.clear()
-        cls.alice.server_send({"type": "open", "to": "bob"})
+        cls.alice.ask_room("bob", {"type": "open", "to": "bob"})
         wait_until(lambda: "alice" in cls.bob.requests, message="room request")
-        cls.bob.server_send({"type": "accept", "from": "alice"})
+        cls.bob.ask_room("alice", {"type": "accept", "from": "alice"})
         try:
             wait_until(lambda: "bob" in cls.alice.peers and "alice" in cls.bob.peers, message="peer-to-peer room")
         except AssertionError:
