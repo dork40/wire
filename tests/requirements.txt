@@ -1,0 +1,14 @@
+# For wire-server.py and for the Python client that the tests talk to.
+cryptography==51.0.1
+Pillow==13.0.0
+sounddevice==0.5.6
+soundcard==0.4.6; platform_system == 'Windows'
+pynput==1.8.2
+pywebrtc-audio==0.2.0
+prompt_toolkit==3.0.53
+mss==10.2.0
+dxcam==0.3.0; platform_system == 'Windows'
+windows-capture==2.0.1; platform_system == 'Windows'
+pygame-ce==2.5.8
+aiortc==1.17.2
+psutil==7.2.2

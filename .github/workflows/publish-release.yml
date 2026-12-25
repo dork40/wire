@@ -68,7 +68,7 @@ jobs:
               if str(manifest.get("commit", "")).lower() != tag_commit:
                   raise SystemExit("client tag does not point to the commit authorized by the signed release manifest")
               title = f"Wire v{version}"
-              instructions = "Run /update inside Wire. The client verifies the signed release manifest and installs the exact authorized commit."
+              instructions = "Type /update in Wire 2, or run the install command from the README again."
           else:
               raise SystemExit(f"unsupported release tag: {tag}")
 

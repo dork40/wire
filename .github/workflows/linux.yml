@@ -1,0 +1,64 @@
+# wire on Linux: the tests, and the program for the release page in a container with an old glibc.
+name: Linux
+
+on:
+  push:
+    branches: [main, rust]
+    paths:
+      - 'rust/**'
+      - 'wire-server.py'
+      - 'install-wire.sh'
+      - '.github/workflows/linux.yml'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  program:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: sh rust/scripts/build-linux.sh
+      - name: Nothing of a build machine in it
+        run: "! strings rust/target/dist/wire-linux-x86_64 | grep -E '/home/|/Users/'"
+      - name: Installer, over a Wire 1.x, on several distributions
+        run: sh rust/scripts/test-installer.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wire-linux-x86_64
+          path: rust/target/dist/wire-linux-x86_64
+          if-no-files-found: error
+          retention-days: 60
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # FFmpeg 9 with its headers, which only a rolling distribution has.
+    container: archlinux:latest
+    env:
+      CARGO_TERM_COLOR: never
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - run: pacman -Syu --noconfirm --needed git base-devel rust cmake clang ffmpeg python portaudio
+        working-directory: /
+      - uses: actions/checkout@v5
+      - name: A Python with what the server and the old client need
+        run: |
+          python -m venv /opt/python
+          /opt/python/bin/pip install -q -r ../tests/requirements.txt
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Tests without a server
+        run: cargo test --locked --workspace --no-fail-fast
+      - name: Tests between real clients and a server, also with Wire 1.9
+        env:
+          WIRE_TEST_PYTHON: /opt/python/bin/python
+        run: cargo test --locked -p wire-cli --no-fail-fast --test commands --test files --test python_chat --test share --test terminal -- --include-ignored

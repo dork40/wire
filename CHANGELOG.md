@@ -1,5 +1,28 @@
 # Changelog
 
+## 2.0.0
+
+wire is a new program, written in Rust. It has the same accounts, contacts, history, settings, commands and server as before, and it
+talks to wire 1.6 and newer and to wire for Android.
+
+- One file without Python. It starts in a few milliseconds and needs a fraction of the memory.
+- `/camera` shares your webcam, next to a screen share if you like.
+- Screen shares repair lost packets much faster, and adapt to slow lines: they begin small, use what the line carries, and
+  leave room for a call that is going on.
+- Rooms, calls and shares survive a change of network when both sides have 2.0.
+- wire rings when somebody calls, and has a sound for new messages. `/settings` switches each of them off, `/dnd on` everything.
+- Shares are encoded by the processor. The graphics card can do it if you switch that on in `/settings`, at your own risk: the video engine
+  of an AMD card hung in tests.
+- Ctrl+T or `/mute` mutes you in a call, and the line above the prompt always shows whether you are heard.
+- Tidier menus and lists that fit narrow terminals, and a viewer window that opens at once and keeps the picture in the middle.
+- `/update` works on Linux too, and checks the signature and checksum of the new program first.
+- The installer replaces wire 1.x and copies your data first. The README says how to go back.
+
+What is different: in calls the microphone is now on from the start, like on a phone, also if you come from 1.x and never
+chose anything else. `/voice mode ptt` brings push-to-talk back; if you had set a key of your own for it, it stays.
+Push-to-talk no longer has a key of its own (it was F12): bind `wire talk toggle` in your desktop or type `/voice talk on`. Watching a share is
+not possible on X11 yet. For a server of your own on the same computer use Docker (`compose.yaml`); wire no longer starts one by itself.
+
 ## 1.9.0
 
 A big round of fixes. The short version:

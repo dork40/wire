@@ -1,0 +1,74 @@
+[workspace]
+resolver = "3"
+members = ["crates/wire-core", "crates/wire-p2p", "crates/wire-media", "crates/wire-voice", "crates/wire-cli"]
+exclude = ["vendor"]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT"
+repository = "https://github.com/dork40/wire"
+publish = false
+
+[workspace.dependencies]
+wire-core = { path = "crates/wire-core" }
+wire-p2p = { path = "crates/wire-p2p" }
+wire-media = { path = "crates/wire-media" }
+wire-voice = { path = "crates/wire-voice" }
+aes-gcm = "0.11"
+base64 = "0.23"
+ed25519-dalek = "3"
+fernet = { version = "0.2", default-features = false, features = ["rustcrypto", "fernet_danger_timestamps"] }
+getrandom = "0.4"
+hex = "0.4"
+hkdf = "0.13"
+hmac = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+scrypt = { version = "0.12", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1", features = ["net", "io-util", "rt-multi-thread", "macros", "sync", "time"] }
+if-addrs = "0.16"
+rtc-crypto = { version = "0.21", default-features = false, features = ["crypto-aws-lc-rs"] }
+rtc-shared = { version = "0.21", default-features = false, features = ["marshal"] }
+rtc-turn = { version = "0.21", default-features = false }
+sansio = "1"
+socket2 = "0.6"
+webpki-roots = "1"
+str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+x509-parser = "0.18"
+zeroize = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[profile.dev]
+debug = "line-tables-only"
+
+# scrypt and AES are unusably slow without optimisation, also in tests.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+# Colour conversion on the CPU.
+[profile.dev.package.wire-media]
+opt-level = 2
+
+# Large files in tests.
+[profile.dev.package.wire-core]
+opt-level = 1
+
+[profile.dev.package.wire-p2p]
+opt-level = 1
+
+# Lost packets are given up too early for video; see vendor/str0m/WIRE.md.
+[patch.crates-io]
+str0m = { path = "vendor/str0m" }
