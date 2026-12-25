@@ -1,9 +1,19 @@
 # Changelog
 
-## Unreleased
+## 1.9.0
 
-- Server: a phone that lost its network can sign in again within seconds. Before, the
-  dead connection could keep its name taken for hours.
+A big round of fixes. The short version:
+
+- Rooms and calls only start with people you asked or accepted.
+- `/open` and `/accept` can be typed again after a try that failed, and both of you
+  can share your screens at the same time.
+- Your microphone goes off when it should: when you let go of the push-to-talk key,
+  hang up, or lose the connection.
+- A damaged file is never saved over, and settings changed on one device no longer
+  get lost on the way to your others.
+
+Wire 1.9.0 still talks to 1.8 and to the server you already use. Everything in detail:
+
 - You can share your screen while watching the other person's.
 - `/share stop` ends only your own share and leaves theirs open. When you are not
   sharing, it closes the share you are watching.
@@ -100,6 +110,15 @@
   exits, another one starts it again and reconnects within a few seconds. It stops
   with the last one. A server you run yourself is never replaced.
 - A Wire that is killed or crashes no longer leaves that server running.
+
+Server 1.6.1 and 1.6.2 (for people who run their own):
+
+- A phone that lost its network can sign in again within seconds. Before, the dead
+  connection could keep its name taken for hours.
+- Two people signing up for the same new name at the same moment: one gets it, the
+  other is told that it is taken.
+- Everyone has to accept before they are in a group, also when the invitation comes
+  from a very old Wire.
 
 ## 1.8.1
 
