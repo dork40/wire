@@ -83,6 +83,7 @@ const GROUPS: [(Row, &str); 4] =
 const TITLE: &str = "WIRE SETTINGS";
 const SAVED: &str = "Changes save automatically.";
 const KEYS: &str = "Up/Down: select   Left/Right: change   Enter/Esc: back";
+const FEWER_KEYS: &str = "Up/Down   Left/Right   Enter/Esc: back";
 /// Columns of the names, with some room behind the longest.
 const NAMES: usize = 26;
 
@@ -189,7 +190,8 @@ impl Menu {
             });
         }
 
-        let most = most.min(lines.len());
+        let all = lines.len();
+        let most = most.min(all);
         let first = selected.saturating_sub(most / 2).min(lines.len() - most);
         let hidden = |count: usize, side: &str| {
             let text = if count > 0 { format!("  {count} more {side}") } else { String::new() };
@@ -203,12 +205,13 @@ impl Menu {
         let after = hidden(lines.len() - first - most, "below");
         text.extend(lines.drain(first..first + most));
         text.push(after);
-        text.extend((!small).then(String::new));
+        // One empty line is enough when nothing can be below.
+        text.extend((!small && most < all).then(String::new));
         let mut explained = explained(self.selected);
         explained.resize(below, String::new());
         text.extend(explained);
         if !small {
-            text.push(style.dim(&screen::cut(KEYS, width)));
+            text.push(style.dim(&screen::cut(if width < KEYS.len() { FEWER_KEYS } else { KEYS }, width)));
         }
         text.join("\n")
     }
