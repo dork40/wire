@@ -466,6 +466,34 @@ fn a_group_that_was_lost_while_offline_is_forgotten() {
     ask_until(&mut b, "/group members trio", "btest2 (you) [online]");
 }
 
+/// The directory of today passes on an "accept" that nobody asked for. That must not open a room, nor show our addresses.
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON"]
+fn nobody_gets_a_room_by_accepting_what_was_never_asked() {
+    use serde_json::json;
+    use wire_core::directory::{Directory, ServerPacket};
+    use wire_core::identity::Identity;
+    use wire_core::store::DataDir;
+    use wire_p2p::link;
+
+    let server = Server::start();
+    let (home_a, home_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut b = Client::start(Program::Rust, "btest2", home_b.path(), &server);
+    b.sign_up();
+    let answered = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let me = Identity::from_keys("atest1", [1; 32], [2; 32]);
+        let mut a = Directory::login(&DataDir::new(home_a.path()), HOST, server.port(), &me).await.unwrap();
+        a.writer.send(&json!({"type": "accept", "from": "btest2"})).await.unwrap();
+        let (_offer, sdp) = link::offer(&Default::default()).await.unwrap();
+        let signal = json!({"type": "p2p_signal", "to": "btest2", "id": "1".repeat(32), "kind": "offer", "sdp": sdp});
+        a.writer.send(&signal).await.unwrap();
+        let answer = async { while !matches!(a.reader.next().await.unwrap(), ServerPacket::P2pSignal { .. }) {} };
+        tokio::time::timeout(Duration::from_secs(4), answer).await.is_ok()
+    });
+    b.wait("ignored room from atest1: you did not ask for it");
+    assert!(!answered);
+}
+
 /// Every offer that is answered costs the other side sockets, for up to 45 seconds.
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]

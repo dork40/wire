@@ -21,6 +21,7 @@ use wire_core::transfer::Transfers;
 use wire_core::voice::VoiceSignal;
 use wire_core::{Error, MAX_MESSAGE_CHARS, Result, harmless_name, new_id, valid_user_name};
 
+use crate::asks::Asks;
 use crate::link::{self, Connecting, Link, PendingOffer};
 use crate::network::IceServers;
 
@@ -127,6 +128,7 @@ pub enum PathNews {
 
 enum Command {
     Directory(Value),
+    Open(String),
     Accept(String),
     Message {
         peer: String,
@@ -235,6 +237,7 @@ impl Client {
             online: None,
             logins: 0,
             requests: HashMap::new(),
+            asks: Asks::default(),
             expected: HashMap::new(),
             offers: HashMap::new(),
             rooms: HashMap::new(),
@@ -334,7 +337,7 @@ impl Client {
 
     /// Asks someone to open a room.
     pub async fn open(&self, name: &str) -> Result<()> {
-        self.command(Command::Directory(json!({"type": "open", "to": name}))).await
+        self.command(Command::Open(name.to_owned())).await
     }
 
     pub async fn accept(&self, name: &str) -> Result<()> {
@@ -535,6 +538,7 @@ struct State {
     online: Option<Online>,
     logins: u64,
     requests: HashMap<String, String>,
+    asks: Asks,
     expected: HashMap<String, Expected>,
     offers: HashMap<String, Offer>,
     /// By lower-case name: how many more connections they may begin now.
@@ -592,8 +596,19 @@ impl State {
     async fn command(&mut self, command: Command) {
         match command {
             Command::Directory(packet) => self.send(packet).await,
+            Command::Open(name) => {
+                if self.online.is_some() {
+                    self.asks.open(&name);
+                }
+                self.send(json!({"type": "open", "to": name})).await;
+            }
             Command::Accept(name) => match self.requests.remove(&name.to_lowercase()) {
-                Some(from) => self.send(json!({"type": "accept", "from": from})).await,
+                Some(from) => {
+                    if self.online.is_some() {
+                        self.asks.accept(&from);
+                    }
+                    self.send(json!({"type": "accept", "from": from})).await;
+                }
                 None => self.notice(format!("no pending request from {name}")).await,
             },
             Command::Block { name, blocked } => {
@@ -737,6 +752,7 @@ impl State {
 
     async fn offline(&mut self, error: Error) {
         self.online = None;
+        self.asks.directory_lost();
         self.checking_groups = false;
         self.emit(ClientEvent::Offline { reason: error.to_string() }).await;
         let (server, internal) = (self.server.clone(), self.internal.clone());
@@ -763,6 +779,7 @@ impl State {
             let key = name.to_lowercase();
             self.rooms.remove(&key);
             self.requests.remove(&key);
+            self.asks.forget(&key);
             self.expected.remove(&key);
             self.outboxes.remove(&key);
             self.offers.retain(|_, offer| offer.peer.name.to_lowercase() != key);
@@ -835,6 +852,10 @@ impl State {
             ServerPacket::Accepted(identity) => {
                 if let Some(peer) = self.trusted(&identity).await {
                     let key = peer.name.to_lowercase();
+                    if !self.asks.agreed(&key) {
+                        let text = format!("ignored room from {0}: you did not ask for it (/open {0})", peer.name);
+                        return self.notice(text).await;
+                    }
                     match self.rooms.get_mut(&key) {
                         // The group link becomes the room. The other side does the same.
                         Some(room) if !room.shown && !room.say.is_closed() => {
@@ -869,14 +890,20 @@ impl State {
             ServerPacket::GroupInvite { group, from } => self.emit(ClientEvent::GroupInvite { group, from }).await,
             ServerPacket::GroupLeft { group } => self.group_left(group, false).await,
             ServerPacket::GroupKicked { group } => self.group_left(group, true).await,
-            ServerPacket::Waiting { to } => self.notice(format!("waiting for {to} to accept")).await,
+            ServerPacket::Waiting { to } => {
+                self.asks.waiting(&to);
+                self.notice(format!("waiting for {to} to accept")).await;
+            }
             ServerPacket::Friends { users, requests } => self.emit(ClientEvent::Friends { users, requests }).await,
             ServerPacket::FriendRequest { from } => self.emit(ClientEvent::FriendRequest { from }).await,
             ServerPacket::FriendAdded { name } => self.emit(ClientEvent::FriendAdded { name }).await,
             ServerPacket::FriendRequestSent { to } => self.notice(format!("friend request sent to {to}")).await,
             ServerPacket::FriendDeclined { name } => self.notice(format!("friend request declined by {name}")).await,
             ServerPacket::FriendRemoved { name } => self.notice(format!("removed friend: {name}")).await,
-            ServerPacket::Error { message } => self.notice(format!("directory: {message}")).await,
+            ServerPacket::Error { message } => {
+                self.asks.error(&message);
+                self.notice(format!("directory: {message}")).await;
+            }
             ServerPacket::Discover { users } => self.emit(ClientEvent::Found(users)).await,
             ServerPacket::ServerStats(stats) => self.emit(ClientEvent::ServerStats(stats)).await,
             ServerPacket::SyncState { settings } => self.received_settings(settings).await,
@@ -1171,7 +1198,9 @@ impl State {
         self.deliver_group_messages(&key).await;
     }
 
-    async fn show_room(&self, key: &str) {
+    async fn show_room(&mut self, key: &str) {
+        self.asks.opened(key);
+        self.requests.remove(key);
         let Some(OpenRoom { peer, .. }) = self.rooms.get(key) else { return };
         let me = &self.server.me;
         let history = self.server.data.history(me.identity.name(), &peer.name, &me.vault);
