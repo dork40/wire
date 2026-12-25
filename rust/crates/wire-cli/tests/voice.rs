@@ -209,7 +209,7 @@ fn two_people_hear_each_other_and_every_way_out_releases_the_microphone() {
     assert!(heard("bout", &[230.0])[0] > 0.4);
     b.send("/voice mode ptt");
     b.wait("voice is push-to-talk");
-    let key = |word: &str| Command::new(env!("CARGO_BIN_EXE_wire-rs")).args(["talk", word]).status().unwrap();
+    let key = |word: &str| Command::new(env!("CARGO_BIN_EXE_wire")).args(["talk", word]).status().unwrap();
     assert!(key("on").success());
     std::thread::sleep(Duration::from_millis(500));
     assert!(heard("aout", &[330.0])[0] > 0.4, "the key of the desktop");

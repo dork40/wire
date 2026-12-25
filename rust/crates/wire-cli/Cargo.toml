@@ -9,7 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "wire-rs"
+name = "wire"
 path = "src/main.rs"
 
 [lints]

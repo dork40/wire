@@ -1,5 +1,6 @@
-//! The signed note that says which version is the newest one.
+//! The signed note that says which version is the newest one, and the signed list of its files.
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::crypto::{self, unb64, unb64_array};
 use crate::{Error, Result};
@@ -18,6 +19,40 @@ pub fn newest(manifest: &Value) -> Result<String> {
     crypto::verify(&unb64_array(SIGNED_BY)?, signed.as_bytes(), &signature)
         .map_err(|_| Error::Invalid("release manifest signature verification failed"))?;
     Ok(version.to_owned())
+}
+
+/// Where the files of a release are.
+pub fn address(version: &str, file: &str) -> String {
+    format!("https://github.com/dork40/wire/releases/download/v{version}/{file}")
+}
+
+/// The list of checksums that comes with a release: a first line `wire <version>`, then those that `sha256sum` writes.
+pub struct Files(String);
+
+impl Files {
+    /// Only if it is signed and belongs to this version. An old signed list must not bring back an old program.
+    pub fn signed(list: &str, signature: &str, version: &str) -> Result<Files> {
+        Files::signed_by(&unb64_array(SIGNED_BY)?, list, signature, version)
+    }
+
+    fn signed_by(key: &[u8; 32], list: &str, signature: &str, version: &str) -> Result<Files> {
+        let signed = [b"wire-files-v1\0", list.as_bytes()].concat();
+        crypto::verify(key, &signed, &unb64(signature.trim())?)
+            .map_err(|_| Error::Invalid("the signature of the update is wrong"))?;
+        if list.lines().next() != Some(&format!("wire {version}")) {
+            return Err(Error::Invalid("the update is of another version"));
+        }
+        Ok(Files(list.to_owned()))
+    }
+
+    pub fn check(&self, name: &str, data: &[u8]) -> Result<()> {
+        let sum = self.0.lines().skip(1).find_map(|line| line.split_once("  ").filter(|(_, file)| *file == name));
+        let (sum, _) = sum.ok_or(Error::Invalid("the update has no program for this system"))?;
+        if sum != hex::encode(Sha256::digest(data)) {
+            return Err(Error::Invalid("the checksum of the update is wrong"));
+        }
+        Ok(())
+    }
 }
 
 fn numbers(version: &str) -> Option<[u32; 3]> {
@@ -49,6 +84,22 @@ mod tests {
             forged[field] = value.into();
             assert!(newest(&forged).is_err(), "{field}");
         }
+    }
+
+    #[test]
+    fn only_files_from_the_signed_list_of_this_version_are_taken() {
+        let me = crate::identity::Identity::from_keys("release", [1; 32], [2; 32]);
+        let key = me.sign_public();
+        let list = format!("wire 2.0.1\n{}  wire-linux-x86_64\n", hex::encode(Sha256::digest(b"program")));
+        let sign = |list: &str| crate::crypto::b64(&me.sign(&[b"wire-files-v1\0", list.as_bytes()].concat()));
+        let signature = sign(&list) + "\n";
+        let files = Files::signed_by(&key, &list, &signature, "2.0.1").unwrap();
+        files.check("wire-linux-x86_64", b"program").unwrap();
+        assert!(files.check("wire-linux-x86_64", b"another").is_err());
+        assert!(files.check("wire-windows-x86_64.exe", b"program").is_err());
+        assert!(Files::signed_by(&key, &list, &signature, "2.0.2").is_err(), "an older list");
+        assert!(Files::signed_by(&key, &list.replace("2.0.1", "2.0.2"), &signature, "2.0.2").is_err());
+        assert!(Files::signed(&list, &signature, "2.0.1").is_err(), "another key");
     }
 
     #[test]

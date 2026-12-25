@@ -85,7 +85,7 @@ fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => {}
-        ["--version" | "-V"] => return println!("wire-rs {}", env!("CARGO_PKG_VERSION")),
+        ["--version" | "-V"] => return println!("wire {}", env!("CARGO_PKG_VERSION")),
         ["--help" | "-h", ref topic @ ..] => return println!("{}", help::render(&topic.join(" "))),
         ["talk", word] => {
             if let Err(error) = voice::talk(word) {
@@ -95,14 +95,14 @@ fn main() {
             return;
         }
         _ => {
-            eprintln!("use: wire-rs | wire-rs talk on|off|toggle | wire-rs --help [command] | wire-rs --version");
+            eprintln!("use: wire | wire talk on|off|toggle | wire --help [command] | wire --version");
             std::process::exit(2);
         }
     }
     match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime.block_on(run()),
         Err(error) => {
-            eprintln!("wire-rs could not start: {error}");
+            eprintln!("wire could not start: {error}");
             std::process::exit(1);
         }
     }
@@ -143,7 +143,7 @@ async fn run() {
     let (calls, call_news) = Calls::new();
     calls.listen_for_keys();
     let (lines, _restore) = Lines::new();
-    say!("wire-rs {}\ntype /help", env!("CARGO_PKG_VERSION"));
+    say!("Wire {}\ntype /help", env!("CARGO_PKG_VERSION"));
     diagnose::look_for_update();
     let mut app = App {
         lines,
@@ -295,11 +295,16 @@ impl App {
                 };
                 diagnose::diagnose(self.client().ok(), network).await?;
             }
-            "checkupdate" | "update" => {
+            "checkupdate" => {
                 let _ = tokio::task::spawn_blocking(|| diagnose::check_for_update(false)).await;
-                if command == "update" {
-                    say!("this version cannot replace itself; run the Wire install command again");
-                }
+            }
+            "update" => {
+                // A download takes a while; chats and calls go on meanwhile.
+                std::thread::spawn(|| {
+                    if let Err(error) = diagnose::install_update() {
+                        say!("the update failed: {error}");
+                    }
+                });
             }
             "testnotify" => {
                 notify::show("Wire notifications are working.")?;

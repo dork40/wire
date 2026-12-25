@@ -1,20 +1,22 @@
-# The Rust client on Windows, as far as that goes without a screen, a camera and sound devices.
-name: Rust on Windows
+# wire on Windows, as far as that goes without a screen, a camera and sound devices.
+name: Windows
 
 on:
   push:
-    branches: [rust]
+    branches: [main, rust]
     paths:
       - 'rust/**'
       - 'wire-server.py'
-      - 'install-wire-rs.ps1'
-      - '.github/workflows/rust-windows.yml'
+      - 'install-wire.ps1'
+      - '.github/workflows/windows.yml'
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: rust-windows
+  group: windows-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -34,7 +36,7 @@ jobs:
         with:
           python-version: '3.13'
       - name: What wire-server.py needs
-        run: python -m pip install ..
+        run: python -m pip install -r ../tests/requirements.txt
       - run: rustup update stable --no-self-update; rustup default stable; rustup component add clippy
       - uses: actions/cache@v4
         with:
@@ -42,23 +44,31 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             rust/target
-          key: rust-windows-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
-          restore-keys: rust-windows-${{ hashFiles('rust/Cargo.lock') }}-
+          key: windows-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: windows-${{ hashFiles('rust/Cargo.lock') }}-
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests, also those between two real clients and a server
         shell: bash
         run: |
           export WIRE_TEST_PYTHON="$(python -c 'import sys; print(sys.executable)')"
           cargo test --workspace --no-fail-fast -- --include-ignored --skip python
-      - run: cargo build --release -p wire-cli
+      - name: The program for the release page
+        shell: bash
+        env:
+          # No folders of the build machine in it.
+          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=wire --remap-path-prefix=C:\Users\runneradmin\.cargo=cargo -C target-feature=+crt-static
+        run: |
+          cargo build --locked --release -p wire-cli
+          mkdir -p target/dist && cp target/release/wire.exe target/dist/wire-windows-x86_64.exe
       - name: Installer, in the PowerShell that comes with Windows
         shell: powershell
-        run: ./scripts/test-installer.ps1 target/release/wire-rs.exe
+        run: ./scripts/test-installer.ps1 target/release/wire.exe
       - name: Installer, in the new PowerShell
         shell: pwsh
-        run: ./scripts/test-installer.ps1 target/release/wire-rs.exe
+        run: ./scripts/test-installer.ps1 target/release/wire.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: wire-rs-windows
-          path: rust/target/release/wire-rs.exe
-          retention-days: 14
+          name: wire-windows-x86_64
+          path: rust/target/dist/wire-windows-x86_64.exe
+          if-no-files-found: error
+          retention-days: 60

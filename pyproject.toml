@@ -4,28 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wire-messenger"
-version = "1.9.0"
-description = "Encrypted terminal messenger with WebRTC screen sharing"
+version = "2.0.0"
+description = "Fetches Wire 2, which is one program without Python"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = [
-  "cryptography==51.0.1",
-  "Pillow==13.0.0",
-  "sounddevice==0.5.6",
-  "soundcard==0.4.6; platform_system == 'Windows'",
-  "pynput==1.8.2",
-  "pywebrtc-audio==0.2.0",
-  "prompt_toolkit==3.0.53",
-  "mss==10.2.0",
-  "dxcam==0.3.0; platform_system == 'Windows'",
-  "windows-capture==2.0.1; platform_system == 'Windows'",
-  "pygame-ce==2.5.8",
-  "aiortc==1.17.2",
-  "psutil==7.2.2",
-]
+dependencies = ["cryptography==51.0.1"]
 
 [project.scripts]
-wire = "wire:main"
+wire = "wire_moved:main"
 
 [tool.setuptools]
-py-modules = ["wire", "wire_voice", "wire_webrtc", "wire_p2p", "wire-server"]
+py-modules = ["wire_moved"]
+packages = ["wire_installers"]
+package-dir = {"wire_installers" = "."}
+
+[tool.setuptools.package-data]
+wire_installers = ["install-wire.sh", "install-wire.ps1"]

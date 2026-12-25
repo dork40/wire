@@ -3465,7 +3465,7 @@ dependencies = [
 
 [[package]]
 name = "wire-cli"
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 dependencies = [
  "crossterm",
  "image",
@@ -3485,7 +3485,7 @@ dependencies = [
 
 [[package]]
 name = "wire-core"
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
@@ -3514,7 +3514,7 @@ dependencies = [
 
 [[package]]
 name = "wire-media"
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 dependencies = [
  "ashpd",
  "bzip2",
@@ -3544,7 +3544,7 @@ dependencies = [
 
 [[package]]
 name = "wire-p2p"
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 dependencies = [
  "if-addrs",
  "rtc-crypto",
@@ -3565,7 +3565,7 @@ dependencies = [
 
 [[package]]
 name = "wire-voice"
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 dependencies = [
  "futures-executor",
  "lewton",

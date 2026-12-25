@@ -22,7 +22,7 @@ impl Terminal {
     fn start(home: &Path, server: &Server) -> Terminal {
         let mut command = Command::new("script");
         prepare(&mut command, home, server);
-        let program = format!("stty rows 20 cols 60; exec {}", env!("CARGO_BIN_EXE_wire-rs"));
+        let program = format!("stty rows 20 cols 60; exec {}", env!("CARGO_BIN_EXE_wire"));
         let mut process = command
             .args(["-qfec", &program, "/dev/null"])
             .env("TERM", "xterm-256color")

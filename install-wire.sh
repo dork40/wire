@@ -1,46 +1,101 @@
 #!/usr/bin/env sh
-# Installs (or updates) wire with everything voice and screen sharing need.
+# Installs or updates wire. One program in ~/.local/bin (or WIRE_BIN); no root, no packages.
 #   curl -fsSL https://raw.githubusercontent.com/dork40/wire/main/install-wire.sh | sh
-# Safe to run again: it only adds what's missing and reinstalls wire itself.
+#   sh install-wire.sh <folder or https address>    takes wire-linux-x86_64, SHA256SUMS and SHA256SUMS.sig from there
+# Wire 1.x (the Python version) is replaced. Its account, contacts, history and settings stay and are copied first.
 set -eu
 
-SOURCE=${1:-'https://github.com/dork40/wire/archive/refs/heads/main.zip'}
+REPO=dork40/wire
+KEY=${WIRE_RELEASE_KEY:-BRO0YhoJwdmaB3ezYutx7VVbaSI205xR2x0pjS+H53M=}
+FILE=wire-linux-x86_64
 
-# sudo only when not already root
-if [ "$(id -u)" -eq 0 ]; then SUDO=''; else SUDO='sudo'; fi
-# package managers read answers from the keyboard, not from this piped script
-# (no keyboard at all, e.g. a container: answer yes)
-if (: </dev/tty) 2>/dev/null; then TTY=/dev/tty; YES=''; else TTY=/dev/null; YES='--noconfirm'; fi
+fail() { printf '%s\n' "$1" >&2; exit 1; }
 
-# Wayland screen capture uses wf-recorder; system audio uses parec/pactl
-WAYLAND_PKG=''
-[ -n "${WAYLAND_DISPLAY:-}" ] && WAYLAND_PKG='wf-recorder'
+get() {
+  case $1 in
+    https://*)
+      if command -v curl >/dev/null 2>&1; then curl --proto '=https' --proto-redir '=https' -fsSL -o "$2" "$1"
+      elif command -v wget >/dev/null 2>&1; then wget -q --https-only -O "$2" "$1"
+      else fail 'Install curl or wget, then run this again.'; fi ;;
+    *://*) fail 'Only https addresses.' ;;
+    *) cp -- "$1" "$2" ;;
+  esac
+}
 
-if command -v apt-get >/dev/null 2>&1; then
-  $SUDO apt-get update
-  $SUDO apt-get install -y python3 python3-venv python3-dev build-essential pipx libportaudio2 pulseaudio-utils $WAYLAND_PKG <$TTY
-elif command -v dnf >/dev/null 2>&1; then
-  $SUDO dnf install -y python3 python3-devel gcc pipx portaudio pulseaudio-utils $WAYLAND_PKG <$TTY
-elif command -v pacman >/dev/null 2>&1; then
-  $SUDO pacman -S --needed $YES python python-pipx portaudio libpulse gcc $WAYLAND_PKG <$TTY
-elif ! command -v pipx >/dev/null 2>&1; then
-  printf '%s\n' 'Install Python 3.11+, pipx and PortAudio with your package manager, then run this again.' >&2
-  exit 1
-fi
+# In a function, so that a download of this script that breaks off does nothing.
+main() {
+  BIN=${WIRE_BIN:-"$HOME/.local/bin"}
+  [ "$(uname -s)" = Linux ] || fail 'This installer is for Linux. The one for Windows is install-wire.ps1.'
+  [ "$(uname -m)" = x86_64 ] || fail "There is no wire for $(uname -m) yet."
+  if ldd --version 2>&1 | grep -qi musl; then fail 'wire needs glibc; this system uses musl.'; fi
 
-pipx ensurepath >/dev/null 2>&1 || true
-pipx install --force "$SOURCE"
+  mkdir -p "$BIN"
+  # In the same folder, so that the last step replaces the program at once, also while it runs.
+  NEW=$(mktemp -d "$BIN/.wire.XXXXXX")
+  trap 'rm -rf "$NEW"' EXIT
+  trap 'exit 1' HUP INT TERM
 
-# PyAV's binary wheels ship without VA-API, so AMD/Intel GPUs fell back to
-# CPU x264 for screen sharing. When the system FFmpeg has h264_vaapi and the
-# GPU can encode H.264, rebuild PyAV against it (falls back silently).
-if command -v ffmpeg >/dev/null 2>&1 && ffmpeg -hide_banner -encoders 2>/dev/null | grep -q h264_vaapi \
-    && command -v vainfo >/dev/null 2>&1 && vainfo 2>/dev/null | grep -q 'H264.*EncSlice'; then
-  AV_VERSION=$(pipx runpip wire-messenger show av 2>/dev/null | sed -n 's/^Version: //p')
-  if [ -n "$AV_VERSION" ]; then
-    printf '%s\n' "Building PyAV $AV_VERSION against system FFmpeg for VA-API hardware encoding..."
-    pipx runpip wire-messenger install --no-binary av --force-reinstall --no-deps "av==$AV_VERSION" \
-      || printf '%s\n' 'VA-API build failed (needs ffmpeg headers and a C compiler); screen sharing will use x264.' >&2
+  FROM=${1:-}
+  if [ -z "$FROM" ]; then
+    get "https://raw.githubusercontent.com/$REPO/main/release-manifest.json" "$NEW/manifest" || fail 'Could not reach GitHub.'
+    RELEASE=$(sed -n 's/.*"version": *"\([0-9][0-9.]*\)".*/\1/p' "$NEW/manifest")
+    [ -n "$RELEASE" ] || fail 'The release information cannot be read.'
+    FROM=https://github.com/$REPO/releases/download/v$RELEASE
   fi
-fi
-printf '%s\n' "Installed $("$HOME/.local/bin/wire" --version 2>/dev/null || echo wire). Open a new terminal and run: wire"
+  for part in SHA256SUMS SHA256SUMS.sig $FILE; do
+    get "$FROM/$part" "$NEW/$part" || fail "Could not get $FROM/$part. Right after a release it can take some minutes."
+  done
+
+  # The list of checksums is signed with wire's release key.
+  if command -v openssl >/dev/null 2>&1 && openssl pkeyutl -help 2>&1 | grep -q rawin; then
+    printf '%s\n' '-----BEGIN PUBLIC KEY-----' "MCowBQYDK2VwAyEA$KEY" '-----END PUBLIC KEY-----' >"$NEW/key"
+    { printf 'wire-files-v1\000'; cat "$NEW/SHA256SUMS"; } >"$NEW/signed"
+    openssl base64 -d -A <"$NEW/SHA256SUMS.sig" >"$NEW/signature" 2>/dev/null || true
+    openssl pkeyutl -verify -pubin -inkey "$NEW/key" -rawin -in "$NEW/signed" -sigfile "$NEW/signature" >/dev/null 2>&1 \
+      || fail 'The signature is wrong; nothing was installed.'
+  else
+    printf '%s\n' 'Note: without OpenSSL 3 only the checksum can be checked, not its signature.'
+  fi
+  WANTED=$(awk -v file=$FILE '$2 == file {print $1}' "$NEW/SHA256SUMS")
+  FOUND=$(sha256sum "$NEW/$FILE" | cut -d ' ' -f 1)
+  [ -n "$WANTED" ] && [ "$WANTED" = "$FOUND" ] || fail 'The checksum does not match; nothing was installed.'
+  chmod 755 "$NEW/$FILE"
+  VERSION=$("$NEW/$FILE" --version) || fail 'The program does not start on this system; nothing was installed.'
+
+  # Wire 1.x lives in an environment of pipx.
+  OLD=
+  for venvs in "${PIPX_HOME:-"$HOME/.local/share/pipx"}/venvs" "$HOME/.local/pipx/venvs"; do
+    if [ -d "$venvs/wire-messenger" ]; then OLD=$venvs/wire-messenger; break; fi
+  done
+  if [ -n "$OLD" ]; then
+    DATA=${XDG_DATA_HOME:-"$HOME/.local/share"}/wire
+    if [ -d "$DATA" ]; then
+      COPY=$DATA-before-2.0
+      n=1; while [ -e "$COPY" ]; do n=$((n + 1)); COPY=$DATA-before-2.0-$n; done
+      # Only for its owner from the first moment on: there are keys in it.
+      (umask 077; mkdir "$COPY"; cp -pR "$DATA/." "$COPY/"; chmod 700 "$COPY") || { rm -rf "$COPY"; fail 'Your data could not be copied; nothing was changed.'; }
+      printf '%s\n' "Your account, contacts, history and settings were copied to $COPY"
+    fi
+  fi
+  if [ -e "$BIN/wire" ] && [ -d "$BIN/wire" ]; then fail "$BIN/wire is a folder; nothing was installed."; fi
+  mv -f "$NEW/$FILE" "$BIN/wire"
+  if [ -n "$OLD" ]; then
+    rm -rf "$OLD"
+    # The other command of 1.x, if it leads nowhere now.
+    if [ -L "$BIN/wire-server" ] && [ ! -e "$BIN/wire-server" ]; then rm -f "$BIN/wire-server"; fi
+    printf '%s\n' 'Wire 1.x was removed. If it is still open, close it.'
+  fi
+
+  printf '%s\n' "Installed $VERSION in $BIN"
+  case ":$PATH:" in
+    *":$BIN:"*)
+      FIRST=$(command -v wire || true)
+      if [ -n "$FIRST" ] && [ "$FIRST" != "$BIN/wire" ]; then
+        printf '%s\n' "Another wire comes first in your PATH: $FIRST. Remove it, or run $BIN/wire"
+      else printf '%s\n' 'Run: wire'; fi ;;
+    *) printf '%s\n' "$BIN is not in your PATH. Open a new terminal and run: wire" "If it is not found there, add this line to ~/.profile: export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
+  esac
+  command -v notify-send >/dev/null 2>&1 || printf '%s\n' 'For notifications, install libnotify (libnotify-bin on Debian and Ubuntu).'
+}
+
+main "$@"

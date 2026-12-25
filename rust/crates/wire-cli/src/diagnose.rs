@@ -1,4 +1,5 @@
 //! `/diagnose` and the search for a newer version.
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +20,7 @@ pub async fn diagnose(client: Option<&Client>, network: bool) -> Result<()> {
     .await
     .map_err(|_| Error::Invalid("internal error"))?;
     say!("WIRE DIAGNOSTICS");
-    say!("client: wire-rs {}; {}", env!("CARGO_PKG_VERSION"), system());
+    say!("client: wire {}; {}", env!("CARGO_PKG_VERSION"), system());
     let servers = match client {
         Some(client) => client.ice_servers().await?,
         None => None,
@@ -73,7 +74,7 @@ pub fn check_for_update(quiet: bool) {
     let current = env!("CARGO_PKG_VERSION");
     match newest_version() {
         Ok(newest) if update::is_newer(&newest, current) => {
-            say!("update available: {current} -> {newest}. Re-run the Wire install command.");
+            say!("update available: {current} -> {newest}. Type /update to install it.");
         }
         Ok(_) if !quiet => say!("Wire is up to date ({current})"),
         Err(error) if !quiet => say!("update check unavailable: {error}"),
@@ -81,24 +82,106 @@ pub fn check_for_update(quiet: bool) {
     }
 }
 
-fn newest_version() -> Result<String> {
+fn get(address: &str, limit: u64, longest: Duration) -> Result<Vec<u8>> {
     let problem = |error: ureq::Error| Error::Media(error.to_string());
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let tls = ureq::tls::TlsConfig::builder().unversioned_rustls_crypto_provider(provider).build();
-    let agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).tls_config(tls).build();
+    let agent = ureq::Agent::config_builder().https_only(true).timeout_global(Some(longest)).tls_config(tls).build();
     let request = ureq::Agent::new_with_config(agent)
-        .get(update::MANIFEST)
+        .get(address)
         .header("User-Agent", "Wire-Updater")
-        .header("Accept", "application/vnd.github.raw+json")
+        .header("Accept", "application/vnd.github.raw+json, */*")
         .header("Cache-Control", "no-cache");
-    let mut answer = request.call().map_err(problem)?;
-    let text = answer.body_mut().with_config().limit(64 << 10).read_to_string().map_err(problem)?;
-    update::newest(&serde_json::from_str(&text)?)
+    request.call().map_err(problem)?.body_mut().with_config().limit(limit).read_to_vec().map_err(problem)
+}
+
+fn newest_version() -> Result<String> {
+    update::newest(&serde_json::from_slice(&get(update::MANIFEST, 64 << 10, Duration::from_secs(10))?)?)
+}
+
+const PROGRAM: &str = if cfg!(windows) { "wire-windows-x86_64.exe" } else { "wire-linux-x86_64" };
+
+/// `/update`. The newest version, if there is one, takes the place of this program and starts the next time.
+pub fn install_update() -> Result<()> {
+    let current = env!("CARGO_PKG_VERSION");
+    let newest = newest_version()?;
+    if !update::is_newer(&newest, current) {
+        say!("Wire is up to date ({current})");
+        return Ok(());
+    }
+    if !cfg!(target_arch = "x86_64") {
+        return Err(Error::Invalid("there is no program to download for this computer; build it yourself"));
+    }
+    say!("getting Wire {newest}...");
+    let text = |name: &str| -> Result<String> {
+        let data = get(&update::address(&newest, name), 64 << 10, Duration::from_secs(30))?;
+        String::from_utf8(data).map_err(|_| Error::Invalid("the update cannot be read"))
+    };
+    let files = update::Files::signed(&text("SHA256SUMS")?, &text("SHA256SUMS.sig")?, &newest)?;
+    let data = get(&update::address(&newest, PROGRAM), 256 << 20, Duration::from_secs(900))?;
+    files.check(PROGRAM, &data)?;
+    replace(&std::env::current_exe()?.canonicalize()?, &data, &format!("wire {newest}"))?;
+    say!("Wire {newest} is installed. Close Wire and start it again to use it.");
+    Ok(())
+}
+
+/// The old program stays until the new one has shown that it starts here.
+fn replace(program: &Path, data: &[u8], says: &str) -> Result<()> {
+    let folder = program.parent().ok_or(Error::Invalid("this program has no folder"))?;
+    let name = format!("wire.new-{}{}", std::process::id(), std::env::consts::EXE_SUFFIX);
+    let new = folder.join(name);
+    let tried = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o755);
+        std::io::Write::write_all(&mut options.open(&new)?, data)?;
+        let output = std::process::Command::new(&new).arg("--version").output()?;
+        if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != says {
+            return Err(Error::Invalid("the new version does not start on this system; the old one stays"));
+        }
+        if cfg!(windows) {
+            // A running program cannot be replaced there, but it can be renamed. The installer clears it away later.
+            let old = folder.join(format!("wire.old-{}.exe", std::process::id()));
+            std::fs::rename(program, &old)?;
+            if let Err(error) = std::fs::rename(&new, program) {
+                std::fs::rename(&old, program)?;
+                return Err(error.into());
+            }
+        } else {
+            std::fs::rename(&new, program)?;
+        }
+        Ok(())
+    })();
+    if tried.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    tried
 }
 
 /// In the background, so that nobody waits for GitHub. WIRE_NO_UPDATE_CHECK turns it off.
 pub fn look_for_update() {
     if std::env::var_os("WIRE_NO_UPDATE_CHECK").is_none() {
         std::thread::spawn(|| check_for_update(true));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_is_only_replaced_by_one_that_starts() {
+        let folder = tempfile::tempdir().unwrap();
+        let program = folder.path().join("wire");
+        std::fs::write(&program, "old").unwrap();
+        let script = |says: &str| format!("#!/bin/sh\necho '{says}'\n").into_bytes();
+        for bad in [script("wire 2.0.1"), b"nonsense".to_vec(), b"#!/bin/sh\nexit 1\n".to_vec()] {
+            assert!(replace(&program, &bad, "wire 2.0.2").is_err());
+            assert_eq!(std::fs::read(&program).unwrap(), b"old");
+        }
+        replace(&program, &script("wire 2.0.2"), "wire 2.0.2").unwrap();
+        assert_eq!(std::fs::read(&program).unwrap(), script("wire 2.0.2"));
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1, "nothing is left");
     }
 }

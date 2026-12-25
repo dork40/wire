@@ -29,7 +29,7 @@ pub enum News {
     /// Time to tell the others how they arrive.
     Tick,
     Say(String),
-    /// From `wire-rs talk on|off|toggle`, for keys bound in the desktop.
+    /// From `wire talk on|off|toggle`, for keys bound in the desktop.
     Talk(Option<bool>),
 }
 
@@ -562,7 +562,8 @@ impl Calls {
     }
 }
 
-const PUSH_TO_TALK: &str = "voice is push-to-talk: /voice talk on|off, or bind keys in your desktop to \"wire-rs talk on\" and \"wire-rs talk off\"";
+const PUSH_TO_TALK: &str =
+    "voice is push-to-talk: /voice talk on|off, or bind keys in your desktop to \"wire talk on\" and \"wire talk off\"";
 
 async fn list() -> Result<device::List> {
     let listed = tokio::task::spawn_blocking(device::list).await;
@@ -592,13 +593,13 @@ fn show_devices(list: &device::List) {
     }
 }
 
-/// `wire-rs talk on|off|toggle`, for a key binding: one letter for the running program.
+/// `wire talk on|off|toggle`, for a key binding: one letter for the running program.
 fn letter(word: &str) -> Result<u8> {
     match word {
         "on" => Ok(b'1'),
         "off" => Ok(b'0'),
         "toggle" => Ok(b't'),
-        _ => Err(Error::Invalid("use: wire-rs talk on|off|toggle")),
+        _ => Err(Error::Invalid("use: wire talk on|off|toggle")),
     }
 }
 
@@ -622,13 +623,13 @@ mod remote {
     fn path() -> Result<PathBuf> {
         let folder =
             std::env::var_os("XDG_RUNTIME_DIR").ok_or(Error::Invalid("there is no folder for running programs"))?;
-        Ok(PathBuf::from(folder).join("wire-rs-talk"))
+        Ok(PathBuf::from(folder).join("wire-talk"))
     }
 
     pub fn talk(word: &str) -> Result<()> {
         let letter = letter(word)?;
         let socket = UnixDatagram::unbound()?;
-        socket.send_to(&[letter], path()?).map_err(|_| Error::Invalid("wire-rs is not running"))?;
+        socket.send_to(&[letter], path()?).map_err(|_| Error::Invalid("Wire is not running"))?;
         Ok(())
     }
 
@@ -661,13 +662,13 @@ mod remote {
     /// Windows lets only the user who made a pipe (and administrators) write to it, and nobody from the network with
     /// tokio's settings.
     fn path() -> String {
-        format!(r"\\.\pipe\wire-rs-talk-{}", std::env::var("USERNAME").unwrap_or_default())
+        format!(r"\\.\pipe\wire-talk-{}", std::env::var("USERNAME").unwrap_or_default())
     }
 
     pub fn talk(word: &str) -> Result<()> {
         let letter = letter(word)?;
         let pipe = std::fs::OpenOptions::new().write(true).open(path());
-        pipe.and_then(|mut pipe| pipe.write_all(&[letter])).map_err(|_| Error::Invalid("wire-rs is not running"))
+        pipe.and_then(|mut pipe| pipe.write_all(&[letter])).map_err(|_| Error::Invalid("Wire is not running"))
     }
 
     /// The program started first gets the keys. Needs the runtime.

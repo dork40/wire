@@ -178,7 +178,7 @@ impl Client {
             None => Vec::new(),
         };
         words.extend(match program {
-            Program::Rust => vec![env!("CARGO_BIN_EXE_wire-rs").to_owned()],
+            Program::Rust => vec![env!("CARGO_BIN_EXE_wire").to_owned()],
             Program::Python => vec![python(), checkout("wire.py").to_str().unwrap().to_owned()],
         });
         let mut command = Command::new(&words[0]);

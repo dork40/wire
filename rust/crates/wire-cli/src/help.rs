@@ -183,7 +183,7 @@ The graphics card does the video work when it can, otherwise the processor.",
   /voice deafen | undeafen       silence everyone (also mutes you)
   /voice volume ann 150          per-person volume, 0-200 %
   /voice mode ptt                push-to-talk; /voice talk on|off, or bind keys in your
-                                 desktop to \"wire-rs talk on\" and \"wire-rs talk off\"
+                                 desktop to \"wire talk on\" and \"wire talk off\"
   /voice mode open               always on: sends only while you speak
   /voice devices                 list microphones and speakers
   /voice input 3 | output 5      choose devices, 0 for what the system uses
