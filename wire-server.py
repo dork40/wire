@@ -31,7 +31,7 @@ from cryptography.x509.oid import NameOID
 # restricted by the compose port mapping and firewall.
 HOST = os.environ.get("WIRE_HOST", "0.0.0.0")  # nosec B104
 PORT = int(os.environ.get("WIRE_PORT", "47666"))
-SERVER_VERSION = "1.6.1"
+SERVER_VERSION = "1.6.2"
 TURN_URLS = [item.strip() for item in os.environ.get("WIRE_TURN_URLS", "").split(",") if item.strip()]
 TURN_SECRET = os.environ.get("WIRE_TURN_SECRET", "")
 DEFAULT_STATE = (Path(sys.executable).parent / "wire-server-data") if getattr(sys, "frozen", False) else Path(__file__).with_name("wire-server-data")
@@ -439,6 +439,22 @@ def deliver(username: str, packet: dict) -> bool:
         return False
 
 
+def sign_in_refusal(users: dict, key: str, public: str, sign_public: str) -> str:
+    """Why this identity cannot sign in under this name now, or "". Call with LOCK held."""
+    known = users.get(key)
+    if known and (known["public"] != public or known.get("sign_public") and known["sign_public"] != sign_public):
+        return "username belongs to another identity"
+    return "username is already online" if key in ONLINE else ""
+
+
+def refuse_sign_in(sock: socket.socket, key: str, message: str) -> None:
+    if message == "username is already online":
+        # After a network drop the old connection may be dead without the server knowing. A write brings
+        # that out, so the next attempt gets in. Clients ignore a pong they did not ask for.
+        deliver(key, {"type": "pong"})
+    send(sock, {"type": "error", "message": message})
+
+
 def notice_dead_connections(sock: socket.socket) -> None:
     """Without this a phone that lost its network stays "online" for hours and cannot sign in again."""
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
@@ -498,20 +514,9 @@ def handle(sock: socket.socket, address: tuple[str, int]) -> None:
         name, public, sign_public = details
         key = name.lower()
         with LOCK:
-            users = load_users()
-            known = users.get(key)
-            if known and known["public"] != public:
-                send(sock, {"type": "error", "message": "username belongs to another identity"})
-                return
-            if known and known.get("sign_public") and known["sign_public"] != sign_public:
-                send(sock, {"type": "error", "message": "username belongs to another identity"})
-                return
-            held = key in ONLINE
-        if held:
-            # After a network drop the old connection may be dead without the server knowing. A write brings
-            # that out, so the next attempt gets in. Clients ignore a pong they did not ask for.
-            deliver(key, {"type": "pong"})
-            send(sock, {"type": "error", "message": "username is already online"})
+            refusal = sign_in_refusal(load_users(), key, public, sign_public)
+        if refusal:
+            refuse_sign_in(sock, key, refusal)
             return
         nonce = os.urandom(32)
         directory_key = server_signing_key()
@@ -533,14 +538,20 @@ def handle(sock: socket.socket, address: tuple[str, int]) -> None:
             return
         with LOCK:
             users = load_users()
-            previous = users.get(key, {})
-            users[key] = {"name": name, "public": public, "sign_public": sign_public,
-                          "allow_group_invites": bool(previous.get("allow_group_invites", True)),
-                          "dnd": bool(previous.get("dnd", False)),
-                          "friends": [item for item in previous.get("friends", []) if isinstance(item, str)],
-                          "friend_requests": [item for item in previous.get("friend_requests", []) if isinstance(item, str)]}
-            save_users(users)
-            ONLINE[key] = (name, sock, public, address[0], sign_public)
+            # Again, now that the name is saved: somebody else may have signed up or in since the challenge.
+            refusal = sign_in_refusal(users, key, public, sign_public)
+            if not refusal:
+                previous = users.get(key, {})
+                users[key] = {"name": name, "public": public, "sign_public": sign_public,
+                              "allow_group_invites": bool(previous.get("allow_group_invites", True)),
+                              "dnd": bool(previous.get("dnd", False)),
+                              "friends": [item for item in previous.get("friends", []) if isinstance(item, str)],
+                              "friend_requests": [item for item in previous.get("friend_requests", []) if isinstance(item, str)]}
+                save_users(users)
+                ONLINE[key] = (name, sock, public, address[0], sign_public)
+        if refusal:
+            refuse_sign_in(sock, key, refusal)
+            return
         ready = {"type": "ready", "name": name, "version": SERVER_VERSION}
         # Every signed-in Wire identity can use the TURN relay. Security comes from
         # expiring credentials, quotas, and Coturn's private-network blocks,
@@ -716,27 +727,7 @@ def handle(sock: socket.socket, address: tuple[str, int]) -> None:
                     users, groups = load_users(), load_groups()
                     details = [group_details(group, users, set(ONLINE)) for group in groups.values() if key in group.get("members", [])]
                 send(sock, {"type": "group_list", "groups": details})
-            elif kind == "group_add":
-                group_key, member = str(packet.get("group", "")).lower(), str(packet.get("member", "")).lower()
-                with LOCK:
-                    users, groups = load_users(), load_groups()
-                    group = groups.get(group_key)
-                    if not group or key not in group.get("admins", [group.get("owner")]):
-                        send(sock, {"type": "error", "message": "only group admins can add people"})
-                        continue
-                    if member not in users:
-                        send(sock, {"type": "error", "message": "that username does not exist"})
-                        continue
-                    if member not in group["members"] and len(group["members"]) >= MAX_GROUP_MEMBERS:
-                        send(sock, {"type": "error", "message": f"groups support up to {MAX_GROUP_MEMBERS} members"})
-                        continue
-                    if member not in group["members"]:
-                        group["members"].append(member)
-                        save_groups(groups)
-                    detail = group_details(group, users, set(ONLINE))
-                for member_key in group["members"]:
-                    deliver(member_key, {"type": "group_list", "groups": [detail]})
-            elif kind == "group_invite":
+            elif kind in ("group_invite", "group_add"):  # group_add: very old clients. Both only invite.
                 group_key, member = str(packet.get("group", "")).lower(), str(packet.get("member", "")).lower()
                 with LOCK:
                     users, groups = load_users(), load_groups(); group = groups.get(group_key)
