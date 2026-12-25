@@ -149,13 +149,13 @@ fn a_chat_as_it_looks() {
     a.shows("> Notifications: On");
     a.press("\x1b[C");
     a.shows("> Notifications: Off");
-    a.press("\x1b[B\x1b[B");
+    a.press("\x1b[B\x1b[B\x1b[B\x1b[B");
     a.shows("> Allow group invites: On");
     b.press("while the menu is open\r");
     b.line_is("bterm2 >");
     std::thread::sleep(Duration::from_millis(300));
     assert!(!a.text().contains("while the menu"), "{}", a.text());
-    a.press("\x1b[A\x1b[A\x1b[D");
+    a.press("\x1b[A\x1b[A\x1b[A\x1b[A\x1b[D");
     a.shows("> Notifications: On");
     a.press("\x1b");
     a.shows("bterm2 > while the menu is open");

@@ -61,4 +61,4 @@ jobs:
       - name: Tests between real clients and a server, also with Wire 1.9
         env:
           WIRE_TEST_PYTHON: /opt/python/bin/python
-        run: cargo test --locked -p wire-cli --no-fail-fast --test commands --test files --test python_chat --test share -- --include-ignored
+        run: cargo test --locked -p wire-cli --no-fail-fast --test commands --test files --test python_chat --test share --test terminal -- --include-ignored
