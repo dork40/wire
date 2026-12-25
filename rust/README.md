@@ -1,15 +1,14 @@
-# wire-rs
+# wire in Rust
 
 ![Written in Rust, 1.91 or newer](https://img.shields.io/badge/Rust-1.91+-b7410e?logo=rust&logoColor=white)
-![status: preview](https://img.shields.io/badge/status-preview-orange)
 
 wire's client, written in Rust. It does chat, groups, files, voice calls, and screen and webcam sharing, with the same
-accounts, files and server as the Python version. It isn't released yet; the [main README](../README.md) has the
+accounts, files and server as the Python version. The [main README](../README.md) has the
 measured numbers and says what isn't finished.
 
 ```sh
 cargo build --release --locked -p wire-cli
-XDG_DATA_HOME=~/wire-rs-test ./target/release/wire-rs    # with an empty data folder
+XDG_DATA_HOME=~/wire-test ./target/release/wire    # with an empty data folder
 ```
 
 This needs Rust 1.91, a C compiler, `cmake`, `clang` and FFmpeg 9 with its headers. `scripts/build-linux.sh` builds
@@ -21,7 +20,7 @@ in a container instead, for older distributions.
 | `crates/wire-p2p` | the direct WebRTC connections, STUN and TURN, and the client engine |
 | `crates/wire-media` | capture, encoding and viewing of screens, windows and webcams |
 | `crates/wire-voice` | calls: Opus, jitter buffer, echo and noise handling, sound devices |
-| `crates/wire-cli` | `wire-rs`, the terminal program |
+| `crates/wire-cli` | `wire`, the terminal program |
 
 - [PROTOCOL.md](PROTOCOL.md): the protocol, as the Python code implements it
 - [DECISIONS.md](DECISIONS.md): library choices, measurements and deliberate differences

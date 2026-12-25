@@ -220,7 +220,7 @@ delay each way, everything on one laptop, 15 to 20 s per run.
 | Needs | a download of about 0.6 MB at first use | |
 | Works on Windows too | yes, the same code | |
 
-**OpenH264**, for encoding and decoding. **wire uses Cisco's own prebuilt file (2.7.0), not a build of ours** (decided by dorki,
+**OpenH264**, for encoding and decoding. **wire uses Cisco's own prebuilt file (2.7.0), not a build of ours** (decided by the owner,
 2026-12-21): H.264 is licensed through a patent pool, and Cisco pays only for the binary people download from Cisco.
 
 - Fetched from `ciscobinary.openh264.org` when the CPU has to do video work for the first time, kept in `codec/` in the data
@@ -585,3 +585,14 @@ did the same: 5.1 s late, more than 400 ms for 12 s, because the estimate needs 
 - Not more is sent than came through lately within the shortest round trip and 60 ms. That holds before any estimate has changed.
 - When the round trip is 300 ms longer than the shortest, only one packet per 200 ms goes out until the queue is gone, and what the line carried before is forgotten.
 - Repeats go through the same limit. Pictures wait at the encoder, which then makes fewer, instead of being thrown away at the cost of a keyframe.
+
+Voice next to a share in the lab (`page` of text at 720p, 5 s of queue, 3 runs each, 50 packets a second on the same line, the way there alone takes 45 ms):
+
+| line | before: latest / late by more than 400 ms | now |
+|---|---|---|
+| 5, after 10 s 0.4, after 22 s 2 Mbit/s | 5.1 s / 11.8 s of the call | 1.7, 1.7, 2.5 s / 2.1, 2.2, 3.2 s |
+| 3, then 0.25 for 3 s, 3, 0.5 for 6 s, 3 | 2.7 to 2.8 s / 2.7 to 4.1 s | 2.2 to 2.5 s / 2.6 to 2.7 s |
+| jumping 0.5 to 2.6 with holes | not measured | 0.28 to 0.36 s / never |
+| 1, 2 Mbit/s and Wi-Fi, steady | 0.4 s at most | 0.36 s at most / never |
+
+What is left is what was on its way when the line broke down: 0.25 Mbit/s need 2 s for what 3 Mbit/s carry in 0.17 s. Not measured on a real mobile line yet.

@@ -141,7 +141,7 @@ class WebConsoleTests(unittest.TestCase):
             web.STATE = Path(folder)
             password, salt = "legacy password", b"legacy-salt-1234"
             secret = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
-            account = {"name": "dorki", "private": "encrypted"}
+            account = {"name": "alice", "private": "encrypted"}
             backup = {
                 "salt": base64.b64encode(salt).decode(),
                 "ciphertext": Fernet(base64.urlsafe_b64encode(secret)).encrypt(
@@ -149,11 +149,11 @@ class WebConsoleTests(unittest.TestCase):
                 ).decode(),
             }
             (web.STATE / "identity-backups.json").write_text(
-                json.dumps({"dorki": backup}), encoding="utf-8"
+                json.dumps({"alice": backup}), encoding="utf-8"
             )
 
-            self.assertEqual(web.verify_account("dorki", password), account)
-            self.assertIsNone(web.verify_account("dorki", "wrong password"))
+            self.assertEqual(web.verify_account("alice", password), account)
+            self.assertIsNone(web.verify_account("alice", "wrong password"))
 
     def test_web_login_rejects_excessive_kdf_before_derivation(self):
         web = load_web()

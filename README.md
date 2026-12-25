@@ -1,92 +1,52 @@
-# wire, written in Rust
+# wire
 
-![Written in Rust, 1.91 or newer](https://img.shields.io/badge/Rust-1.91+-b7410e?logo=rust&logoColor=white)
-![status: preview](https://img.shields.io/badge/status-preview-orange)
+![Written in Rust](https://img.shields.io/badge/Rust-1.91+-b7410e?logo=rust&logoColor=white)
+![Linux and Windows](https://img.shields.io/badge/Linux_%7C_Windows-x86--64-444)
+[![MIT license](https://img.shields.io/badge/license-MIT-444)](LICENSE)
 
 Encrypted chat for the terminal: usernames, rooms, groups, file transfer, voice and screen sharing, sent directly between computers.
 
-This branch is wire's client rewritten in Rust. The program is called `wire-rs`. It's a preview: the released
-wire is still the [Python version on `main`](https://github.com/dork40/wire). Both use the same protocol,
-account and files, so you can chat with people on either one.
+## Install
 
-| | Python | Rust |
-|---|---|---|
-| Start until `/help` answers | 396 ms | 3 ms |
-| Memory at that point | 129 MB | 7 MB |
-| Memory, signed in and idle | 146 MB | 28.5 MB |
-| Screen share, 5 % packet loss: pictures per second | 50.5 | 56.7 |
-| Screen share, 5 % packet loss: longest freeze | 1829 ms | 61 ms |
+One program, no Python and no other packages needed. The same command updates it.
 
-<sub>Measured in December 2026 on one laptop (Ryzen 7 7735HS, Arch Linux). Start and memory: median of
-10 runs. Screen share: 1080p60 between two simulated networks, 5 ms delay each way. That comparison is
-rough: Rust ran at up to 20 Mbit/s and counted pictures on the screen, Python ran at up to 12 Mbit/s and
-counted decoded pictures. The rest of the numbers are in [DECISIONS.md](rust/DECISIONS.md).</sub>
-
-## Build it
-
-You need Rust 1.91 or newer, a C compiler, `cmake`, `clang`, and FFmpeg 9 with its headers. On Arch:
+**Linux** (Arch, Ubuntu, Debian, Fedora and others with glibc 2.28 or newer):
 
 ```sh
-sudo pacman -S --needed git base-devel rust cmake clang ffmpeg
-git clone -b rust https://github.com/dork40/wire wire-rs && cd wire-rs/rust
-cargo build --release --locked -p wire-cli
-XDG_DATA_HOME=~/wire-rs-test ./target/release/wire-rs
+curl -fsSL https://raw.githubusercontent.com/dork40/wire/main/install-wire.sh | sh
 ```
 
-The last line gives it an empty data folder. Leave `XDG_DATA_HOME` out to use your real account.
+**Windows** 10 or 11, in PowerShell:
 
-Most other distributions don't have FFmpeg 9 yet. [build-linux.sh](rust/scripts/build-linux.sh) builds in a
-container instead (it needs podman), and the program it makes runs without FFmpeg. Windows is built and
-tested by [this workflow](.github/workflows/rust-windows.yml).
-
-The tests for the protocol, the encryption and the files on disk:
-
-```sh
-cargo test --locked -p wire-core
+```powershell
+irm https://raw.githubusercontent.com/dork40/wire/main/install-wire.ps1 | iex
 ```
 
-## What's in here
+From a plain Command Prompt:
+`powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/dork40/wire/main/install-wire.ps1 | iex"`
 
-| Crate | |
-|---|---|
-| [`wire-core`](rust/crates/wire-core) | accounts, encryption, files on disk, the directory connection, room and transfer rules |
-| [`wire-p2p`](rust/crates/wire-p2p) | the direct WebRTC connections, STUN and TURN, and the client engine |
-| [`wire-media`](rust/crates/wire-media) | capture, encoding and viewing of screens, windows and webcams |
-| [`wire-voice`](rust/crates/wire-voice) | calls: Opus, jitter buffer, echo and noise handling, sound devices |
-| [`wire-cli`](rust/crates/wire-cli) | `wire-rs`, the terminal program |
+Like to read a script before running it? [install-wire.sh](install-wire.sh) and [install-wire.ps1](install-wire.ps1) are short and
+commented. They put `wire` into `~/.local/bin` (`%USERPROFILE%\.local\bin`) and check its checksum. The list of checksums is signed
+with wire's release key: the Linux installer checks that where OpenSSL 3 is installed, and `/update` inside wire always does. The files are
+on the [release page](https://github.com/dork40/wire/releases) too.
 
-`wire-core`, `wire-p2p` and `wire-cli` have no `unsafe` code, and the compiler refuses any. The media and voice
-crates allow it in a few small modules around system libraries.
+On the first screen share wire downloads Cisco's H.264 encoder (about 1 MB) from Cisco and checks it.
 
-[PROTOCOL.md](rust/PROTOCOL.md) describes the protocol, [DECISIONS.md](rust/DECISIONS.md) explains why things
-are the way they are, and [PARITY.md](rust/PARITY.md) lists every command and how it was tested. The directory
-server is still Python (`wire-server.py`), and the Python client is in this branch because the tests run both.
+### Coming from wire 1.x
 
-## What isn't finished
+The commands above replace the Python version. Your account, contacts, history and settings stay where they are. A copy is made
+first, next to them: `~/.local/share/wire-before-2.0`, on Windows `%LOCALAPPDATA%\Wire-before-2.0`. It holds your keys, so delete
+it when you no longer need it.
 
-- On a slow line, a screen share can freeze for about a second when the line gets worse. In a test like
-  that the graphics card's video encoder also hung twice, so don't rely on it for that yet.
-- You can share from an X11 desktop but not watch there. GNOME and KDE were only tried in containers.
-- Calls work, but so far they were judged by measurements and not by ear.
-- There's no download yet.
-
-## What it does
-
-- One-to-one rooms and group rooms, typed straight into your terminal
-- Files and images sent peer to peer, checked with SHA-256, resumable with `/file resume <code>`
-- Voice calls and screen sharing over WebRTC: a monitor or a single window, with hardware
-  encoding when the computer has it, and system audio on Linux
-- Webcam sharing with `/camera`, next to a screen share if you like
-- A room between two Rust clients survives a change of network
-- Friends, blocking, message history and search, safety numbers to confirm who you're talking to
-- Encrypted identity backup and settings sync, so you can sign in on another computer
-- Works with the public username directory out of the box, or with your own server
-- Talks to phones too: see [wire for Android](https://github.com/dork40/wire-android)
+To go back to 1.9.0, close wire and install that version with [pipx](https://pipx.pypa.io/):
+`pipx install --force https://github.com/dork40/wire/archive/refs/tags/v1.9.0.zip`
+(on Linux delete `~/.local/bin/wire` before, on Windows `%USERPROFILE%\.local\bin\wire.exe`). It reads the same data. If something is wrong
+with that, put the copy back in its place.
 
 ## Getting started
 
 ```text
-wire-rs
+wire
 /signup kai         create an account (pick your own name)
 /login kai          sign in next time
 /open sam           ask sam to open a room
@@ -94,10 +54,33 @@ wire-rs
 ```
 
 Once the room opens, everything you type is sent as a message. `/help` lists commands grouped
-by topic. `/leave` closes a chat, `/quit` ends the program, and `wire-rs --version` shows the version you have.
+by topic. `/leave` closes a chat, `/quit` ends the program, and `wire --version` shows the version you have.
 
 By default wire connects to the public directory at `wirecmd.ddns.net`, so there's nothing to
 configure.
+
+## What it does
+
+- One-to-one rooms and group rooms, typed straight into your terminal
+- Files and images sent peer to peer, checked with SHA-256, resumable with `/file resume <code>`
+- Voice calls and screen sharing over WebRTC: a monitor or a single window, with the sound of your computer if you like
+- Webcam sharing with `/camera`, next to a screen share
+- Rooms survive a change of network when both sides have wire 2
+- Friends, blocking, message history and search, safety numbers to confirm who you're talking to
+- A ringtone and a sound for messages, `/dnd on` for quiet
+- Encrypted identity backup and settings sync, so you can sign in on another computer
+- Works with the public username directory out of the box, or with your own server
+- Talks to phones too: see [wire for Android](https://github.com/dork40/wire-android)
+
+## Known limits
+
+- Screen shares are encoded by the processor. On a laptop (Ryzen 7 7735HS) that gives 1080p at 30 pictures per second; slower computers
+  get smaller pictures. `/settings` can hand this to the graphics card, but with an AMD card the whole screen hung twice in tests.
+- On a slow line a share gets fewer pictures and then smaller ones. When a line suddenly gets much worse, the picture can stand still for up to
+  a second, and a call next to it can lag for two or three seconds.
+- You can share from an X11 desktop but not watch there. GNOME and KDE were only tried in containers.
+- Voice calls were judged mostly by measurements, not by many ears.
+- x86-64 only. No macOS.
 
 ## Privacy & security
 
@@ -111,8 +94,9 @@ configure.
 - **Check who you're talking to.** `/safety <name>` shows a safety number you and your friend
   can compare in person or on a call. Peer and directory identities are pinned after first
   contact, and wire tells you if one ever changes.
-- **Signed update notes.** `/checkupdate` only believes a version note signed with the wire release key
-  (Ed25519). It doesn't install anything by itself.
+- **Signed updates.** `/checkupdate` only believes a version note signed with the wire release key (Ed25519). `/update` checks the
+  signature and checksum of the new program before it replaces the old one. Nothing is installed without you asking.
+- **Nobody opens a room with you, or switches your microphone on, unless you asked or accepted.**
 
 ## What the server sees
 
@@ -146,7 +130,8 @@ unless you do it yourself.
 ## Requirements
 
 - Linux with glibc, or Windows 10 and newer, on x86-64
-- Hardware video on Linux needs FFmpeg 9 at run time. Without it the processor does the encoding.
+- For notifications on Linux: `notify-send` (libnotify)
+- Video on the graphics card on Linux needs FFmpeg 9 at run time. Without it the processor does the work.
 - It talks to wire 1.6 and newer, and to wire for Android.
 
 ## FAQ
@@ -159,6 +144,47 @@ wire then uses a TURN relay, which only passes along encrypted data. Self-hoster
 `WIRE_TURN_URL`, `WIRE_TURN_USERNAME` and `WIRE_TURN_CREDENTIAL`.
 
 **wire says an identity changed.** Compare safety numbers with that person before carrying on.
+
+## Build it
+
+You need Rust 1.91 or newer, a C compiler, `cmake`, `clang`, and FFmpeg 9 with its headers. On Arch:
+
+```sh
+sudo pacman -S --needed git base-devel rust cmake clang ffmpeg
+git clone https://github.com/dork40/wire wire && cd wire/rust
+cargo build --release --locked -p wire-cli
+XDG_DATA_HOME=~/wire-test ./target/release/wire
+```
+
+The last line gives it an empty data folder. Leave `XDG_DATA_HOME` out to use your real account.
+
+Most other distributions don't have FFmpeg 9 yet. [build-linux.sh](rust/scripts/build-linux.sh) builds in a
+container instead (it needs podman), and the program it makes runs without FFmpeg. Windows is built and
+tested by [this workflow](.github/workflows/windows.yml).
+
+The tests for the protocol, the encryption and the files on disk:
+
+```sh
+cargo test --locked -p wire-core
+```
+
+## What's in here
+
+| Crate | |
+|---|---|
+| [`wire-core`](rust/crates/wire-core) | accounts, encryption, files on disk, the directory connection, room and transfer rules |
+| [`wire-p2p`](rust/crates/wire-p2p) | the direct WebRTC connections, STUN and TURN, and the client engine |
+| [`wire-media`](rust/crates/wire-media) | capture, encoding and viewing of screens, windows and webcams |
+| [`wire-voice`](rust/crates/wire-voice) | calls: Opus, jitter buffer, echo and noise handling, sound devices |
+| [`wire-cli`](rust/crates/wire-cli) | `wire`, the terminal program |
+
+`wire-core`, `wire-p2p` and `wire-cli` have no `unsafe` code, and the compiler refuses any. The media and voice
+crates allow it in a few small modules around system libraries.
+
+[PROTOCOL.md](rust/PROTOCOL.md) describes the protocol, [DECISIONS.md](rust/DECISIONS.md) explains why things
+are the way they are, and [PARITY.md](rust/PARITY.md) lists every command and how it was tested. The directory
+server is Python (`wire-server.py`). The Python client of wire 1.x has its own branch, [`python`](https://github.com/dork40/wire/tree/python); its files
+are still here because the tests make both versions talk to each other.
 
 ## License
 

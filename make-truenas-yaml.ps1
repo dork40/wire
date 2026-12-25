@@ -1,3 +1,5 @@
+# make-truenas-yaml.ps1 <LAN address of the NAS, for example 192.168.1.10>
+param([Parameter(Mandatory)][Net.IPAddress]$LanAddress)
 $ErrorActionPreference = 'Stop'
 
 $turnSecretBytes = New-Object byte[] 32
@@ -51,10 +53,10 @@ services:
     environment:
       WIRE_STATE: /data
       WIRE_BACKUP_DIR: /backups
-      WIRE_TURN_PROBE_HOST: 192.168.1.199
+      WIRE_TURN_PROBE_HOST: $LanAddress
       WIRE_TURN_PROBE_PORT: 3478
     ports:
-      - "192.168.1.199:8097:8097/tcp"
+      - "${LanAddress}:8097:8097/tcp"
     volumes:
       - /mnt/nvme/wire:/data:ro
       - /mnt/nvme/wire-backups:/backups:ro
@@ -71,9 +73,9 @@ services:
       - --use-auth-secret
       - --static-auth-secret=$turnSecret
       - --realm=wirecmd.ddns.net
-      - --listening-ip=192.168.1.199
-      - --relay-ip=192.168.1.199
-      - --external-ip=$publicAddress/192.168.1.199
+      - --listening-ip=$LanAddress
+      - --relay-ip=$LanAddress
+      - --external-ip=$publicAddress/$LanAddress
       - --min-port=49160
       - --max-port=49200
       - --no-tls

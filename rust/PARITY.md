@@ -17,10 +17,10 @@ Test files are in `crates/wire-cli/tests/`. This table is about Linux; other sys
 | /send, /sendfile, /file accept, decline, resume | done | files.rs (both directions, 1 GB interrupted) |
 | /image accept, decline; picture preview in the terminal | done | files.rs; how the preview looks was not judged |
 | large images re-encoded as WebP | not done | images are sent as they are; Python accepts them |
-| /preview <video> | written | needs a window, not run: see TOMORROW WITH DORKI |
+| /preview <video> | written | needs a window, not run |
 | /call, /acceptcall, /declinecall, /hangup, group calls | done | voice.rs; a real call laptop to Windows PC with real microphones on 2026-12-22, judged by numbers, by nobody's ears |
 | /voice mute, deafen, volume, mode, talk, devices, input, output, echo, noise, gain, stats | done | voice.rs; input, output, mute, talk and noise with real devices on 2026-12-22 |
-| push-to-talk key | different | a terminal cannot watch keys on Wayland: bind `wire-rs talk on` and `off` in the desktop |
+| push-to-talk key | different | a terminal cannot watch keys on Wayland: bind `wire talk on` and `off` in the desktop |
 | /share with its options, stats, pause, resume, stop, leave | done | share.rs, made-up pictures |
 | watching a share in VP8 (phones without H.264) | done | wire-media tests/vp8.rs, also with Python's libvpx; not yet with the app |
 | /share --audio, --no-audio | done | voice.rs, both directions with Python, virtual devices; Linux only |
@@ -43,7 +43,7 @@ Test files are in `crates/wire-cli/tests/`. This table is about Linux; other sys
 | /checkupdate | written | only the signature check is tested; no request was made |
 | /update | different | tells people to run the installer again |
 | /listen, /connect | not done | not in Python's /help; a direct TCP link without the directory |
-| installer | done | install-wire-rs.sh, scripts/test-installer.sh in nine distributions; the download itself waits for a release |
+| installer | done | install-wire.sh over a made-up Wire 1.x: scripts/test-installer.sh in five distributions |
 
 ## Systems (2026-12-22)
 
@@ -58,27 +58,15 @@ run there, without real devices. *compiled* = nobody has run it.
 | watch a share | real | not tried | not tried | **not possible yet** | real, up to 1440p60 and 1080p120 (2026-12-22) |
 | camera | real | same code | same code | same code | real (2026-12-22) |
 | voice | virtual devices | same code | same code | same code | real devices (2026-12-22) |
-| installer | nine distributions in containers | | | | CI: install-wire-rs.ps1 under PowerShell 5 and 7 |
+| installer | five distributions in containers | | | | CI: install-wire.ps1 under PowerShell 5 and 7 |
 
-## Before 2.0 (2026-12-24)
+## Open after 2.0.0
 
-The Rust version becomes wire 2.0. What is left, from the code, the notes and the tests:
-
-**Can be done on Linux and in CI**
-
-- The way from 1.x: `/update` there installs a Python commit and cannot bring anybody a Rust program. It needs a last 1.x that installs 2.0, and a decision what `wire` starts afterwards (now the program is called `wire-rs`).
-- Release files: a workflow that builds both programs, names them as the installers expect, adds the `.sha256` files and signs. Today the checksum lies next to the file, so it does not protect against a changed release; the signed manifest covers only Python commits.
-- Version 2.0.0, README and changelog, licenses of all crates and Cisco's file.
-- Watching a share on X11 is not written; on GNOME and KDE it was not tried (a container would do).
-- A security review of what came after 2026-12-22.
-- Tests with the Python client on Windows are left out in CI.
-
-**Needs a real device or a decision**
-
-- Sharing with the graphics card (opt-in) on a real card.
-- Whether the hang of the video engine on a slow line may be looked for on that card.
-- A long call judged by ear, and echo with loudspeakers.
-- Windows: sound of a share, push-to-talk, notifications, a real user's installation.
-- Real GNOME, KDE and old computers.
-- `/public`, `/checkupdate`, `turns:` against the real servers.
-- Signing key and name of the program, and when 1.x stops.
+- Call and share together on a real mobile line (only the lab so far). Sharing with the graphics card (opt-in) with 2.0's code.
+- Watching a share on X11; GNOME and KDE on real computers, watching there not even in a container.
+- Windows: sound of a share, notifications, ringing and the message sound with a real desktop (compiled and without a screen in CI).
+- `turns:` and `/public` with the 2.0 program against the real server; the download and `/update` against a real release, which only exists after the first one.
+- The Windows installer checks the checksum but not the signature: PowerShell has no Ed25519. `/update` does.
+- Large images are sent as they are, not as WebP. `/preview` for videos was never run.
+- A second caller during a call only shows up as text.
+- A long call judged by ear, echo with loudspeakers, old computers.

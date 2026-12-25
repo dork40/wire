@@ -144,6 +144,12 @@ async fn run() {
     calls.listen_for_keys();
     let (lines, _restore) = Lines::new();
     say!("Wire {}\ntype /help", env!("CARGO_PKG_VERSION"));
+    if data().and_then(|data| data.accounts()).is_ok_and(|accounts| accounts.is_empty()) {
+        say!(
+            "New here? Type /signup and a name to create an account on this computer. It asks for a password, and nobody can \
+             reset that for you.\nThen /open and the name of somebody who is online asks them to chat. /quit ends Wire."
+        );
+    }
     diagnose::look_for_update();
     let mut app = App {
         lines,

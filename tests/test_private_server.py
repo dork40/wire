@@ -15,7 +15,7 @@ import wire
 
 class PrivateServerTests(unittest.TestCase):
     def test_parses_lan_tailscale_dns_and_custom_port(self):
-        self.assertEqual(wire.parse_directory_endpoint("192.168.1.199"), ("192.168.1.199", 47666))
+        self.assertEqual(wire.parse_directory_endpoint("192.168.1.10"), ("192.168.1.10", 47666))
         self.assertEqual(wire.parse_directory_endpoint("100.90.80.70:49000"), ("100.90.80.70", 49000))
         self.assertEqual(wire.parse_directory_endpoint("wirebox.example.net"), ("wirebox.example.net", 47666))
         self.assertEqual(wire.parse_directory_endpoint("[fd7a:115c:a1e0::1]:47666"), ("fd7a:115c:a1e0::1", 47666))
