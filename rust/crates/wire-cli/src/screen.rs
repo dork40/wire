@@ -11,7 +11,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use crossterm::terminal::{self, Clear, ClearType};
 use crossterm::{cursor, execute, queue, terminal::EnterAlternateScreen, terminal::LeaveAlternateScreen};
 use tokio::sync::mpsc;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Prints one text above the line that is being typed.
 #[macro_export]
@@ -354,16 +354,74 @@ pub fn size() -> (usize, usize) {
     terminal::size().map_or((80, 24), |(width, height)| (width.into(), height.into()))
 }
 
-/// What fits into one row.
+/// Weight only, so every terminal can do it and keeps its own colours. Without a terminal: nothing.
+#[derive(Clone, Copy)]
+pub struct Style(pub bool);
+
+impl Style {
+    pub fn bold(self, text: &str) -> String {
+        self.with("1", text)
+    }
+
+    pub fn dim(self, text: &str) -> String {
+        self.with("2", text)
+    }
+
+    fn with(self, code: &str, text: &str) -> String {
+        if self.0 && !text.is_empty() { format!("\x1b[{code}m{text}\x1b[0m") } else { text.to_owned() }
+    }
+}
+
+/// What fits into one row. Three dots in one column say that there is more.
 pub fn cut(line: &str, width: usize) -> String {
-    let mut left = width;
+    if line.width() <= width {
+        return line.to_owned();
+    }
+    let mut left = width.saturating_sub(1);
     let fits = |c: &char| {
         let wide = c.width().unwrap_or(0);
         let fits = wide <= left;
-        left = left.saturating_sub(wide);
+        left = if fits { left - wide } else { 0 };
         fits
     };
-    line.chars().take_while(fits).collect()
+    let mut text: String = line.chars().take_while(fits).collect();
+    text.extend((width > 0).then_some('…'));
+    text
+}
+
+/// `text` and spaces up to `width` columns.
+pub fn pad(text: &str, width: usize) -> String {
+    format!("{text}{}", " ".repeat(width.saturating_sub(text.width())))
+}
+
+/// Breaks a line between words. The rows after the first begin `hang` columns to the right.
+pub fn fold(line: &str, width: usize, hang: usize) -> Vec<String> {
+    let hang = hang.min(width / 2);
+    let mut rows = vec![String::new()];
+    let mut rest = line;
+    while !rest.is_empty() {
+        let word = rest.find(|c| c != ' ').unwrap_or(rest.len());
+        let end = rest[word..].find(' ').map_or(rest.len(), |end| word + end);
+        let (piece, after) = rest.split_at(end);
+        rest = after;
+        let row = rows.last_mut().expect("there is always one");
+        if row.width() + piece.width() <= width {
+            row.push_str(piece);
+            continue;
+        }
+        if !row.trim().is_empty() {
+            rows.push(" ".repeat(hang));
+        }
+        for c in piece.trim_start().chars() {
+            let row = rows.last_mut().expect("there is always one");
+            // Longer than a whole row.
+            if row.width() + c.width().unwrap_or(0) > width && !row.trim().is_empty() {
+                rows.push(" ".repeat(hang));
+            }
+            rows.last_mut().expect("there is always one").push(c);
+        }
+    }
+    rows
 }
 
 /// Covers the screen. False without a terminal. Keys arrive as `Input::Key` until `close_menu`.
@@ -376,9 +434,19 @@ pub fn open_menu() -> bool {
 
 pub fn draw_menu(text: &str) {
     if screen().is_some() {
-        let mut out = std::io::stdout().lock();
-        let _ = queue!(out, cursor::MoveTo(0, 0), Clear(ClearType::All));
-        let _ = write!(out, "{}", text.replace('\n', "\r\n")).and_then(|()| out.flush());
+        // Row by row over the old one, and in one write, so that nothing flickers.
+        let mut out = Vec::new();
+        let _ = queue!(out, cursor::MoveTo(0, 0));
+        // A row is emptied before the text: behind a full one the cursor still stands on its last character.
+        let (rows, last) = text.rsplit_once('\n').unwrap_or(("", text));
+        for row in rows.lines() {
+            let _ = queue!(out, Clear(ClearType::CurrentLine));
+            let _ = write!(out, "{row}\r\n");
+        }
+        let _ = queue!(out, Clear(ClearType::FromCursorDown));
+        let _ = write!(out, "{last}");
+        let mut stdout = std::io::stdout().lock();
+        let _ = stdout.write_all(&out).and_then(|()| stdout.flush());
     }
 }
 
@@ -594,5 +662,22 @@ mod tests {
         // A wide character does not fit into the last column.
         let wide: Vec<char> = "a你你".chars().collect();
         assert_eq!(rows("> ", &wide, 3, 4), (vec!["> a".into(), "你你".into(), String::new()], (2, 0)));
+    }
+
+    #[test]
+    fn long_lines_are_cut_with_a_sign_or_folded_between_words() {
+        assert_eq!((cut("four", 4), cut("fours", 4), cut("你你你", 4), cut("x", 0)).0, "four");
+        assert_eq!([cut("fours", 4), cut("你你你", 4), cut("x", 0)], ["fou…", "你…", ""]);
+        assert_eq!((pad("你", 4), pad("long", 2)), ("你  ".into(), "long".into()));
+        assert_eq!(fold("all of it fits", 14, 4), ["all of it fits"]);
+        assert_eq!(fold("  a  bb cc dd", 9, 5), ["  a  bb", "    cc dd"], "no deeper than half");
+        assert_eq!(fold("  a  bb cc dd", 10, 5), ["  a  bb cc", "     dd"]);
+        assert_eq!(fold("go /home/somewhere", 8, 2), ["go", "  /home/", "  somewh", "  ere"]);
+    }
+
+    #[test]
+    fn without_a_terminal_there_are_no_escapes() {
+        assert_eq!((Style(false).bold("a"), Style(true).bold("a")), ("a".into(), "\x1b[1ma\x1b[0m".into()));
+        assert_eq!(Style(true).dim(""), "");
     }
 }

@@ -1,5 +1,6 @@
 //! Screen, window and camera sharing: capture, encode, send, receive, show.
 mod camera;
+mod card;
 pub mod clock;
 pub mod codec;
 pub mod desktop;

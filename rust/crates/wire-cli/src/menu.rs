@@ -1,12 +1,14 @@
 //! `/settings`: a menu for the arrow keys. Every change is saved at once.
 use crossterm::event::KeyCode;
 use serde_json::{Map, Value};
+use unicode_width::UnicodeWidthStr;
 use wire_core::settings::{BITRATES, PROFILES, SIZES, SPEEDS, Settings, profile};
 use wire_core::store::{DataDir, Local};
 use wire_core::{Result, printable};
 use wire_voice::device::{self, Info};
 
-use crate::{screen, share};
+use crate::screen::{self, Style};
+use crate::share;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Row {
@@ -75,6 +77,16 @@ const ROWS: [(Row, &str, &str); 22] = [
     (Row::Back, "Back", "Return to chat."),
 ];
 
+/// What the rows from this one on are about.
+const GROUPS: [(Row, &str); 4] =
+    [(Row::Notifications, "GENERAL"), (Row::VoiceMode, "VOICE"), (Row::ShareSource, "SCREEN SHARE"), (Row::Back, "")];
+const TITLE: &str = "WIRE SETTINGS";
+const SAVED: &str = "Changes save automatically.";
+const KEYS: &str = "Up/Down: select   Left/Right: change   Enter/Esc: back";
+const FEWER_KEYS: &str = "Up/Down   Left/Right   Enter/Esc: back";
+/// Columns of the names, with some room behind the longest.
+const NAMES: usize = 26;
+
 /// What can be chosen on this computer.
 #[derive(Default)]
 struct Choices {
@@ -119,22 +131,89 @@ impl Menu {
         Menu { selected: 0, choices }
     }
 
-    /// Cut to the size of the screen, with the selected row on it.
-    pub fn text(&self, (width, height): (usize, usize)) -> Result<String> {
+    /// As large as the screen, with the selected row on it.
+    pub fn text(&self, size: (usize, usize)) -> Result<String> {
         let (settings, local) = (data()?.checked_settings()?, data()?.local()?);
-        let mut lines = vec![
-            "WIRE SETTINGS  (Up/Down: select   Left/Right: change   Enter/Esc: back)".to_owned(),
-            "Changes save automatically.".into(),
-            String::new(),
-        ];
-        let most = height.saturating_sub(lines.len() + 3).clamp(1, ROWS.len());
-        let first = self.selected.saturating_sub(most / 2).min(ROWS.len() - most);
-        for (index, (row, label, _)) in ROWS.iter().enumerate().skip(first).take(most) {
-            let (marker, value) = (if index == self.selected { ">" } else { " " }, self.value(*row, &settings, &local));
-            lines.push(format!("{marker} {label}{}{value}", if value.is_empty() { "" } else { ": " }));
+        if screen::is_terminal() {
+            return Ok(self.lay_out(&settings, &local, size, Style(true)));
         }
-        lines.extend([String::new(), ROWS[self.selected].2.to_owned()]);
-        Ok(lines.iter().map(|line| screen::cut(line, width)).collect::<Vec<_>>().join("\n"))
+        // Somebody's program may read it.
+        let row = |(index, (row, label, _)): (usize, &(Row, &str, &str))| {
+            let (marker, value) = (if index == self.selected { ">" } else { " " }, self.value(*row, &settings, &local));
+            format!("{marker} {label}{}{value}\n", if value.is_empty() { "" } else { ": " })
+        };
+        let rows: String = ROWS.iter().enumerate().map(row).collect();
+        Ok(format!("{TITLE}  ({KEYS})\n{SAVED}\n\n{rows}\n{}", ROWS[self.selected].2))
+    }
+
+    fn lay_out(&self, settings: &Settings, local: &Local, (width, height): (usize, usize), style: Style) -> String {
+        // Behind the marker, the name and the arrows around a value.
+        let room = width.saturating_sub(2 + NAMES + 4);
+        let explained = |row: usize| {
+            let value = self.value(ROWS[row].0, settings, local);
+            let whole = if value.width() > room { screen::fold(&value, width, 0) } else { Vec::new() };
+            [whole, screen::fold(ROWS[row].2, width, 0)].concat()
+        };
+        // The same number of lines for every row, so that nothing jumps.
+        let most_explained = (0..ROWS.len()).map(|row| explained(row).len()).max().unwrap_or(1);
+        let small = height < 12;
+        let below = if small { 1 } else { most_explained.min(height / 4) };
+        let around = if small { 3 } else { 5 };
+        let most = height.saturating_sub(below + around).max(1);
+
+        let groups = GROUPS.iter().filter(|(_, name)| !name.is_empty()).count();
+        let spaced = most >= ROWS.len() + groups + GROUPS.len() - 1;
+        let (mut lines, mut selected) = (Vec::new(), 0);
+        for (index, (row, label, _)) in ROWS.iter().enumerate() {
+            if let Some((_, group)) = GROUPS.iter().find(|(first, _)| first == row) {
+                lines.extend((spaced && index > 0).then(String::new));
+                lines.extend((!group.is_empty()).then(|| style.dim(&screen::cut(&format!("  {group}"), width))));
+            }
+            let value = screen::cut(&self.value(*row, settings, local), room);
+            let (name, on_it) = (screen::pad(label, NAMES), index == self.selected);
+            let line = match (value.is_empty(), on_it) {
+                (true, _) => format!("{} {label}", if on_it { ">" } else { " " }),
+                (_, true) => format!("> {name}< {value} >"),
+                // What is off steps back a little.
+                (_, false) if value == "Off" && room > 3 => format!("  {name}  {}", style.dim(&value)),
+                (_, false) => format!("  {name}  {value}"),
+            };
+            if on_it {
+                selected = lines.len();
+            }
+            lines.push(if on_it {
+                style.bold(&screen::cut(&line, width))
+            } else if room > 3 {
+                line
+            } else {
+                screen::cut(&line, width)
+            });
+        }
+
+        let all = lines.len();
+        let most = most.min(all);
+        let first = selected.saturating_sub(most / 2).min(lines.len() - most);
+        let hidden = |count: usize, side: &str| {
+            let text = if count > 0 { format!("  {count} more {side}") } else { String::new() };
+            style.dim(&screen::cut(&text, width))
+        };
+        let title = match width.checked_sub(TITLE.len() + 2) {
+            Some(left) if left >= SAVED.len() => format!("{}  {}", style.bold(TITLE), style.dim(SAVED)),
+            _ => style.bold(&screen::cut(TITLE, width)),
+        };
+        let mut text = vec![title, hidden(first, "above")];
+        let after = hidden(lines.len() - first - most, "below");
+        text.extend(lines.drain(first..first + most));
+        text.push(after);
+        // One empty line is enough when nothing can be below.
+        text.extend((!small && most < all).then(String::new));
+        let mut explained = explained(self.selected);
+        explained.resize(below, String::new());
+        text.extend(explained);
+        if !small {
+            text.push(style.dim(&screen::cut(if width < KEYS.len() { FEWER_KEYS } else { KEYS }, width)));
+        }
+        text.join("\n")
     }
 
     fn value(&self, row: Row, settings: &Settings, local: &Local) -> String {
@@ -358,5 +437,46 @@ mod tests {
             assert_ne!(once, start);
             assert_eq!(menu().of_this_computer(row, once, false), start);
         }
+    }
+
+    fn shown(selected: Row, size: (usize, usize)) -> Vec<String> {
+        let mut menu = menu();
+        menu.selected = ROWS.iter().position(|(row, ..)| *row == selected).unwrap();
+        let text = menu.lay_out(&Settings::new(&Map::new()), &Local::default(), size, Style(false));
+        text.split('\n').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn the_menu_fits_every_screen_and_the_selected_row_is_on_it() {
+        for size in [(200, 60), (80, 24), (60, 20), (40, 15), (30, 10), (12, 5)] {
+            for (row, label, _) in ROWS {
+                let lines = shown(row, size);
+                assert!(lines.len() <= size.1, "{row:?} {size:?}: {lines:#?}");
+                assert!(lines.iter().all(|line| line.width() <= size.0), "{row:?} {size:?}: {lines:#?}");
+                let marked: Vec<&String> = lines.iter().filter(|line| line.starts_with('>')).collect();
+                assert!(matches!(marked[..], [line] if line.contains(&label[..4])), "{row:?} {size:?}: {lines:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_row_means_can_be_read_in_full() {
+        let lines = shown(Row::ShareOnCard, (60, 24)).join(" ");
+        assert!(lines.contains("with a good connection only."), "{lines}");
+        let lines = shown(Row::Microphone, (40, 24)).join(" ");
+        assert!(lines.contains("< What th… >") && lines.contains("What the system uses"), "{lines}");
+        // It stays where it is from row to row.
+        let place = |row| shown(row, (60, 24)).iter().position(|line| line == KEYS);
+        assert_eq!(place(Row::Back), place(Row::ShareOnCard));
+    }
+
+    #[test]
+    fn rows_that_do_not_fit_are_counted() {
+        let lines = shown(Row::Notifications, (80, 24));
+        assert_eq!((lines[1].as_str(), lines[2].as_str()), ("", "  GENERAL"));
+        assert!(lines.iter().any(|line| line.ends_with("more below")), "{lines:#?}");
+        let lines = shown(Row::Back, (80, 24));
+        assert!(lines[1].ends_with("more above") && !lines.iter().any(|line| line.ends_with("below")), "{lines:#?}");
+        assert!(!shown(Row::Echo, (80, 50)).join("").contains("more"));
     }
 }

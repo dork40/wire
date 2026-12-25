@@ -1,4 +1,6 @@
 //! `/help`, in the order and the words of the Python client.
+use crate::screen::{Style, fold};
+
 type Section = (&'static str, &'static [(&'static str, &'static str)]);
 
 const SECTIONS: [Section; 6] = [
@@ -242,6 +244,8 @@ const ALIASES: [(&str, &str); 14] = [
     ("delete", "history"),
 ];
 const WIDTH: usize = 34;
+/// Where explanations begin below their command.
+const NARROW: usize = 6;
 
 fn row(usage: &str, text: &str, width: usize) -> String {
     if usage.len() > width {
@@ -249,6 +253,49 @@ fn row(usage: &str, text: &str, width: usize) -> String {
     } else {
         format!("  {usage:width$}  {text}")
     }
+}
+
+/// Narrower than this, the explanation goes below the command.
+const TWO_COLUMNS: usize = 68;
+
+/// The column where the second part of a line begins, if it has two.
+fn second_column(line: &str) -> Option<usize> {
+    let start = line.len() - line.trim_start().len();
+    let gap = start + line[start..].find("  ")?;
+    Some(gap + line[gap..].find(|c| c != ' ')?)
+}
+
+/// The text of `render` for a screen of this width, with its headings in bold.
+pub fn show(topic: &str, width: usize, style: Style) -> String {
+    let text = render(topic);
+    let whole = topic.trim().is_empty();
+    let mut lines: Vec<String> = Vec::new();
+    let mut paragraph = false;
+    for (number, line) in text.lines().enumerate() {
+        let start = line.len() - line.trim_start().len();
+        let heading = if whole { start == 0 && line == line.to_uppercase() } else { number == 0 && start == 0 };
+        // Sentences broken for a wide screen are put together again.
+        if paragraph && start == 0 && !line.is_empty() && width < TWO_COLUMNS {
+            let before = lines.pop().unwrap_or_default();
+            lines.extend(fold(&format!("{before} {line}"), width, 0));
+            paragraph = line.len() >= TWO_COLUMNS;
+            continue;
+        }
+        paragraph = start == 0 && !heading && line.len() >= TWO_COLUMNS;
+        let rows = match second_column(line) {
+            _ if width < TWO_COLUMNS && start > NARROW => {
+                fold(&format!("{:NARROW$}{}", "", line.trim_start()), width, NARROW)
+            }
+            Some(at) if width < TWO_COLUMNS => {
+                let (usage, text) = line.split_at(at);
+                [fold(usage.trim_end(), width, 4), fold(&format!("{:NARROW$}{text}", ""), width, NARROW)].concat()
+            }
+            Some(at) => fold(line, width, at),
+            None => fold(line, width, start),
+        };
+        lines.extend(rows.iter().map(|row| if heading { style.bold(row) } else { row.clone() }));
+    }
+    lines.join("\n")
 }
 
 /// The whole list, or what there is to know about one command.
@@ -288,5 +335,35 @@ mod tests {
         for (alias, topic) in ALIASES {
             assert!(DETAILS.iter().any(|(name, _)| *name == topic), "{alias}");
         }
+    }
+
+    #[test]
+    fn a_wide_screen_shows_the_text_as_it_is() {
+        for topic in DETAILS.iter().map(|(name, _)| *name).chain(["", "unblock", "nonsense"]) {
+            assert_eq!(show(topic, 200, Style(false)), render(topic), "{topic}");
+            assert_eq!(show(topic, usize::MAX, Style(false)), render(topic), "{topic}");
+        }
+    }
+
+    #[test]
+    fn a_narrow_screen_loses_no_word() {
+        use unicode_width::UnicodeWidthStr;
+        for width in [30, 40, 60, 80, 100] {
+            for topic in DETAILS.iter().map(|(name, _)| *name).chain(["", "unblock"]) {
+                let text = show(topic, width, Style(false));
+                assert!(text.lines().all(|line| line.width() <= width), "{topic} {width}:\n{text}");
+                let letters = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+                assert_eq!(letters(&text), letters(&render(topic)), "{topic} {width}");
+            }
+        }
+        assert!(show("", 40, Style(false)).contains("\n  /reply <code> <text>\n      Reply to a message.\n"));
+    }
+
+    #[test]
+    fn headings_are_bold() {
+        let text = show("", 100, Style(true));
+        assert!(text.starts_with("\x1b[1mWIRE HELP\x1b[0m\n") && text.contains("\n\x1b[1mFILES & MEDIA\x1b[0m\n"));
+        assert_eq!(text.matches("\x1b[1m").count(), SECTIONS.len() + 1);
+        assert_eq!(show("share", 100, Style(true)).matches("\x1b[1m").count(), 1);
     }
 }

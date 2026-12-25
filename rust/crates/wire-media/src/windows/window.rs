@@ -10,7 +10,9 @@ use std::thread::JoinHandle;
 
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo};
+use windows::Win32::Graphics::Dwm::{
+    DWM_TIMING_INFO, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmGetCompositionTimingInfo, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
@@ -18,9 +20,9 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIFactory2, IDXGISwapChain2,
 };
 use windows::Win32::Graphics::Gdi::{
-    BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BLACKNESS, COLORONCOLOR, DEVMODEW, DIB_RGB_COLORS,
-    ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetDC, GetMonitorInfoW, GetStockObject, HBRUSH,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow, PatBlt, ReleaseDC, SRCCOPY,
+    BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BLACKNESS, BeginPaint, COLORONCOLOR, DEVMODEW, DIB_RGB_COLORS,
+    ENUM_CURRENT_SETTINGS, EndPaint, EnumDisplaySettingsW, GetDC, GetMonitorInfoW, GetStockObject, HBRUSH, HDC,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow, PAINTSTRUCT, PatBlt, ReleaseDC, SRCCOPY,
     SetStretchBltMode, StretchDIBits,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -32,12 +34,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MSG,
     PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_NCCREATE, WM_SIZE, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
-    WS_POPUP,
+    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_NCCREATE, WM_PAINT, WM_SIZE, WNDCLASSW,
+    WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
-use windows::core::{Interface, PCWSTR, Result as Win, w};
+use windows::core::{BOOL, Interface, PCWSTR, Result as Win, w};
 
 use super::gpu::{Converter, Gpu, Picture, middle, text};
+use crate::card;
 use crate::software::Decoded;
 use crate::video::{Result, Shown};
 
@@ -76,6 +79,17 @@ struct State {
     closed: AtomicBool,
     /// Width and height of the inside.
     size: AtomicU64,
+    /// Somebody shows pictures now. Until then the window says that they are coming.
+    pictures: AtomicBool,
+}
+
+impl State {
+    /// Of the inside. Nothing while it is minimised.
+    fn size(&self) -> Option<(u32, u32)> {
+        let size = self.size.load(Ordering::Relaxed) as u32;
+        let size = (size & 0xffff, size >> 16);
+        (size.0 > 0 && size.1 > 0).then_some(size)
+    }
 }
 
 pub struct Window {
@@ -95,12 +109,51 @@ unsafe extern "system" fn handle(window: HWND, message: u32, w: WPARAM, l: LPARA
             (WM_SIZE, Some(state)) => state.size.store(u64::from(l.0 as u32), Ordering::Relaxed),
             // The one who shows pictures in it takes notice and lets go of it.
             (WM_CLOSE, Some(state)) => state.closed.store(true, Ordering::Relaxed),
+            (WM_PAINT, Some(state)) if !state.pictures.load(Ordering::Relaxed) => {
+                let mut paint = PAINTSTRUCT::default();
+                let context = BeginPaint(window, &mut paint);
+                if let Some(inside) = state.size() {
+                    say_connecting(context, inside);
+                }
+                let _ = EndPaint(window, &paint);
+            }
+            // A picture covers everything, and black before it would flicker.
+            (WM_ERASEBKGND, Some(state)) if state.pictures.load(Ordering::Relaxed) => return LRESULT(1),
             (END, _) => drop(DestroyWindow(window)),
             (WM_DESTROY, _) => PostQuitMessage(0),
             _ => return DefWindowProcW(window, message, w, l),
         }
     }
     LRESULT(0)
+}
+
+/// How `StretchDIBits` has to read pixels of 4 bytes, the top row first.
+fn pixels_of(width: usize, height: usize) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            // Negative: the first row is the top one.
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// The background is black already.
+fn say_connecting(context: HDC, inside: (u32, u32)) {
+    let card = card::connecting(card::dot(inside.0));
+    let (width, height) = (card.width as i32, card.height as i32);
+    let (left, top) = ((inside.0 as i32 - width) / 2, (inside.1 as i32 - height) / 2);
+    let info = pixels_of(card.width, card.height);
+    let data = Some(card.pixels.as_ptr().cast());
+    // SAFETY: the header describes exactly the bytes of the card.
+    unsafe {
+        StretchDIBits(context, left, top, width, height, 0, 0, width, height, data, &info, DIB_RGB_COLORS, SRCCOPY)
+    };
 }
 
 /// Makes the window. Its size is that of the inside, in pixels of the monitor.
@@ -137,6 +190,14 @@ fn create(title: &str, size: (u32, u32), style: WINDOW_STYLE, place: (i32, i32),
             Some(instance),
             Some(std::ptr::from_ref(state).cast::<c_void>()),
         )?;
+        // The title bar as dark as the rest. Windows 10 before 2020 does not know it, and it stays as it was.
+        let dark = BOOL(1);
+        let _ = DwmSetWindowAttribute(
+            window,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark).cast(),
+            size_of::<BOOL>() as u32,
+        );
         // The keyboard stays where the user is typing.
         let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
         Ok(window)
@@ -150,7 +211,9 @@ impl Window {
 
     /// Without a title bar and borders, at this place. For test pictures.
     pub fn open_bare(title: &str, place: (i32, i32), size: (u32, u32)) -> Result<Window> {
-        Window::with_style(title, size, WS_POPUP, place)
+        let window = Window::with_style(title, size, WS_POPUP, place)?;
+        window.pictures_begin();
+        Ok(window)
     }
 
     fn with_style(title: &str, size: (u32, u32), style: WINDOW_STYLE, place: (i32, i32)) -> Result<Window> {
@@ -178,15 +241,17 @@ impl Window {
         Ok(Window { handle: HWND(handle as *mut c_void), state, thread: Some(thread) })
     }
 
+    fn pictures_begin(&self) {
+        self.state.pictures.store(true, Ordering::Relaxed);
+    }
+
     pub fn closed(&self) -> bool {
         self.state.closed.load(Ordering::Relaxed)
     }
 
     /// Of the inside. Nothing while it is minimised.
     pub fn size(&self) -> Option<(u32, u32)> {
-        let size = self.state.size.load(Ordering::Relaxed) as u32;
-        let size = (size & 0xffff, size >> 16);
-        (size.0 > 0 && size.1 > 0).then_some(size)
+        self.state.size()
     }
 
     /// Microseconds between two pictures of the monitor it is on.
@@ -210,18 +275,7 @@ impl Window {
         if picture.data.len() < picture.width * picture.height * 4 {
             return Err("the picture is incomplete".into());
         }
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: picture.width as i32,
-                // Negative: the first row is the top one.
-                biHeight: -(picture.height as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let info = pixels_of(picture.width, picture.height);
         let place = middle((picture.width as u32, picture.height as u32), inside);
         let (width, height) = (inside.0 as i32, inside.1 as i32);
         let borders = [
@@ -230,6 +284,7 @@ impl Window {
             (0, 0, width, place.top),
             (0, place.bottom, width, height - place.bottom),
         ];
+        self.pictures_begin();
         // SAFETY: the header describes exactly the bytes checked above, and the device context is given back.
         unsafe {
             let context = GetDC(Some(self.handle));
@@ -375,6 +430,7 @@ impl Screen {
             converter.to_window(picture, &buffer)?;
         }
         drop(buffer);
+        window.pictures_begin();
         self.present(number)
     }
 

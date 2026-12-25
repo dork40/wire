@@ -69,10 +69,12 @@ pub type Inspector = Box<dyn FnMut(&Frame, u64)>;
 
 impl GpuViewer {
     pub fn open(title: &str) -> Result<GpuViewer> {
-        let window = Window::open(title, "wire-share", (1280, 720))?;
+        let mut window = Window::open(title, "wire-share", (1280, 720))?;
         let gpu = Gpu::open(&render_node(window.gpu()?)?)?;
+        let decoder = Decoder::new(&gpu)?;
+        window.show_card()?;
         Ok(GpuViewer {
-            decoder: Decoder::new(&gpu)?,
+            decoder,
             window,
             converter: None,
             in_use: HashMap::new(),
@@ -163,7 +165,10 @@ pub struct SoftViewer {
     decoder: SoftDecoder,
     memory: Option<Memory>,
     waiting: Queue<Decoded>,
+    /// The picture that was shown last. The next one is decoded into its memory.
     spare: Option<Decoded>,
+    /// Its number.
+    last: u64,
     inspect: Option<SoftInspector>,
 }
 
@@ -172,14 +177,10 @@ pub type SoftInspector = Box<dyn FnMut(&Decoded, u64)>;
 
 impl SoftViewer {
     pub fn open(title: &str, coding: Coding) -> Result<SoftViewer> {
-        Ok(SoftViewer {
-            window: Window::open(title, "wire-share", (1280, 720))?,
-            decoder: SoftDecoder::open(coding)?,
-            memory: None,
-            waiting: Queue::default(),
-            spare: None,
-            inspect: None,
-        })
+        let decoder = SoftDecoder::open(coding)?;
+        let mut window = Window::open(title, "wire-share", (1280, 720))?;
+        window.show_card()?;
+        Ok(SoftViewer { window, decoder, memory: None, waiting: Queue::default(), spare: None, last: 0, inspect: None })
     }
 
     pub fn inspect(&mut self, inspector: SoftInspector) {
@@ -187,8 +188,20 @@ impl SoftViewer {
     }
 
     fn show_due(&mut self) -> Result<()> {
-        let Some((number, picture)) = self.waiting.take(now_us(), self.window.refresh()) else { return Ok(()) };
-        let size = (picture.width, picture.height);
+        if let Some((number, picture)) = self.waiting.take(now_us(), self.window.refresh()) {
+            self.last = number;
+            self.show(picture)?;
+        } else if self.window.outgrown()
+            && let Some(picture) = self.spare.take()
+        {
+            // A picture that stands still.
+            self.show(picture)?;
+        }
+        Ok(())
+    }
+
+    fn show(&mut self, picture: Decoded) -> Result<()> {
+        let (number, size) = (self.last, (picture.width, picture.height));
         if self.memory.as_ref().is_none_or(|memory| memory.size != size) {
             let old = self.memory.take();
             let first = old.as_ref().map_or(0, |old| old.first + SLOTS);
