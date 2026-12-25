@@ -59,3 +59,27 @@ run there, without real devices. *compiled* = nobody has run it.
 | camera | real | same code | same code | same code | real (2026-12-22) |
 | voice | virtual devices | same code | same code | same code | real devices (2026-12-22) |
 | installer | nine distributions in containers | | | | CI: install-wire-rs.ps1 under PowerShell 5 and 7 |
+
+## Before 2.0 (2026-12-24)
+
+The Rust version becomes wire 2.0. What is left, from the code, the notes and the tests:
+
+**Can be done on Linux and in CI**
+
+- The way from 1.x: `/update` there installs a Python commit and cannot bring anybody a Rust program. It needs a last 1.x that installs 2.0, and a decision what `wire` starts afterwards (now the program is called `wire-rs`).
+- Release files: a workflow that builds both programs, names them as the installers expect, adds the `.sha256` files and signs. Today the checksum lies next to the file, so it does not protect against a changed release; the signed manifest covers only Python commits.
+- Merge `main` (license, `/open` and `/accept` a second time), version 2.0.0, README and changelog, licenses of all crates and Cisco's file.
+- Notifications on Windows are not written.
+- Watching a share on X11 is not written; on GNOME and KDE it was not tried (a container would do).
+- A security review of what came after 2026-12-22, and a long run with the threads of the handover.
+- Tests with the Python client on Windows are left out in CI.
+
+**Needs a real device or a decision**
+
+- The change to a real video engine on a good line, and one choice captured twice through a real portal. If the engine misbehaves: `stream_hardware` off keeps everything on the CPU.
+- Whether the hang of the video engine on a slow line may be looked for on that card.
+- A long call judged by ear, and echo with loudspeakers.
+- Windows: sound of a share, push-to-talk, notifications, a real user's installation, the handover with its encoder.
+- Real GNOME, KDE and old computers.
+- `/public`, `/checkupdate`, `turns:` against the real servers.
+- Signing key and name of the program, and when 1.x stops.
