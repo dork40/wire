@@ -31,6 +31,8 @@ pub enum Input {
     Typing,
     /// While a menu is open.
     Key(KeyCode),
+    /// Ctrl+T, at any time.
+    Microphone,
     End,
 }
 
@@ -264,6 +266,10 @@ impl Screen {
 
     fn key(&mut self, key: KeyEvent) {
         self.typed = Instant::now();
+        if key.code == KeyCode::Char('t') && key.modifiers == KeyModifiers::CONTROL {
+            let _ = self.input.send(Input::Microphone);
+            return;
+        }
         if self.menu.is_some() {
             let _ = self.input.send(Input::Key(key.code));
             return;
@@ -322,6 +328,10 @@ pub fn set_status(status: &str) {
             screen.show(None);
         }
     }
+}
+
+pub fn has_status() -> bool {
+    screen().as_ref().is_some_and(|screen| !screen.status.is_empty())
 }
 
 /// The next line is the answer to this.

@@ -64,6 +64,7 @@ configure.
 - One-to-one rooms and group rooms, typed straight into your terminal
 - Files and images sent peer to peer, checked with SHA-256, resumable with `/file resume <code>`
 - Voice calls and screen sharing over WebRTC: a monitor or a single window, with the sound of your computer if you like
+- In a call your microphone is on, like on a phone. Ctrl+T or `/mute` mutes it, and the line above the prompt says so
 - Webcam sharing with `/camera`, next to a screen share
 - Rooms survive a change of network when both sides have wire 2
 - Friends, blocking, message history and search, safety numbers to confirm who you're talking to
@@ -80,8 +81,7 @@ configure.
   a second, and a call next to it can lag for two or three seconds.
 - You can share from an X11 desktop but not watch there. GNOME and KDE were only tried in containers.
 - Voice calls were judged mostly by measurements, not by many ears.
-- Push-to-talk, the default in calls, has no key of its own: type `/voice talk on` and `off`, bind `wire talk toggle` to a key in your desktop, or
-  leave the microphone on with `/voice mode open`.
+- Push-to-talk (`/voice mode ptt`) has no key of its own: type `/voice talk on` and `off`, or bind `wire talk toggle` to a key in your desktop.
 - x86-64 only. No macOS.
 
 ## Privacy & security
@@ -98,7 +98,8 @@ configure.
   contact, and wire tells you if one ever changes.
 - **Signed updates.** `/checkupdate` only believes a version note signed with the wire release key (Ed25519). `/update` checks the
   signature and checksum of the new program before it replaces the old one. Nothing is installed without you asking.
-- **Nobody opens a room with you, or switches your microphone on, unless you asked or accepted.**
+- **Nobody opens a room with you, or switches your microphone on, unless you asked or accepted.** It goes on when a call
+  you started or accepted connects, and off when that ends.
 
 ## What the server sees
 

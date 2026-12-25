@@ -37,6 +37,7 @@ const SECTIONS: [Section; 6] = [
             ("/call", "Voice call the person or group in the current chat."),
             ("/acceptcall <name>", "Answer a call (/declinecall <name> to refuse)."),
             ("/hangup", "End the call. /call ann adds people to it."),
+            ("/mute / /unmute", "Your microphone in a call; Ctrl+T does both."),
             ("/voice", "Mute, deafen, volume, devices, push-to-talk, stats."),
             ("/share", "Share your screen with the current chat."),
             ("/share --fps 60", "Pick the frame rate: 15, 24, 30 or 60."),
@@ -169,7 +170,9 @@ The graphics card does the video work when it can, otherwise the processor.",
         "\
 /call - voice calls (Opus 48 kHz, echo/noise cancelling)
 
-  /call                          call the person or group in the current chat
+  /call                          call the person or group in the current chat; your
+                                 microphone is on as soon as they accept
+  /mute | /unmute                nobody hears you; Ctrl+T switches between both
   /call ann bob                  add people: group voice, everyone hears everyone
   /acceptcall ann                answer; /declinecall ann refuses
   /hangup                        end the call; /hangup ann drops one person
@@ -181,12 +184,12 @@ The graphics card does the video work when it can, otherwise the processor.",
 /voice - during and around calls
 
   /voice stats                   codec, loss, jitter, round trip, buffer
-  /voice mute | unmute           stop sending your microphone
+  /mute | /unmute                stop sending your microphone, or press Ctrl+T
   /voice deafen | undeafen       silence everyone (also mutes you)
   /voice volume ann 150          per-person volume, 0-200 %
   /voice mode ptt                push-to-talk; /voice talk on|off, or bind keys in your
                                  desktop to \"wire talk on\" and \"wire talk off\"
-  /voice mode open               always on: sends only while you speak
+  /voice mode open               the default: on in calls, sends only while you speak
   /voice devices                 list microphones and speakers
   /voice input 3 | output 5      choose devices, 0 for what the system uses
   /voice echo on|off, noise 0-3, gain on|off",

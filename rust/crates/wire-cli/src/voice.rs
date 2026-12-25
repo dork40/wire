@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
+use wire_core::settings::microphone;
 use wire_core::store::{DataDir, Local};
 use wire_core::voice::VoiceSignal;
 use wire_core::{Error, Result, printable};
@@ -83,9 +84,10 @@ fn data() -> Result<DataDir> {
 }
 
 impl Settings {
-    /// The meaning and the defaults of the Python client.
+    /// The meaning and the defaults of the Python client, except that the microphone is open.
     fn load() -> Result<Settings> {
         let (settings, local) = (data()?.settings()?, data()?.local()?);
+        let push_to_talk = data()?.checked_settings()?.push_to_talk();
         let switch =
             |name: &str, default: bool| settings.get(name).and_then(|value| value.as_bool()).unwrap_or(default);
         let effects = switch("voice_effects", true);
@@ -97,7 +99,7 @@ impl Settings {
             .filter_map(|(name, percent)| Some((name.clone(), percent.as_f64()? as f32 / 100.0)));
         let name = |name: String| (!name.is_empty()).then_some(name);
         Ok(Settings {
-            push_to_talk: settings.get("voice_mode").and_then(|value| value.as_str()) != Some("open"),
+            push_to_talk,
             effects: Effects {
                 echo: switch("voice_echo", effects),
                 noise: noise.min(3) as u8,
@@ -308,7 +310,11 @@ impl Calls {
             }
         }
         call.partners.insert(key, name.to_owned());
-        let how = if settings.push_to_talk { "push-to-talk, /voice talk on" } else { "always on" };
+        let how = match () {
+            () if call.engine.muted() => "MUTED, /unmute to talk",
+            () if settings.push_to_talk => "push-to-talk, /voice talk on",
+            () => "on, /mute or Ctrl+T to mute",
+        };
         let codec = if opus { "opus" } else { "raw sound, their Wire is older" };
         say!("voice call connected with {name} ({codec}); microphone: {how}; /hangup to end, /voice stats");
         Ok(())
@@ -353,6 +359,12 @@ impl Calls {
         }
         self.mesh.clear();
         self.talking = false;
+        // The next call begins like any other. Somebody asked during this one may still answer, though, and whoever has muted
+        // themselves would not expect to be heard then.
+        self.asked.retain(|_, at| at.elapsed() < OFFER_LASTS);
+        if self.asked.is_empty() {
+            (self.muted, self.deafened) = (false, false);
+        }
     }
 
     /// False when they were not in the call.
@@ -401,14 +413,21 @@ impl Calls {
             }
         }
     }
-    /// Who is speaking, for the line above the prompt. Empty without a call.
+
+    /// The state of the microphone and who is speaking, for the line above the prompt. Empty without a call.
     pub fn label(&self) -> String {
         let Some(call) = &self.call else { return String::new() };
+        let microphone = match () {
+            () if call.engine.muted() => "MUTED (Ctrl+T)",
+            () if !call.engine.waits_for_key() => "microphone on (Ctrl+T mutes)",
+            () if self.talking => "push-to-talk: talking",
+            () => "push-to-talk: silent",
+        };
         let mut names: Vec<String> = call.engine.reports().into_iter().filter(|r| r.speaking).map(|r| r.name).collect();
         names.extend((call.engine.speaking() && !call.engine.muted()).then(|| "you".into()));
-        let speaking = if names.is_empty() { "connected".into() } else { format!("{} speaking", names.join(", ")) };
-        let muted = if call.engine.muted() { " [muted]" } else { "" };
-        format!(" voice: {speaking}{muted}{}", if call.engine.deafened() { " [deafened]" } else { "" })
+        let deafened = if call.engine.deafened() { ", deafened" } else { "" };
+        let speaking = if names.is_empty() { String::new() } else { format!("  {} speaking", names.join(", ")) };
+        format!(" call: {microphone}{deafened}{speaking}")
     }
 
     /// After the menu: a call that is going on follows.
@@ -424,6 +443,14 @@ impl Calls {
         if let Some(call) = &self.call {
             call.engine.talk(on);
         }
+    }
+
+    /// Ctrl+T: mutes, or ends that.
+    pub async fn switch_microphone(&mut self) -> Result<()> {
+        if !self.active() {
+            return Err(Error::Invalid("no active voice call"));
+        }
+        self.command(&[if self.muted || self.deafened { "unmute" } else { "mute" }]).await
     }
 
     pub async fn command(&mut self, words: &[&str]) -> Result<()> {
@@ -461,7 +488,8 @@ impl Calls {
             }
             ["open"] => return Box::pin(self.command(&["mode", "open"])).await,
             ["mode", mode @ ("open" | "ptt")] => {
-                data()?.change_settings(|settings| drop(settings.insert("voice_mode".into(), (*mode).into())))?;
+                let choice = microphone(*mode == "open").map(|(name, value)| (name.to_owned(), value));
+                data()?.change_settings(|settings| settings.extend(choice))?;
                 self.apply()?;
                 say!("{}", if *mode == "open" { "voice is always on" } else { PUSH_TO_TALK });
             }
@@ -484,8 +512,14 @@ impl Calls {
                     call.engine.mute(self.muted);
                     call.engine.deafen(self.deafened);
                 }
-                let microphone = if self.muted || self.deafened { "muted" } else { "microphone on" };
-                say!("voice: {microphone}{}", if self.deafened { ", deafened" } else { "" });
+                let push_to_talk = self.call.as_ref().is_some_and(|call| call.engine.waits_for_key());
+                let microphone = match () {
+                    () if self.deafened => "muted, deafened; /unmute to take part again",
+                    () if self.muted => "muted, nobody hears you; /unmute to talk again",
+                    () if push_to_talk => "no longer muted; push-to-talk, /voice talk on",
+                    () => "microphone on",
+                };
+                say!("voice: {microphone}{}", if self.call.is_some() { "" } else { " (from your next call on)" });
             }
             ["volume", name, percent] => {
                 let percent: u32 = percent

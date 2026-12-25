@@ -596,3 +596,12 @@ Voice next to a share in the lab (`page` of text at 720p, 5 s of queue, 3 runs e
 | 1, 2 Mbit/s and Wi-Fi, steady | 0.4 s at most | 0.36 s at most / never |
 
 What is left is what was on its way when the line broke down: 0.25 Mbit/s need 2 s for what 3 Mbit/s carry in 0.17 s. Not measured on a real mobile line yet.
+
+## 24. The microphone in calls (2026-12-25)
+
+- **Open by default**, decided by the owner: a call should work like one on a phone. It opens the device when the call connects, not while it rings, and closes it at the end. Only an own `/call` that is
+  answered within 90 s or an own `/acceptcall` leads there; `tests/voice.rs` lets a hostile program send every other order of signals.
+- **"ptt" in the settings is not a choice.** Wire 1.x writes it for everybody as soon as anything is saved. So `voice_ptt_chosen` marks a real one, and a key other than F12 counts too. 1.x drops the mark when it saves;
+  when its settings come back over the server it is put in again if push-to-talk was chosen here, or if "open" became "ptt" there. Somebody who chose push-to-talk in 1.x with F12 cannot be told
+  apart and gets an open microphone, with the line saying so. `voice_mode` itself is not rewritten, so a computer with 1.x keeps its behaviour.
+- **Muting** ends with the call. While somebody asked during it may still answer it stays, or they would hear who has just muted themselves.

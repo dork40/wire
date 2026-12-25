@@ -187,6 +187,12 @@ async fn run() {
                 Err(error) => say!("error: {error}"),
             },
             Next::Typed(Input::Typing) => app.tell_typing().await,
+            Next::Typed(Input::Microphone) => {
+                if let Err(error) = app.calls.switch_microphone().await {
+                    say!("error: {error}");
+                }
+                app.status();
+            }
             Next::Typed(Input::Key(key)) => {
                 if let Err(error) = app.menu_key(key).await {
                     app.menu = None;
@@ -216,7 +222,9 @@ async fn run() {
 
 impl App {
     async fn next(&mut self) -> Next {
-        let busy = screen::is_terminal() && (!self.typing.is_empty() || self.calls.active());
+        // Also once more after the last call, or its line would stay.
+        let busy = !self.typing.is_empty() || self.calls.active() || screen::has_status();
+        let busy = busy && screen::is_terminal();
         let Some(SignedIn { events, .. }) = &mut self.signed_in else {
             return Next::Typed(self.lines.next().await);
         };
@@ -339,7 +347,15 @@ impl App {
                     client.settings_changed().await?;
                 }
             }
-            "call" | "acceptcall" | "declinecall" | "hangup" => self.call_command(command, &words).await?,
+            "mute" | "unmute" if rest.is_empty() => {
+                self.calls.command(&[command]).await?;
+                self.status();
+            }
+            "call" | "acceptcall" | "declinecall" | "hangup" => {
+                let done = self.call_command(command, &words).await;
+                self.status();
+                done?;
+            }
             "file" | "image" => {
                 let client = self.client()?.clone();
                 self.files.command(&client, command, &words).await?;
@@ -603,7 +619,7 @@ impl App {
             match self.lines.next().await {
                 Input::Line(line) => return Ok(line),
                 Input::End => return Err(Error::Invalid("cancelled")),
-                Input::Typing | Input::Key(_) => {}
+                Input::Typing | Input::Key(_) | Input::Microphone => {}
             }
         }
     }

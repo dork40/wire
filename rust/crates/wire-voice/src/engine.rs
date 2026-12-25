@@ -254,6 +254,11 @@ impl Engine {
     }
 
     /// Only send while `talk` is on.
+    /// Push-to-talk is on.
+    pub fn waits_for_key(&self) -> bool {
+        self.0.push_to_talk.load(Ordering::Relaxed)
+    }
+
     pub fn push_to_talk(&self, on: bool) {
         self.0.push_to_talk.store(on, Ordering::Relaxed);
     }

@@ -2,7 +2,7 @@
 use crossterm::event::KeyCode;
 use serde_json::{Map, Value};
 use unicode_width::UnicodeWidthStr;
-use wire_core::settings::{BITRATES, PROFILES, SIZES, SPEEDS, Settings, profile};
+use wire_core::settings::{BITRATES, PROFILES, SIZES, SPEEDS, Settings, microphone, profile};
 use wire_core::store::{DataDir, Local};
 use wire_core::{Result, printable};
 use wire_voice::device::{self, Info};
@@ -226,7 +226,7 @@ impl Menu {
             Row::Notifications => on(settings.on("notifications")),
             Row::DoNotDisturb => on(settings.on("do_not_disturb")),
             Row::GroupInvites => on(settings.on("allow_group_invites")),
-            Row::VoiceMode => if settings.text("voice_mode") == "open" { "Always on" } else { "Push-to-talk" }.into(),
+            Row::VoiceMode => if settings.push_to_talk() { "Push-to-talk" } else { "Always on" }.into(),
             Row::Echo => on(settings.on("voice_echo")),
             Row::Noise => ["Off", "Light", "Normal", "Strong"][settings.number("voice_noise")].into(),
             Row::Gain => on(settings.on("voice_gain")),
@@ -306,7 +306,9 @@ impl Menu {
             Row::DoNotDisturb => set("do_not_disturb", switch("do_not_disturb")),
             Row::GroupInvites => set("allow_group_invites", switch("allow_group_invites")),
             Row::VoiceMode => {
-                set("voice_mode", if settings.text("voice_mode") == "open" { "ptt" } else { "open" }.into());
+                for (name, value) in microphone(settings.push_to_talk()) {
+                    set(name, value);
+                }
             }
             Row::Echo => set("voice_echo", switch("voice_echo")),
             Row::Noise => set("voice_noise", next("voice_noise", 4)),

@@ -20,6 +20,7 @@ Test files are in `crates/wire-cli/tests/`. This table is about Linux; other sys
 | /preview <video> | written | needs a window, not run |
 | /call, /acceptcall, /declinecall, /hangup, group calls | done | voice.rs; a real call laptop to Windows PC with real microphones on 2026-12-22, judged by numbers, by nobody's ears |
 | /voice mute, deafen, volume, mode, talk, devices, input, output, echo, noise, gain, stats | done | voice.rs; input, output, mute, talk and noise with real devices on 2026-12-22 |
+| microphone on from the start of a call, /mute, /unmute, Ctrl+T (push-to-talk was the default in Python) | done | voice.rs, virtual devices |
 | push-to-talk key | different | a terminal cannot watch keys on Wayland: bind `wire talk on` and `off` in the desktop |
 | /share with its options, stats, pause, resume, stop, leave | done | share.rs, made-up pictures |
 | watching a share in VP8 (phones without H.264) | done | wire-media tests/vp8.rs, also with Python's libvpx; not yet with the app |

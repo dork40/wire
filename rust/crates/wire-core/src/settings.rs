@@ -19,9 +19,19 @@ const DEVICE_LOCAL: [&str; 7] = [
 ];
 const UPDATED: &str = "_sync_updated";
 
+/// Push-to-talk was chosen, in Wire 2.
+const PTT_CHOSEN: &str = "voice_ptt_chosen";
+/// The first one of Wire 1.x.
+const PTT_KEY: &str = "f12";
+
 /// What is in the file, with defaults for what is missing and limits for what makes no sense.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings(Map<String, Value>);
+
+/// What a choice of push-to-talk or of an open microphone is in the file. Wire 1.x understands the first entry.
+pub fn microphone(open: bool) -> [(&'static str, Value); 2] {
+    [("voice_mode", if open { "open" } else { "ptt" }.into()), (PTT_CHOSEN, (!open).into())]
+}
 
 impl Settings {
     pub fn new(saved: &Map<String, Value>) -> Settings {
@@ -45,6 +55,7 @@ impl Settings {
             ("voice_gain", true),
             ("stream_hardware", true),
             ("stream_system_audio", false),
+            (PTT_CHOSEN, false),
         ] {
             set(name, switch(name, default).into());
         }
@@ -64,7 +75,7 @@ impl Settings {
             ("voice_input_name", json!("")),
             ("voice_output_name", json!("")),
             ("stream_codec", json!("auto")),
-            ("voice_ptt_key", json!("f12")),
+            ("voice_ptt_key", json!(PTT_KEY)),
             ("voice_volumes", json!({})),
             (UPDATED, json!(0)),
         ] {
@@ -83,6 +94,12 @@ impl Settings {
 
     pub fn text(&self, name: &str) -> &str {
         self.0[name].as_str().unwrap_or_default()
+    }
+
+    /// Whether the microphone waits for a key in calls, which it does only for those who chose that. "ptt" alone says little:
+    /// Wire 1.x wrote it for everybody. A key other than its own first one was a choice too.
+    pub fn push_to_talk(&self) -> bool {
+        self.text("voice_mode") == "ptt" && (self.on(PTT_CHOSEN) || self.text("voice_ptt_key") != PTT_KEY)
     }
 
     /// When they were changed last, in nanoseconds. 0: never.
@@ -113,6 +130,11 @@ impl Settings {
         let updated = snapshot["updated"].as_u64().filter(|updated| *updated > self.updated())?;
         let mut settings = snapshot["settings"].as_object()?.clone();
         settings.insert(UPDATED.into(), updated.into());
+        // Wire 1.x does not pass the choice on, but it is one if it was one here, or if somebody left "open" for it.
+        let ours = self.push_to_talk() || self.text("voice_mode") == "open";
+        if settings.get(PTT_CHOSEN).is_none() && settings.get("voice_mode").is_some_and(|mode| mode == "ptt") && ours {
+            settings.insert(PTT_CHOSEN.into(), true.into());
+        }
         for name in DEVICE_LOCAL {
             settings.insert(name.into(), self.0[name].clone());
         }
@@ -172,5 +194,34 @@ mod tests {
         {
             assert_eq!(here.newer(&nonsense), None);
         }
+    }
+
+    #[test]
+    fn the_microphone_is_open_unless_push_to_talk_was_chosen() {
+        let chosen = |open| json!(microphone(open).into_iter().collect::<std::collections::BTreeMap<_, _>>());
+        assert!(!settings(json!({})).push_to_talk(), "somebody new");
+        assert!(
+            !settings(json!({"voice_mode": "ptt", "voice_ptt_key": "f12"})).push_to_talk(),
+            "as 1.x writes it for all"
+        );
+        assert!(settings(json!({"voice_mode": "ptt", "voice_ptt_key": "f9"})).push_to_talk(), "a key of their own");
+        assert!(!settings(json!({"voice_mode": "open", "voice_ptt_key": "f9"})).push_to_talk());
+        assert!(settings(chosen(false)).push_to_talk() && !settings(chosen(true)).push_to_talk());
+    }
+
+    #[test]
+    fn a_choice_of_push_to_talk_survives_a_computer_with_wire_1() {
+        // It knows nothing of the entry that marks the choice.
+        let from_old = |mode: &str| json!({"updated": 7, "settings": {"voice_mode": mode, "voice_ptt_key": "f12"}});
+        let after =
+            |here: Value, mode: &str| Settings::new(&settings(here).newer(&from_old(mode)).unwrap()).push_to_talk();
+        assert!(after(json!({"voice_mode": "ptt", "voice_ptt_chosen": true}), "ptt"));
+        assert!(after(json!({"voice_mode": "open"}), "ptt"), "changed there");
+        assert!(!after(json!({"voice_mode": "ptt", "voice_ptt_chosen": true}), "open"));
+        assert!(!after(json!({}), "ptt"), "only the old default");
+        let mut new = from_old("ptt");
+        new["settings"]["voice_ptt_chosen"] = false.into();
+        let taken = settings(json!({"voice_mode": "open"})).newer(&new).unwrap();
+        assert!(!Settings::new(&taken).push_to_talk(), "Wire 2 says it itself");
     }
 }

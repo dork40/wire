@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wire_core::Error;
 use wire_p2p::link::{self, Link};
@@ -59,13 +59,19 @@ async fn sound_gets_a_channel_of_its_own_next_to_a_large_transfer() {
     tokio::time::timeout(LIMIT, ready).await.expect("the channel did not open");
     let sender = a.sender.clone();
     let transfer = tokio::spawn(async move {
-        for _ in 0..200 {
-            sender.send(vec![7; 100_000]).await.unwrap();
-        }
+        // Always more than the line takes, so the transfer never ends before the talking does.
+        while sender.send(vec![7; 100_000]).await.is_ok() {}
     });
     let mut bytes = 0;
-    let mut heard = 0;
+    let mut sent = Vec::new();
+    // How long each sound was under way, in both directions.
+    let mut delays = Vec::new();
+    let mut heard = |sent: &[Instant], sound: Vec<u8>| {
+        assert_eq!(sound, [sound[0]; 200], "complete");
+        delays.push(sent[usize::from(sound[0])].elapsed());
+    };
     for n in 0..100_u8 {
+        sent.push(Instant::now());
         a.voice.sender.send(vec![n; 200]).await.unwrap();
         b.voice.sender.send(vec![n; 200]).await.unwrap();
         let end = tokio::time::sleep(Duration::from_millis(20));
@@ -73,14 +79,30 @@ async fn sound_gets_a_channel_of_its_own_next_to_a_large_transfer() {
         loop {
             tokio::select! {
                 () = &mut end => break,
-                Some(sound) = b.voice.receiver.recv() => heard += usize::from(sound.len() == 200),
-                Some(_) = a.voice.receiver.recv() => heard += 1,
+                Some(sound) = b.voice.receiver.recv() => heard(&sent, sound),
+                Some(sound) = a.voice.receiver.recv() => heard(&sent, sound),
                 Some(data) = b.receiver.recv() => bytes += data.len(),
             }
         }
     }
-    println!("{heard} of 200 sounds next to {bytes} bytes");
-    assert!(heard > 180 && bytes > 5_000_000, "{heard} sounds, {bytes} bytes");
+    // The last ones may still be on their way.
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            tokio::select! {
+                Some(sound) = b.voice.receiver.recv() => heard(&sent, sound),
+                Some(sound) = a.voice.receiver.recv() => heard(&sent, sound),
+                Some(_) = b.receiver.recv() => {}
+            }
+        }
+    })
+    .await;
+    delays.sort();
+    let (count, usual) = (delays.len(), delays.get(delays.len() / 2).copied().unwrap_or(LIMIT));
+    let result =
+        format!("{count} of 200 sounds next to {bytes} bytes, {usual:?} under way, at most {:?}", delays.last());
+    println!("{result}");
+    // Sound is not repeated, so a busy computer may lose some of it. Behind the transfer it would be late, all of it.
+    assert!(count > 140 && usual < Duration::from_millis(100) && bytes > 5_000_000, "{result}");
     transfer.abort();
 }
 

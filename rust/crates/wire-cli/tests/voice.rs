@@ -3,6 +3,8 @@
 //! Needs WIRE_TEST_PYTHON, PipeWire with WirePlumber, and pactl.
 #![cfg(target_os = "linux")]
 mod common;
+#[path = "common/terminal.rs"]
+mod emulator;
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -12,6 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use common::*;
+use emulator::Terminal;
 
 const RATE: usize = 48_000;
 
@@ -120,7 +123,15 @@ fn devices(home: &Path, name: &str) {
     std::fs::create_dir_all(&folder).unwrap();
     let ours = format!(r#"{{"microphone": "{name}mic.monitor", "speaker": "{name}out"}}"#);
     std::fs::write(folder.join("wire-rs.json"), ours).unwrap();
-    std::fs::write(folder.join("settings.json"), r#"{"voice_mode": "open", "notifications": false}"#).unwrap();
+    // As Wire 1.x leaves it for everybody who never chose anything. That has to mean an open microphone.
+    let old = r#"{"voice_mode": "ptt", "voice_ptt_key": "f12", "notifications": false}"#;
+    std::fs::write(folder.join("settings.json"), old).unwrap();
+}
+
+/// Python stays with push-to-talk unless told otherwise.
+fn python_devices(home: &Path, name: &str) {
+    devices(home, name);
+    std::fs::write(home.join("data/wire/settings.json"), r#"{"voice_mode": "open", "notifications": false}"#).unwrap();
 }
 
 fn microphones_in_use() -> usize {
@@ -182,11 +193,12 @@ fn two_people_hear_each_other_and_every_way_out_releases_the_microphone() {
     a.wait("bvoice2: opus speaking");
     println!("{}", a.rest_of_line());
 
-    a.send("/voice mute");
-    a.wait("voice: muted");
+    a.send("/mute");
+    a.wait("voice: muted, nobody hears you");
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(heard("bout", &[230.0]), [0.0], "muted");
-    a.send("/voice unmute");
+    a.send("/unmute");
+    a.wait("voice: microphone on");
     a.send("/voice volume bvoice2 0");
     a.wait("voice volume for bvoice2: 0%");
     std::thread::sleep(Duration::from_millis(500));
@@ -221,6 +233,8 @@ fn two_people_hear_each_other_and_every_way_out_releases_the_microphone() {
     a.wait("voice call with bvoice2 ended");
     b.wait("voice call with avoice1 ended");
     assert_eq!(microphones_in_use(), 0, "after /hangup");
+    a.send("/voice mode open");
+    b.send("/voice mode open");
     call(&mut b, &mut a);
     b.send("/exit");
     a.wait("bvoice2 disconnected");
@@ -230,6 +244,143 @@ fn two_people_hear_each_other_and_every_way_out_releases_the_microphone() {
     b.quit();
     a.wait("voice call with bvoice2 ended");
     assert_eq!(microphones_in_use(), 0, "after /quit");
+}
+
+/// Nobody chose anything here: one is new, the other comes from Wire 1.x. Then the key, and what the line above the prompt says.
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON and PipeWire"]
+fn the_microphone_is_on_from_the_start_and_one_key_mutes_it() {
+    if !in_lab("the_microphone_is_on_from_the_start_and_one_key_mutes_it") {
+        return;
+    }
+    let server = Server::start();
+    let homes = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    devices(homes[0].path(), "a");
+    devices(homes[1].path(), "b");
+    std::fs::remove_file(homes[0].path().join("data/wire/settings.json")).unwrap();
+    let mut a = Terminal::start(homes[0].path(), &server);
+    let mut b = Client::start(Program::Rust, "bvoice2", homes[1].path(), &server);
+    a.sign_up("avoice1");
+    b.sign_up();
+    b.send("/open avoice1");
+    a.shows("bvoice2 wants to open");
+    a.press("/accept bvoice2\r");
+    b.wait("room open");
+    a.press("/call\r");
+    b.wait("wants a voice call");
+    assert_eq!(microphones_in_use(), 0, "nobody has answered yet");
+    b.send("/acceptcall avoice1");
+    b.wait("microphone: on, /mute or Ctrl+T to mute");
+    a.shows("call: microphone on (Ctrl+T mutes)");
+    let (_one, _two) = (Speech::into("amic", 230.0), Speech::into("bmic", 330.0));
+    std::thread::sleep(Duration::from_secs(1));
+    let (at_b, at_a) = (heard("bout", &[230.0])[0], heard("aout", &[330.0])[0]);
+    assert!(at_b > 0.4 && at_a > 0.4, "{at_b} {at_a}");
+
+    a.press("half a line");
+    a.press("\x14");
+    a.shows("call: MUTED (Ctrl+T)");
+    a.shows("half a line");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(heard("bout", &[230.0]), [0.0], "muted");
+    a.press("\x14");
+    a.shows("call: microphone on");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(heard("bout", &[230.0])[0] > 0.4);
+
+    // Muted when the call ends; the next one begins like any other.
+    a.press("\x15/mute\r");
+    a.shows("call: MUTED");
+    a.press("/hangup\r");
+    b.wait("voice call with avoice1 ended");
+    assert_eq!(microphones_in_use(), 0);
+    a.sees("no line about a call", |screen| !screen.contains(" call: "));
+    a.press("\x14");
+    a.shows("no active voice call");
+    // Also when the other side ends it.
+    a.press("/call\r");
+    b.wait("wants a voice call");
+    b.send("/acceptcall avoice1");
+    a.shows("call: microphone on");
+    b.send("/hangup");
+    a.sees("no line about a call", |screen| !screen.contains(" call: "));
+    // Who mutes before a call is muted when it begins.
+    b.send("/mute");
+    b.wait("(from your next call on)");
+    a.press("/call\r");
+    b.wait("wants a voice call");
+    b.send("/acceptcall avoice1");
+    b.wait("microphone: MUTED, /unmute to talk");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(heard("aout", &[330.0]), [0.0]);
+}
+
+/// The room is open and the other program says whatever it likes. Only an own /call or /acceptcall may switch the microphone on.
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON and PipeWire"]
+fn nobody_else_can_switch_the_microphone_on() {
+    use wire_core::identity::Account;
+    use wire_core::store::DataDir;
+    use wire_core::voice::VoiceSignal;
+    use wire_p2p::client::{self, ClientEvent};
+
+    if !in_lab("nobody_else_can_switch_the_microphone_on") {
+        return;
+    }
+    let server = Server::start();
+    let homes = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    devices(homes[1].path(), "b");
+    let mut b = Client::start(Program::Rust, "bvoice2", homes[1].path(), &server);
+    b.sign_up();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mallory = runtime.block_on(async {
+        let (account, me) = Account::create("mallory", PASSWORD).unwrap();
+        let data = DataDir::new(homes[0].path());
+        let (mallory, mut events) = client::Client::start(data, HOST, server.port(), &account, me).await.unwrap();
+        mallory.open("bvoice2").await.unwrap();
+        b.wait("mallory wants to open");
+        b.send("/accept mallory");
+        while !matches!(events.recv().await.unwrap(), ClientEvent::RoomOpen { .. }) {}
+        tokio::spawn(async move { while events.recv().await.is_some() {} });
+        mallory
+    });
+    b.wait("room open");
+    let say = |signals: Vec<VoiceSignal>| {
+        runtime.block_on(async {
+            for signal in signals {
+                mallory.voice_signal("bvoice2", signal).await.unwrap();
+            }
+        });
+        std::thread::sleep(Duration::from_millis(700));
+        microphones_in_use()
+    };
+    let everything = || {
+        vec![
+            VoiceSignal::Accept { opus: true },
+            VoiceSignal::Roster(vec!["mallory".into(), "bvoice2".into()]),
+            VoiceSignal::Offer { opus: true, mesh: true },
+            VoiceSignal::Accept { opus: true },
+        ]
+    };
+    assert_eq!(say(everything()), 0);
+    b.wait("mallory wants a voice call");
+    b.send("/declinecall mallory");
+    b.wait("voice call declined");
+    assert_eq!(say(vec![VoiceSignal::Accept { opus: true }]), 0, "after a refusal");
+    // An own call that was given up again.
+    b.send("/call");
+    b.wait("calling mallory");
+    b.send("/hangup");
+    b.wait("no longer calling mallory");
+    assert_eq!(say(everything()), 0, "after giving up");
+    // And the same words do work when they are the answer to an own call.
+    b.send("/hangup");
+    b.send("/declinecall mallory");
+    b.send("/call");
+    b.wait("calling mallory");
+    assert_eq!(say(vec![VoiceSignal::Accept { opus: true }]), 1);
+    assert_eq!(say(vec![VoiceSignal::End]), 0, "off again at the end");
+    assert_eq!(say(everything()), 0, "after a call");
 }
 
 /// To the default speaker, which is not the one of the call here, and with the microphone off.
@@ -280,7 +431,7 @@ fn python_and_rust_hear_each_other() {
     let server = Server::start();
     let homes = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     devices(homes[0].path(), "a");
-    devices(homes[1].path(), "b");
+    python_devices(homes[1].path(), "b");
     // Python uses the system's devices.
     pactl(&["set-default-sink", "bout"]);
     pactl(&["set-default-source", "bmic.monitor"]);
