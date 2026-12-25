@@ -86,7 +86,13 @@ fn main() {
     match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => {}
         ["--version" | "-V"] => return println!("wire {}", env!("CARGO_PKG_VERSION")),
-        ["--help" | "-h", ref topic @ ..] => return println!("{}", help::render(&topic.join(" "))),
+        ["--help" | "-h", ref topic @ ..] => {
+            use std::io::IsTerminal;
+            let terminal = std::io::stdout().is_terminal();
+            let width =
+                crossterm::terminal::size().ok().filter(|_| terminal).map_or(usize::MAX, |(width, _)| width.into());
+            return println!("{}", help::show(&topic.join(" "), width, screen::Style(terminal)));
+        }
         ["talk", word] => {
             if let Err(error) = voice::talk(word) {
                 eprintln!("{error}");
@@ -283,7 +289,7 @@ impl App {
         let words: Vec<&str> = rest.split_whitespace().collect();
         match command {
             "quit" => return Ok(false),
-            "help" => say!("{}", help::render(rest)),
+            "help" => say!("{}", help::show(rest, screen::size().0, screen::Style(screen::is_terminal()))),
             "signup" => self.sign_up(rest).await?,
             "login" => self.log_in(rest).await?,
             "logout" => {

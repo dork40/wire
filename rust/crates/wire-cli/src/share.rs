@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
+use unicode_width::UnicodeWidthStr;
 use wire_core::settings::Settings;
 use wire_core::share::{ShareKind, ShareOffer, ShareSignal};
 use wire_core::store::{DataDir, Local};
@@ -21,6 +22,8 @@ use wire_media::video::fit;
 use wire_p2p::client::Client;
 use wire_voice::system::{self, Listening, Playing};
 
+use crate::screen;
+
 const USAGE: &str = "use: /share [--window <n|title>] [--monitor <n|name>] [--quality auto|manual] \
 [--res 720p|1080p|1440p|WxH] [--fps 15|24|30|60] [--audio|--no-audio] | /share windows | /share accept|decline <code> | \
 /share pause|resume|stop|leave|stats|status | /share outline on|off";
@@ -35,6 +38,8 @@ const CAMERA_OFFER_LASTS: Duration = Duration::from_secs(90);
 /// The first characters of an id that people type.
 const CODE: usize = 6;
 const MOST_OFFERS: usize = 16;
+/// Columns of a window's title in the list, at least and at most.
+const MOST_TITLE: (usize, usize) = (16, 60);
 /// Titles of our own viewers, which are not offered for sharing.
 const VIEWER_TITLE: &str = "Wire screen share - ";
 const CAMERA_TITLE: &str = "Wire camera - ";
@@ -576,7 +581,11 @@ impl Shares {
         for ours in &self.ours {
             let doing = if ours.kind == ShareKind::Camera { "camera for" } else { "sharing with" };
             match &ours.running {
-                Some(running) => say!("{doing} {}: {}", ours.peer, describe(&running.report(), "sent")),
+                Some(running) => {
+                    let paused = ours.kind != ShareKind::Camera && ours.paused.load(Ordering::Relaxed);
+                    let paused = if paused { " (paused)" } else { "" };
+                    say!("{doing} {}{paused}: {}", ours.peer, describe(&running.report(), "sent"));
+                }
                 None => say!("{doing} {}: waiting for them to accept", ours.peer),
             }
         }
@@ -800,13 +809,26 @@ fn list(targets: &Targets) {
         return;
     }
     say!("windows you can share:");
-    for (number, window) in windows.iter().enumerate() {
-        say!("  {}. {}  ({})", number + 1, printable(&window.title), printable(&window.app));
-    }
+    let windows: Vec<_> = windows.iter().map(|window| (printable(&window.title), printable(&window.app))).collect();
+    rows(&windows, screen::size().0).iter().for_each(|row| say!("{row}"));
     say!("share one with /share --window <number or part of the title>");
     if targets.monitors.len() > 1 {
-        say!("displays, for --monitor: {}", targets.monitors.join(", "));
+        let names: Vec<String> = (1..).zip(&targets.monitors).map(|(n, name)| format!("{n}. {name}")).collect();
+        say!("displays, for --monitor: {}", names.join(", "));
     }
+}
+
+/// One line for each window, numbered, with the programs below each other.
+fn rows(windows: &[(String, String)], width: usize) -> Vec<String> {
+    let digits = windows.len().to_string().len();
+    let widest = |of: fn(&(String, String)) -> &String| windows.iter().map(|w| of(w).width()).max().unwrap_or(0);
+    // "  1. " before the title, "  (" and ")" around the program.
+    let room = width.saturating_sub(digits + 8 + widest(|window| &window.1)).clamp(MOST_TITLE.0, MOST_TITLE.1);
+    let titles = widest(|window| &window.0).min(room);
+    let row = |(number, (title, app)): (usize, &(String, String))| {
+        format!("  {number:digits$}. {}  ({app})", screen::pad(&screen::cut(title, room), titles))
+    };
+    (1..).zip(windows).map(row).collect()
 }
 
 fn describe(report: &Report, done: &str) -> String {
@@ -929,5 +951,17 @@ mod tests {
         for bad in ["--fps 61", "--fps", "--res 5p", "--quality best", "--monitor 3", "--monitor 0", "--what 1"] {
             assert!(parsed(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn windows_are_listed_in_columns() {
+        let window = |title: &str, app: &str| (title.to_owned(), app.to_owned());
+        let mut windows = vec![window("Notes", "editor"), window("Garden plan, a long title", "web")];
+        assert_eq!(rows(&windows, 80)[0], "  1. Notes                      (editor)");
+        assert_eq!(rows(&windows, 80)[1], "  2. Garden plan, a long title  (web)");
+        assert_eq!(rows(&windows, 34)[1], "  2. Garden plan, a lon…  (web)");
+        windows.resize(10, window("x", "y"));
+        let rows = rows(&windows, usize::MAX);
+        assert!(rows[0].starts_with("   1. Notes ") && rows[9].starts_with("  10. x "), "{rows:#?}");
     }
 }
