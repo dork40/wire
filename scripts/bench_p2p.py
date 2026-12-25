@@ -75,9 +75,9 @@ def peers(count=8):
     connected = rss_mb()
     for app in apps:
         H.alice.requests.clear()
-        app.server_send({"type": "open", "to": "alice"})
+        app.ask_room("alice", {"type": "open", "to": "alice"})
         test_p2p.wait_until(lambda: app.name in H.alice.requests, message="request")
-        H.alice.server_send({"type": "accept", "from": app.name})
+        H.alice.ask_room(app.name, {"type": "accept", "from": app.name})
         test_p2p.wait_until(lambda: app.name in H.alice.peers and "alice" in app.peers, message="room")
     time.sleep(2)
     rooms = rss_mb()

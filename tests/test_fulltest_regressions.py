@@ -194,7 +194,7 @@ class VoiceMeshTests(unittest.TestCase):
         alice = SimpleNamespace(name="alice")
         app.calls = {"alice": object()}
         app.peers, app.links = {"carol": carol}, {}
-        app.voice_mesh_allowed, app.voice_mesh_hinted = set(), set()
+        app.voice_mesh_allowed, app.voice_mesh_hinted, app.calls_asked = set(), set(), {}
         app.join_voice_mesh(alice, ["alice", "bob", "carol"])
         self.assertEqual(sent, [{"kind": "offer", "codecs": ["opus"], "mesh": True}])
         self.assertIn("carol", app.voice_mesh_allowed)
@@ -208,6 +208,96 @@ class VoiceMeshTests(unittest.TestCase):
         with mock.patch.object(wire, "say") as said:
             app.join_voice_mesh(SimpleNamespace(name="alice"), ["alice", "bob", "carol"])
         self.assertIn("/open bob", said.call_args[0][0])
+
+
+class PhoneRunRegressionTests(unittest.TestCase):
+    """Found by the phone + mobile-data run."""
+
+    def _app(self):
+        app = wire.Wire.__new__(wire.Wire)
+        app.name, app.peers, app.received_ids = "ann", {}, {}
+        app.webrtc_shares, app.viewing_shares, app.share_peers = {}, set(), {}
+        app.share_viewers, app.share_viewer_stops = {}, {}
+        return app
+
+    def test_can_share_while_watching_their_share(self):
+        app = self._app()
+        app.webrtc_shares = {"a" * 32: object()}
+        app.viewing_shares = {"a" * 32}
+        started = []
+        with mock.patch.object(wire, "wayland_capture_available", lambda: True):
+            try:
+                app.start_share(SimpleNamespace(name="bob"), {"res": (1280, 720), "fps": 30})
+            except ValueError as exc:
+                self.assertNotIn("already sharing", str(exc))
+            except Exception:
+                started.append(True)  # got past the guard into the real share setup
+        app.viewing_shares = set()
+        with mock.patch.object(wire, "wayland_capture_available", lambda: True):
+            with self.assertRaisesRegex(ValueError, "already sharing"):
+                app.start_share(SimpleNamespace(name="bob"), {"res": (1280, 720), "fps": 30})
+
+    def _both_ways(self):
+        app = self._app()
+        sent = []
+        app.peers = {"bob": SimpleNamespace(name="Bob", send_control=sent.append)}
+        mine, theirs = mock.Mock(), mock.Mock()
+        app.webrtc_shares = {"a" * 32: mine, "b" * 32: theirs}
+        app.viewing_shares = {"b" * 32}
+        app.share_peers = {"a" * 32: "Bob", "b" * 32: "Bob"}
+        return app, sent, mine, theirs
+
+    def test_stop_ends_only_your_own_share(self):
+        app, sent, mine, theirs = self._both_ways()
+        with mock.patch.object(wire, "say") as said:
+            app.stop_screen_share()
+            self.assertEqual(sent, [{"kind": "webrtc_stop", "id": "a" * 32}])
+            mine.close.assert_called_once_with()
+            theirs.close.assert_not_called()
+            self.assertEqual(list(app.webrtc_shares), ["b" * 32])
+            self.assertIn("still watching", said.call_args[0][0])
+            app.stop_screen_share()  # only watching now: closes the viewer
+        theirs.close.assert_called_once_with()
+        self.assertEqual(sent[-1], {"kind": "webrtc_stop", "id": "b" * 32})
+        self.assertEqual(app.webrtc_shares, {})
+
+    def test_a_share_whose_viewer_vanished_does_not_block_the_next_one(self):
+        app, _, mine, theirs = self._both_ways()
+        app.start_worker = lambda target, *args: target(*args)
+        with mock.patch.object(wire, "say"):
+            app.own_share_state("a" * 32, "connected")
+            self.assertIn("a" * 32, app.webrtc_shares)
+            app.own_share_state("a" * 32, "closed")
+            self.assertEqual(list(app.webrtc_shares), ["b" * 32])
+            app.own_share_state("a" * 32, "closed")  # closing it says so once more
+        mine.close.assert_called_once_with()
+        theirs.close.assert_not_called()
+
+    def test_an_unanswered_offer_goes_with_the_room(self):
+        app, _, mine, theirs = self._both_ways()
+        mine.stats.state = "connected"
+        with mock.patch.object(wire, "say"):
+            app.drop_unanswered_shares(app.peers["bob"])
+            mine.close.assert_not_called()
+            mine.stats.state = "new"
+            app.drop_unanswered_shares(app.peers["bob"])
+        mine.close.assert_called_once_with()
+        theirs.close.assert_not_called()
+
+    def test_a_resent_message_is_shown_once_but_answered_again(self):
+        app = self._app()
+        app.record_history, app.notifications_allowed = mock.Mock(), lambda: False
+        app.read_history = lambda name: [{"id": "1" * 32, "from": "Bob"}]
+        app.render_record = lambda record: record["text"]
+        answers = []
+        peer = SimpleNamespace(name="Bob", send_control=answers.append,
+                               aead=SimpleNamespace(decrypt=lambda nonce, data, aad: data))
+        with mock.patch.object(wire, "say") as said, mock.patch.object(wire, "redraw_prompt"):
+            for message_id in ("1" * 32, "2" * 32, "2" * 32):  # the first came before a restart
+                app.handle_authenticated_message(peer, {"type": "msg", "id": message_id, "nonce": wire.b64(b"n"), "data": wire.b64(b"hi")})
+        self.assertEqual(said.call_count, 1)
+        self.assertEqual(app.record_history.call_count, 1)
+        self.assertEqual([a["id"][0] for a in answers], ["1", "2", "2"])
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ import shutil
 import sys
 import threading
 import time
+import types
 import uuid
 import zipfile
 from collections import deque
@@ -91,6 +92,10 @@ try:
     import msvcrt
 except ImportError:
     msvcrt = None
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 _AUDIO_MODULES: Optional[tuple] = None
 
@@ -101,9 +106,12 @@ def _audio_modules() -> tuple:
     if _AUDIO_MODULES is None:
         try:
             import sounddevice as sd
-            from pynput import keyboard
         except Exception:
-            sd = keyboard = None
+            sd = None
+        try:
+            from pynput import keyboard
+        except Exception:  # needs an X server on Linux; only push-to-talk depends on it
+            keyboard = None
         _AUDIO_MODULES = (sd, keyboard)
     return _AUDIO_MODULES
 
@@ -118,7 +126,10 @@ def _keyboard():
 APP = "wire"
 PORT = 46565
 DEFAULT_DIRECTORY_HOST = "wirecmd.ddns.net"
+CALL_WAIT = 90  # seconds a caller waits for an answer, as in wire-rs
+CALL_ANSWER = 85  # a little less, so an answer in the last moment is not on its way too long
 DEFAULT_DIRECTORY_PORT = 47666
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 RELEASE_MANIFEST_URL = "https://api.github.com/repos/dork40/wire/contents/release-manifest.json?ref=main"
 RELEASE_SIGNING_PUBLIC_KEY = "BRO0YhoJwdmaB3ezYutx7VVbaSI205xR2x0pjS+H53M="
 # Account data must never live beside a versioned package/executable.  Updates,
@@ -199,6 +210,9 @@ FILE_CHUNK_BYTES = 64 * 1024
 # bound by the directory's relay budget: bigger chunks, each with its own hash.
 P2P_FILE_CHUNK_BYTES = 128 * 1024
 P2P_CONNECT_SECONDS = 45
+P2P_RING_SECONDS = 5  # how long to wait for a call before asking for it
+# What the directory answers to an /open or /accept that cannot work.
+ROOM_ERRORS = ("user is offline or does not exist", "cannot open a room with yourself", "requester is no longer online")
 GROUP_RETRY_SECONDS = 20
 DEVICE_LOCAL_SETTINGS = ("voice_input", "voice_output", "voice_input_name", "voice_output_name",
                          "stream_monitor", "stream_window", "stream_source")
@@ -323,6 +337,32 @@ def replace_private_bytes(target: Path, payload: bytes) -> None:
         temporary.unlink(missing_ok=True)
 
 
+class UnreadableFile(ValueError):
+    """A private file exists but cannot be read, decrypted or understood.
+
+    `copy` is where its bytes were saved aside, or None when even the raw
+    bytes could not be read or the copy could not be written."""
+    def __init__(self, message: str, path: Path, damaged: bool = False, copy: Optional[Path] = None) -> None:
+        super().__init__(message)
+        self.path, self.damaged, self.copy = path, damaged, copy
+
+
+def aside_path(path: Path, data: Optional[bytes]) -> Path:
+    """Name for the kept copy; the same bytes always get the same name."""
+    label = hashlib.sha256(data).hexdigest()[:16] if data is not None else uuid.uuid4().hex[:16]
+    return path.with_name(f"{path.name}.unreadable-{label}")
+
+
+def copy_unreadable(path: Path, data: bytes) -> Optional[Path]:
+    copy = aside_path(path, data)
+    try:
+        if not copy.exists() or copy.read_bytes() != data:
+            replace_private_bytes(copy, data)
+        return copy
+    except OSError:
+        return None
+
+
 def pin_directory_public(host: str, port: int, server_public: bytes) -> None:
     if len(server_public) != 32:
         raise ConnectionError("directory TLS identity is invalid")
@@ -338,9 +378,13 @@ def pin_directory_public(host: str, port: int, server_public: bytes) -> None:
     try:
         pins = json.loads(DIRECTORY_KEYS_FILE.read_text(encoding="utf-8"))
         if not isinstance(pins, dict):
-            pins = {}
-    except (OSError, json.JSONDecodeError):
+            raise ValueError("not a list of servers")
+    except FileNotFoundError:
         pins = {}
+    except (OSError, ValueError) as exc:
+        # Starting over here would trust whatever key the server shows now.
+        raise ConnectionError(f"cannot read the saved server identities in {DIRECTORY_KEYS_FILE}, so this server "
+                              "cannot be checked; put back a good copy, or move that file away to start over") from exc
     encoded = b64(server_public)
     if endpoint in pins and not hmac.compare_digest(str(pins[endpoint]), encoded):
         raise ConnectionError("SAFETY WARNING: directory identity changed; connection refused")
@@ -378,9 +422,10 @@ def open_directory_socket(host: str, port: int, timeout: float) -> tuple[ssl.SSL
 
 
 def load_users() -> dict:
-    if not USERS.exists():
+    try:
+        users = json.loads(USERS.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {}
-    users = json.loads(USERS.read_text(encoding="utf-8"))
     # Older releases stored the complete password-derived encryption key as a
     # password "check". Fernet authentication already verifies the password,
     # so delete that dangerous duplicate immediately, before login.
@@ -404,20 +449,146 @@ def save_users(users: dict) -> None:
     protect_private_path(USERS)
 
 
+def parse_settings(saved: object) -> dict:
+    """Fill in and limit saved settings; {} gives the defaults, nonsense raises ValueError."""
+    try:
+        noise = saved.get("voice_noise", 2 if saved.get("voice_effects", True) else 0)
+        settings = {"notifications": bool(saved.get("notifications", True)), "do_not_disturb": bool(saved.get("do_not_disturb", False)), "allow_group_invites": bool(saved.get("allow_group_invites", True)), "voice_input": saved.get("voice_input"), "voice_output": saved.get("voice_output"), "voice_input_name": str(saved.get("voice_input_name") or "")[:256], "voice_output_name": str(saved.get("voice_output_name") or "")[:256], "voice_mode": saved.get("voice_mode", "ptt"), "voice_effects": bool(saved.get("voice_effects", True)), "voice_echo": bool(saved.get("voice_echo", saved.get("voice_effects", True))), "voice_noise": max(0, min(3, int(noise))), "voice_gain": bool(saved.get("voice_gain", True)), "stream_source": saved.get("stream_source", "monitor") if saved.get("stream_source", "monitor") in ("monitor", "window") else "monitor", "stream_window": str(saved.get("stream_window", ""))[:256], "stream_monitor": max(1, int(saved.get("stream_monitor", 1))), "stream_resolution": max(0, min(len(STREAM_RESOLUTIONS) - 1, int(saved.get("stream_resolution", 2)))), "stream_fps": max(0, min(len(STREAM_FPS) - 1, int(saved.get("stream_fps", 2)))), "stream_bitrate": max(0, min(len(STREAM_BITRATES) - 1, int(saved.get("stream_bitrate", 3)))), "stream_profile": saved.get("stream_profile", "auto") if saved.get("stream_profile", "auto") in STREAM_PROFILES else "auto", "stream_codec": saved.get("stream_codec", "auto"), "stream_hardware": bool(saved.get("stream_hardware", True)), "stream_system_audio": bool(saved.get("stream_system_audio", False)), "stream_latency": saved.get("stream_latency", "low"), "voice_ptt_key": str(saved.get("voice_ptt_key", "f12"))[:16], "voice_volumes": {str(k)[:64]: max(0, min(200, int(v))) for k, v in dict(saved.get("voice_volumes") or {}).items()}, "_sync_updated": max(0, int(saved.get("_sync_updated", 0)))}
+    except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("unexpected contents") from exc
+    changed = saved.get("_sync_changed")
+    if not settings["_sync_updated"] and isinstance(changed, list):
+        changed = [key for key in settings if key in changed and not key.startswith("_")]
+        if changed:
+            settings["_sync_changed"] = changed
+    base = saved.get("_sync_base")
+    if settings["_sync_updated"] and isinstance(base, dict):
+        name, updated, changed = base.get("name"), base.get("updated"), base.get("changed")
+        if isinstance(name, str) and type(updated) is int and isinstance(changed, list):
+            settings["_sync_base"] = {"name": name, "updated": updated, "changed": [
+                key for key in settings if key in changed and not key.startswith("_")]}
+    return settings
+
+
+# Settings files this process could not open. What it has in memory started from
+# defaults, so the real file must be kept if it can be opened again later.
+UNOPENED_SETTINGS: set[Path] = set()
+SETTINGS_WARNED: set[tuple] = set()
+
+
+def warn_settings(mark: object, message: str) -> None:
+    """Say it once per file and damage, not on every change."""
+    if (SETTINGS_FILE, mark) not in SETTINGS_WARNED:
+        SETTINGS_WARNED.add((SETTINGS_FILE, mark))
+        say(f"\nWARNING: {message}")
+
+
+def keep_damaged_settings(data: bytes) -> Optional[Path]:
+    copy = copy_unreadable(SETTINGS_FILE, data)
+    kept = f"\nA copy was saved to {copy}" if copy else ""
+    warn_settings(aside_path(SETTINGS_FILE, data),
+                  f"Wire cannot read your settings: the file is damaged.\nFile: {SETTINGS_FILE}{kept}\n"
+                  "Your messages and contacts are not affected. Check your settings with /settings.")
+    return copy
+
+
 def load_settings() -> dict:
     try:
-        saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-        noise = saved.get("voice_noise", 2 if saved.get("voice_effects", True) else 0)
-        return {"notifications": bool(saved.get("notifications", True)), "do_not_disturb": bool(saved.get("do_not_disturb", False)), "allow_group_invites": bool(saved.get("allow_group_invites", True)), "voice_input": saved.get("voice_input"), "voice_output": saved.get("voice_output"), "voice_input_name": str(saved.get("voice_input_name") or "")[:256], "voice_output_name": str(saved.get("voice_output_name") or "")[:256], "voice_mode": saved.get("voice_mode", "ptt"), "voice_effects": bool(saved.get("voice_effects", True)), "voice_echo": bool(saved.get("voice_echo", saved.get("voice_effects", True))), "voice_noise": max(0, min(3, int(noise))), "voice_gain": bool(saved.get("voice_gain", True)), "stream_source": saved.get("stream_source", "monitor") if saved.get("stream_source", "monitor") in ("monitor", "window") else "monitor", "stream_window": str(saved.get("stream_window", ""))[:256], "stream_monitor": max(1, int(saved.get("stream_monitor", 1))), "stream_resolution": max(0, min(len(STREAM_RESOLUTIONS) - 1, int(saved.get("stream_resolution", 2)))), "stream_fps": max(0, min(len(STREAM_FPS) - 1, int(saved.get("stream_fps", 2)))), "stream_bitrate": max(0, min(len(STREAM_BITRATES) - 1, int(saved.get("stream_bitrate", 3)))), "stream_profile": saved.get("stream_profile", "auto") if saved.get("stream_profile", "auto") in STREAM_PROFILES else "auto", "stream_codec": saved.get("stream_codec", "auto"), "stream_hardware": bool(saved.get("stream_hardware", True)), "stream_system_audio": bool(saved.get("stream_system_audio", False)), "stream_latency": saved.get("stream_latency", "low"), "voice_ptt_key": str(saved.get("voice_ptt_key", "f12"))[:16], "voice_volumes": {str(k)[:64]: max(0, min(200, int(v))) for k, v in dict(saved.get("voice_volumes") or {}).items()}, "_sync_updated": max(0, int(saved.get("_sync_updated", 0)))}
-    except Exception:
-        return {"notifications": True, "do_not_disturb": False, "allow_group_invites": True, "voice_input": None, "voice_output": None, "voice_input_name": "", "voice_output_name": "", "voice_mode": "ptt", "voice_effects": True, "voice_echo": True, "voice_noise": 2, "voice_gain": True, "stream_source": "monitor", "stream_window": "", "stream_monitor": 1, "stream_resolution": 2, "stream_fps": 2, "stream_bitrate": 3, "stream_profile": "auto", "stream_codec": "auto", "stream_hardware": True, "stream_system_audio": False, "stream_latency": "low", "voice_ptt_key": "f12", "voice_volumes": {}, "_sync_updated": 0}
+        data = SETTINGS_FILE.read_bytes()
+    except FileNotFoundError:
+        return parse_settings({})
+    except OSError as exc:
+        UNOPENED_SETTINGS.add(SETTINGS_FILE)
+        warn_settings("closed", f"Wire cannot open your settings: {exc}.\nFile: {SETTINGS_FILE}\n"
+                                "The file was left alone. Default settings are used for now.")
+        return parse_settings({})
+    try:
+        settings = parse_settings(json.loads(data))
+    except (ValueError, RecursionError):
+        keep_damaged_settings(data)
+        return parse_settings({})
+    UNOPENED_SETTINGS.discard(SETTINGS_FILE)
+    return settings
 
 
-def save_settings(settings: dict) -> None:
-    # This marker is encrypted with the settings. It lets another device
-    # reject an older snapshot instead of rolling back newer local choices.
-    settings["_sync_updated"] = time.time_ns()
+def write_settings(settings: dict) -> bool:
+    """Save settings, but never over a file that could not be read and kept aside."""
+    try:
+        data = SETTINGS_FILE.read_bytes()
+    except FileNotFoundError:
+        data = None
+    except OSError as exc:
+        warn_settings("unsaved", f"settings are not being saved: {exc}.\nFile: {SETTINGS_FILE}")
+        return False
+    if data is not None:
+        try:
+            parse_settings(json.loads(data))
+            kept = SETTINGS_FILE not in UNOPENED_SETTINGS or copy_unreadable(SETTINGS_FILE, data)
+        except (ValueError, RecursionError):
+            kept = keep_damaged_settings(data)
+        if not kept:
+            warn_settings("unsaved", "settings are not being saved: no copy of the old file could be made.\n"
+                                     f"File: {SETTINGS_FILE}")
+            return False
     replace_private_bytes(SETTINGS_FILE, json.dumps(settings).encode("utf-8"))
+    UNOPENED_SETTINGS.discard(SETTINGS_FILE)
+    return True
+
+
+def next_sync_stamp(previous: int) -> int:
+    """The time now, but always newer than `previous`, whose clock may run ahead."""
+    return max(time.time_ns(), previous + 1)
+
+
+# Held while settings or their sync marks change, from the change until it is
+# saved: the directory reader may be merging the synced copy at the same time.
+# Never held while sending, so a slow connection cannot hold up a change.
+SETTINGS_LOCK = threading.RLock()
+# Held while settings are sent, so an older copy cannot arrive after a newer one.
+# Take it before SETTINGS_LOCK, never while holding that.
+SETTINGS_SEND_LOCK = threading.Lock()
+SYNC_SOON_SECONDS = 1.0
+
+
+def save_settings(settings: dict, *changed: str) -> bool:
+    """Save after the user changed the settings named in `changed`.
+
+    "_sync_updated" is encrypted with the settings. It lets another device
+    reject an older snapshot instead of rolling back newer local choices.
+    It stays 0 until these settings have met the account's synced copy: before
+    that most of them are only defaults, which must not look newer than that
+    copy. Meanwhile "_sync_changed" lists what the user really chose here.
+
+    After that "_sync_base" says which account's copy these settings last agreed
+    with, its date, and what was changed here since. It stays on this device."""
+    with SETTINGS_LOCK:
+        if not settings.get("_sync_updated"):
+            settings["_sync_changed"] = sorted({*settings.get("_sync_changed", ()), *changed})
+            return write_settings(settings)
+        base = settings.get("_sync_base") or sync_base("", 0)
+        marks = {"_sync_updated": next_sync_stamp(settings["_sync_updated"]),
+                 "_sync_base": {**base, "changed": sorted({*base["changed"], *changed})}}
+        if not write_settings({**settings, **marks}):
+            return False
+        settings.update(marks)
+        return True
+
+
+def sync_base(name: str, updated: int, changed: tuple = ()) -> dict:
+    return {"name": name, "updated": updated, "changed": list(changed)}
+
+
+def merge_changed_settings(local: dict, remote: dict, names: list) -> bool:
+    """Put the settings the user changed on this device into the synced copy.
+
+    Returns whether that changed anything other devices should get."""
+    changed = [key for key in names if key not in DEVICE_LOCAL_SETTINGS]
+    for key in changed:
+        if key == "voice_volumes" and isinstance(remote.get(key), dict):
+            remote[key] = {**remote[key], **local[key]}  # one volume per person
+        else:
+            remote[key] = local[key]
+    return bool(changed)
 
 
 def report_background_failure(area: str, exc: BaseException) -> None:
@@ -910,32 +1081,174 @@ def enable_terminal_color() -> None:
         pass
 
 
-def ensure_local_directory() -> None:
-    """Start the bundled directory only when one is not already listening."""
+def local_directory_listening() -> bool:
     probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     probe.settimeout(0.2)
     try:
-        probe.connect(("127.0.0.1", 47666))
-        return
+        probe.connect(("127.0.0.1", DEFAULT_DIRECTORY_PORT))
+        return True
     except OSError:
-        pass
+        return False
     finally:
         probe.close()
+
+
+class LocalDirectory:
+    """The bundled server that every wire on this machine shares.
+
+    The wire that started it holds a lock on a file for as long as it runs. The
+    others can tell from that lock that the server will stop with that wire, also
+    when it is killed, and then one of them starts it again. A server the user runs has no such lock and
+    is never replaced."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.server: Optional[subprocess.Popen] = None
+        self.held = None  # the open lock file while this wire is the one running the server
+        self.shared = False  # the server we use was started by a wire
+        self.stopped = False
+
+    def take(self) -> bool:
+        """Become the wire that runs the server; False while another one is."""
+        if self.held:
+            return True
+        try:
+            DATA.mkdir(parents=True, exist_ok=True)
+            handle = open(DATA / "local-server.lock", "a+b")
+        except OSError:
+            return False
+        try:
+            if fcntl is not None:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            elif msvcrt is not None:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except (BlockingIOError, PermissionError):  # Linux and Windows for "someone has it"
+            handle.close()
+            return False
+        except OSError:
+            pass  # no locks on this file system; run the server without telling the others
+        self.held = handle
+        return True
+
+    def release(self) -> None:
+        if self.held:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(self.held, fcntl.LOCK_UN)
+                elif msvcrt is not None:
+                    self.held.seek(0)
+                    msvcrt.locking(self.held.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass  # closing the file lets go of it as well
+            self.held.close()
+            self.held = None
+
+    def ensure(self, starting: bool = False) -> None:
+        """Start the server when wire starts, or when the wire that ran it has gone."""
+        with self.lock:
+            if self.stopped:
+                return
+            if self.server and self.server.poll() is not None:
+                self.server = None  # it crashed, or could not get the port
+                self.release()
+            if local_directory_listening():
+                if self.server is None:
+                    self.shared = not self.take()
+                    self.release()
+                return
+            if not (starting or self.shared):
+                return
+            if not self.take():
+                self.shared = True  # another wire is starting it, or on its way out
+                return
+            self.server = ensure_local_directory()
+            self.shared = self.server is not None
+            if not self.shared:
+                self.release()
+                return
+            if not starting:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and self.server.poll() is None and not local_directory_listening():
+                    time.sleep(0.1)
+
+    def stop(self) -> None:
+        with self.lock:
+            self.stopped = True
+            if self.server:
+                self.server.terminate()
+                try:
+                    self.server.wait(5)  # the port is free before another wire may take over
+                except subprocess.TimeoutExpired:
+                    self.server.kill()
+                if self.server.stdin:
+                    self.server.stdin.close()
+                self.server = None
+            self.release()
+
+    def forked(self) -> None:
+        """In a forked child, close its copies of what tells the others this wire runs."""
+        held, server = self.held, self.server
+        self.held = self.server = None
+        for handle in (held, server and server.stdin):
+            if handle:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+
+
+LOCAL_DIRECTORY = LocalDirectory()
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=lambda: LOCAL_DIRECTORY.forked())
+
+# Runs wire-server.py until its stdin closes. Wire holds the other end and never
+# writes to it, so the system closes it however wire ends, even when it is killed.
+# The server is loaded before the reading starts: on Windows, loading a library
+# can hang while another thread waits on stdin.
+SERVE_WHILE_WIRE_RUNS = """
+import importlib.util, os, sys, threading
+del sys.argv[0]
+spec = importlib.util.spec_from_file_location("wire_server", sys.argv[0])
+server = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(server)
+def wait_for_wire():
+    try:
+        while os.read(0, 1):
+            pass
+    finally:
+        os._exit(0)
+threading.Thread(target=wait_for_wire, daemon=True).start()
+server.main()
+"""
+
+
+def ensure_local_directory() -> Optional[subprocess.Popen]:
+    """Start the bundled directory only when one is not already listening.
+
+    Returns the process we started, so main() can stop it again. It listens on
+    this machine only, unless WIRE_HOST asks for more."""
+    if local_directory_listening():
+        return None
     try:
         server_command = (
             [str(Path(sys.executable).with_name("wire-server.exe"))]
             if getattr(sys, "frozen", False)
-            else [sys.executable, str(Path(__file__).with_name("wire-server.py"))]
+            else [sys.executable, "-P", "-c", SERVE_WHILE_WIRE_RUNS, str(Path(__file__).with_name("wire-server.py"))]
         )
-        subprocess.Popen(
+        server = subprocess.Popen(
             server_command,
+            stdin=subprocess.PIPE,
+            bufsize=0,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            env={"WIRE_HOST": "127.0.0.1", **os.environ, "WIRE_PORT": str(DEFAULT_DIRECTORY_PORT)},
         )
         time.sleep(0.2)
+        return server
     except OSError:
-        pass
+        return None
 
 
 def local_directory_requested() -> bool:
@@ -943,7 +1256,10 @@ def local_directory_requested() -> bool:
     if os.environ.get("WIRE_LOCAL_DIRECTORY") == "1":
         return True
     try:
-        return load_directory_config()["host"].lower() in ("localhost", "127.0.0.1", "::1")
+        configured = load_directory_config()
+        # Any other port is a server the user runs; ours would not even be used.
+        return (configured["host"].lower() in LOCAL_HOSTS
+                and configured["port"] == DEFAULT_DIRECTORY_PORT)
     except (OSError, ValueError, KeyError, json.JSONDecodeError):
         return False
 
@@ -1014,6 +1330,7 @@ class Peer:
     nonce_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     sign_public: bytes = b""
     forward_secret: bool = False  # True when the session key used per-connection ephemeral keys
+    gone: bool = False  # the connection ended, so no call may start on it
     caps: frozenset = frozenset()  # transport features from the peer's hello (see PEER_CAPS)
     _aead_cache: tuple = field(default=(b"", None), repr=False)
 
@@ -1128,6 +1445,30 @@ def ptt_key_label(name: object) -> str:
     return text.upper() if len(text) <= 3 else text
 
 
+UNKNOWN_KEY = "unknown key; use e.g. f12, f8, space, ctrl_r, alt_r, caps_lock or a letter"
+
+
+def ptt_key_names() -> list[str]:
+    """The key names pynput has on this system, for when it cannot be loaded."""
+    names = ("alt alt_l alt_r alt_gr backspace caps_lock cmd cmd_l cmd_r ctrl ctrl_l ctrl_r delete down end enter esc "
+             "home left page_down page_up right shift shift_l shift_r space tab up media_play_pause media_volume_mute "
+             "media_volume_down media_volume_up media_previous media_next").split()
+    names += [f"f{number}" for number in range(1, 25 if sys.platform == "win32" else 21)]
+    if sys.platform == "darwin":
+        return [*names, "media_eject"]
+    names += ["insert", "menu", "num_lock", "pause", "print_screen", "scroll_lock"]
+    return [*names, "media_stop"] if sys.platform == "win32" else names
+
+
+def check_ptt_key(name: str) -> str:
+    """The key name as it is saved. Refuses an unknown one, also where the keyboard cannot be read."""
+    name = name.lower()
+    if len(name) != 1 and name not in ptt_key_names():
+        raise ValueError(UNKNOWN_KEY)
+    parse_ptt_key(name)
+    return name
+
+
 def parse_ptt_key(name: str):
     """Map '/voice ptt <key>' names (f1-f24, a letter, space, ctrl_r ...) to pynput keys."""
     name = (name or "f12").strip().lower()
@@ -1137,8 +1478,82 @@ def parse_ptt_key(name: str):
         return _keyboard().KeyCode.from_char(name)
     key = getattr(_keyboard().Key, name, None)
     if key is None:
-        raise ValueError("unknown key; use e.g. f12, f8, space, ctrl_r, alt_r, caps_lock or a letter")
+        raise ValueError(UNKNOWN_KEY)
     return key
+
+
+def usable_ptt_key(name: object) -> str:
+    """The saved push-to-talk key, or f12 if it does not exist here (it may be synced from another device)."""
+    name = str(name or "f12").strip().lower() or "f12"
+    try:
+        parse_ptt_key(name)
+        return name
+    except ValueError:
+        return "f12"
+
+
+def missing_ptt_key(name: object) -> str:
+    """'F21 does not work here' when usable_ptt_key had to fall back, else nothing."""
+    text = str(name or "f12").strip().lower() or "f12"
+    return "" if usable_ptt_key(name) == text else f"{safe_terminal_text(ptt_key_label(text))} does not work here"
+
+
+def ptt_hint(name: object) -> str:
+    if _keyboard() is None:
+        return "no push-to-talk here, so your microphone stays off"
+    missing = missing_ptt_key(name)
+    return f"hold {ptt_key_label(usable_ptt_key(name))} to talk" + (f" ({missing})" if missing else "")
+
+
+def ptt_reads_x() -> bool:
+    """Whether pynput gets its keys from an X server (Linux, also XWayland)."""
+    return getattr(getattr(_keyboard(), "Listener", None), "__module__", "") == "pynput.keyboard._xorg"
+
+
+def ptt_note() -> str:
+    """What to know about push-to-talk on this desktop, if anything."""
+    if _keyboard() is None:
+        why = ("it needs X11, or XWayland on Wayland" if sys.platform.startswith("linux") and not os.environ.get("DISPLAY")
+               else "Wire cannot read the keyboard")
+        return f"push-to-talk does not work here: {why}. /voice ptt off sends whenever you speak instead"
+    if not (os.environ.get("WAYLAND_DISPLAY") and ptt_reads_x()):
+        return ""
+    return ("on Wayland, Wire only sees this key while an X11 (XWayland) window has the focus. In other windows, "
+            "often this terminal too, it does nothing. /voice ptt off sends whenever you speak instead")
+
+
+def ptt_listener(press: Callable, release: Callable):
+    """A pynput listener that also tells which physical key an event is about.
+
+    pynput names a key by what it types, so with Shift down 'a' is let go as 'A'
+    and '1' as '!'.  press and release get that name, the key's number (the same
+    with or without Shift) and what the key types without Shift.
+    """
+    keyboard = _keyboard()
+
+    class Listener(keyboard.Listener):
+        number = plain = None
+
+        def _event_to_key(self, *event):  # pynput calls this right before press or release
+            last = event[-1]  # an X event, or the key code on Windows
+            self.number = getattr(last, "detail", last if isinstance(last, int) else None)
+            self.plain = None
+            if hasattr(last, "detail"):  # 0x10 is Num Lock, which the keypad needs
+                bare = types.SimpleNamespace(detail=last.detail, state=last.state & 0x10)
+                self.plain = super()._event_to_key(event[0], bare)
+            return super()._event_to_key(*event)
+
+        def tell(self, callback: Callable, key) -> None:
+            number, plain = self.number, self.plain
+            self.number = self.plain = None
+            if number is None:
+                number = getattr(key, "vk", None)
+            if plain is None and isinstance(key, keyboard.KeyCode):
+                plain = self.canonical(key)
+            callback(key, number, plain)
+
+    listener = Listener(on_press=lambda key: listener.tell(press, key), on_release=lambda key: listener.tell(release, key))
+    return listener
 
 
 def voice_processor_factory(settings: dict) -> Callable[[], object]:
@@ -1159,7 +1574,7 @@ def voice_processor_factory(settings: dict) -> Callable[[], object]:
 class VoiceHub:
     """Shared microphone/speaker for every live call (mesh group voice)."""
     def __init__(self, settings: dict, on_speaking: Callable[[], None]) -> None:
-        if _sd() is None or _keyboard() is None:
+        if _sd() is None:
             raise ValueError("voice support is not installed; restart Wire after updating")
         try:
             import pywebrtc_audio  # noqa: F401  (checked here so a missing APM gives a clear message)
@@ -1167,22 +1582,101 @@ class VoiceHub:
             raise ValueError("voice processing (pywebrtc-audio) is not installed; "
                              "run: pip install pywebrtc-audio, then restart Wire") from None
         self.settings = settings
+        self.processing = self.wanted_processing()
         self.engine = wire_voice.VoiceEngine(settings, voice_processor_factory(settings), sd=_sd(), notify=say, on_speaking=on_speaking)
-        self.ptt_key = parse_ptt_key(settings.get("voice_ptt_key", "f12"))
-        self.listener = _keyboard().Listener(on_press=self.press, on_release=self.release)
-        self.listener.daemon = True
-        self.listener.start()
+        self.apply_lock = threading.Lock()
+        self.ptt_name = settings.get("voice_ptt_key", "f12")
+        self.ptt_key = parse_ptt_key(usable_ptt_key(self.ptt_name))
+        self.ptt_held: Optional[int] = None  # number of the physical key that turned the microphone on
+        self.ptt_presses = 0
+        self.ptt_lost = False
+        self.ptt_lock = threading.Lock()
+        self.listener = None
+        try:
+            if _keyboard() is not None:
+                self.listener = ptt_listener(self.press, self.release)
+                self.listener.daemon = True
+                self.listener.start()
+        except Exception:
+            self.engine.close()  # do not leave the microphone open
+            raise
         self.ticker_stop = threading.Event()
         threading.Thread(target=self.tick, daemon=True).start()
+        if ptt_reads_x():
+            threading.Thread(target=self.watch_ptt, name="wire-ptt-watch", daemon=True).start()
         self.calls: dict[str, "VoiceCall"] = {}
 
-    def press(self, key) -> None:
-        if key == self.ptt_key:
-            self.engine.talking.set()
+    def wanted_processing(self) -> tuple:
+        return tuple(self.settings.get(name) for name in ("voice_noise", "voice_echo", "voice_gain"))
 
-    def release(self, key) -> None:
-        if key == self.ptt_key:
-            self.engine.talking.clear()
+    def apply_settings(self) -> None:
+        """Take over voice settings changed here or on another device during the call."""
+        with self.apply_lock:
+            name = self.settings.get("voice_ptt_key", "f12")
+            if name != self.ptt_name:
+                self.ptt_name = name
+                key = parse_ptt_key(usable_ptt_key(name))
+                if key != self.ptt_key:
+                    self.ptt_key = key
+                    self.ptt_held = None
+                    self.engine.talking.clear()  # letting go of the old key no longer counts
+                if missing_ptt_key(name):
+                    say(f"push-to-talk: {ptt_hint(name)}")
+            self.engine.apply_volumes()
+            wanted = self.wanted_processing()
+            if wanted != self.processing:
+                self.processing = wanted
+                self.engine.apply_settings()
+
+    def press(self, key, number: Optional[int] = None, plain=None) -> None:
+        with self.ptt_lock:
+            if self.ptt_key in (key, plain) and not self.ptt_lost:
+                self.ptt_held = number
+                self.ptt_presses += 1
+                self.engine.talking.set()
+
+    def release(self, key, number: Optional[int] = None, plain=None) -> None:
+        # The same physical key counts whatever it is called by now.
+        with self.ptt_lock:
+            if self.ptt_key in (key, plain) or (number is not None and number == self.ptt_held):
+                self.ptt_held = None
+                self.engine.talking.clear()
+
+    def watch_ptt(self) -> None:
+        """Ask the X server whether the push-to-talk key is still down.
+
+        The server holds back key events for pynput until it has something to
+        send to any program, so letting go can go unnoticed when the window with
+        the focus does not care about it. Asking also makes the server send
+        them. If the server is gone, nobody will ever tell us about the key.
+        """
+        from Xlib.display import Display
+        display = None
+        try:
+            display = Display()
+            while not self.ticker_stop.wait(0.05):
+                if self.settings.get("voice_mode") == "open":
+                    continue
+                presses, held = self.ptt_presses, self.ptt_held
+                keys = display.query_keymap()
+                if held is None or keys[held >> 3] & 1 << (held & 7):
+                    continue
+                with self.ptt_lock:
+                    if presses == self.ptt_presses and held == self.ptt_held:
+                        self.ptt_held = None
+                        self.engine.talking.clear()
+        except Exception:
+            with self.ptt_lock:
+                self.ptt_lost, self.ptt_held = True, None
+                self.engine.talking.clear()
+            if not self.ticker_stop.is_set():
+                say("push-to-talk stopped working: the connection to the X server is gone. It is back with your next call; "
+                    "/voice ptt off sends whenever you speak instead")
+        finally:
+            try:
+                display.close()
+            except Exception:
+                pass
 
     def tick(self) -> None:
         """Every 2 s: RTT ping + receive report to each peer, then adapt bitrate/FEC."""
@@ -1202,7 +1696,8 @@ class VoiceHub:
         self.ticker_stop.set()
         self.engine.close()
         try:
-            self.listener.stop()
+            if self.listener:
+                self.listener.stop()
         except Exception:
             pass
 
@@ -1224,9 +1719,6 @@ class VoiceCall:
     def received_frames(self) -> int:
         return self.hub.engine.received_frames
 
-    def apply_settings(self) -> None:
-        self.hub.engine.apply_settings()
-
     def play(self, audio: bytes) -> None:
         self.hub.engine.receive(self.key, audio)
 
@@ -1235,7 +1727,26 @@ class VoiceCall:
         self.hub.calls.pop(self.key, None)
 
 
+@dataclass
+class RoomAsk:
+    """One /open or /accept."""
+    number: int  # Wire.room_ask
+    refusal: tuple[str, ...]  # the directory's answers that mean it did not reach them
+    refused: bool = False
+    agreed: bool = False  # the directory said "accepted"; the room is being opened
+
+
 class Wire:
+    room_wanted = ""  # whom the user asked for last with /open, /accept or /connect, until it fails or they do something else
+    room_ask = 0  # counts those requests, so an old one that fails does not undo a newer one
+    room_unanswered = False  # the directory has not answered the last /open or /accept yet
+    sync_met = False  # this connection's synced settings have arrived
+    sync_waiting = ""  # account with a settings change that waits for them
+    sync_soon = ""  # account with a settings change that sync_timer will send
+    preferences_soon = ""  # the same for sync_preferences
+    sync_timer: Optional[threading.Timer] = None
+    call_lock = threading.RLock()  # a call starts or ends
+
     def __init__(self) -> None:
         self.name: Optional[str] = None
         self.private: Optional[x25519.X25519PrivateKey] = None
@@ -1249,7 +1760,9 @@ class Wire:
         self.directory_public: Optional[bytes] = None
         self.turn_configured = False
         self.history_lock = threading.Lock()
+        self.contacts_lock = threading.RLock()
         self.peers: dict[str, Peer] = {}
+        self.received_ids: dict[str, dict[str, None]] = {}
         self.room: Optional[str] = None
         self.listener: Optional[socket.socket] = None
         self.server: Optional[socket.socket] = None
@@ -1258,13 +1771,17 @@ class Wire:
         # limits a user, not an individual file, so separate workers must not
         # each assume they own the full bandwidth allowance.
         self.requests: dict[str, str] = {}
+        # Whom we asked with /open or answered with /accept, until that room is open. Nobody else's "accepted" opens one.
+        self.room_asks: dict[str, RoomAsk] = {}
         self.incoming_images: dict[str, dict] = {}
         self.pending_images: dict[str, dict] = {}
         self.outgoing_images: dict[str, dict] = {}
         self.calls: dict[str, VoiceCall] = {}
         self.voice_hub: Optional[VoiceHub] = None
         self.opus_peers: set[str] = set()
-        self.call_requests: set[str] = set()
+        self.call_requests: dict[str, float] = {}  # who called us, and when
+        self.calls_asked: dict[str, float] = {}  # whom we called, and when; nobody else can turn on our microphone by "accepting"
+        self.calls_missed: set[str] = set()  # requests we could not answer and the caller no longer waits for
         self.voice_mesh_allowed: set[str] = set()
         self.voice_mesh_hinted: set[str] = set()
         self.pending_pings: dict[str, float] = {}
@@ -1274,6 +1791,8 @@ class Wire:
         self.incoming_files: dict[str, dict] = {}
         self.pending_shares: dict[str, dict] = {}
         self.webrtc_shares: dict[str, WebRTCShare] = {}
+        # Shares we are WATCHING (also in webrtc_shares); our own share and a viewed one can run at once.
+        self.viewing_shares: set[str] = set()
         self.share_peers: dict[str, str] = {}
         self.share_viewers: dict[str, mp.Process] = {}
         self.share_viewer_stops: dict[str, object] = {}
@@ -1285,6 +1804,7 @@ class Wire:
         self.typing_notifier: Optional[Callable[[], None]] = None
         self.group_room: Optional[str] = None
         self.settings = load_settings()
+        self.settings_sent: deque[int] = deque()  # dates of copies the directory has not confirmed
         self.closing = threading.Event()
         self.background_threads: set[threading.Thread] = set()
         self.background_threads_lock = threading.Lock()
@@ -1377,6 +1897,10 @@ class Wire:
         self.history_key = base64.urlsafe_b64encode(secret)
         self.account_secret = secret
         say(f"signed in as {self.name}")
+        try:
+            self.contacts()
+        except UnreadableFile:
+            pass  # contacts() has told the user; rooms are refused until it is fixed
         try:
             self.connect_server()
         except (OSError, ConnectionError, ValueError) as exc:
@@ -1600,37 +2124,96 @@ class Wire:
         self.require_login()
         return CONTACTS_DIR / f"{self.name.lower()}.wire"
 
-    def contacts(self) -> dict:
-        """Return the signed-in user's encrypted local friend and block lists."""
-        empty = {"friends": [], "blocked": [], "identities": {}}
-        if not self.history_key:
-            return empty
-        path = self.contacts_path()
-        if not path.exists():
-            return empty
+    def read_encrypted_json(self, path: Path, check: Callable[[object], bool], what: str,
+                            if_damaged: str, if_closed: str) -> object:
+        """Decrypt one private JSON file. None means there is no such file.
+
+        A file that is there but cannot be used raises UnreadableFile, so no
+        caller can mistake it for an empty one and save over it."""
+        data = None
         try:
-            payload = Fernet(self.history_key).decrypt(path.read_bytes())
-            contacts = json.loads(payload.decode("utf-8"))
-            if not isinstance(contacts, dict):
-                return empty
-            return {
-                "friends": [name for name in contacts.get("friends", []) if isinstance(name, str)],
-                "blocked": [name for name in contacts.get("blocked", []) if isinstance(name, str)],
-                "identities": contacts.get("identities", {}) if isinstance(contacts.get("identities"), dict) else {},
-            }
-        except Exception:
-            return empty
+            data = path.read_bytes()
+            value = json.loads(Fernet(self.history_key).decrypt(data).decode("utf-8"))
+            if not check(value):
+                raise ValueError("unexpected contents")
+            return value
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, InvalidToken) as exc:
+            error = UnreadableFile(f"cannot read {what}", path, damaged=data is not None,
+                                   copy=copy_unreadable(path, data) if data is not None else None)
+            self.warn_unreadable(error, exc, if_damaged if error.damaged else if_closed)
+            raise error from exc
+
+    def warn_unreadable(self, error: UnreadableFile, cause: Exception, advice: str) -> None:
+        """Say it once per file and damage, not on every message."""
+        warned = self.__dict__.setdefault("_unreadable_warned", set())
+        mark = (error.path, error.copy, error.damaged)
+        if mark in warned:
+            return
+        warned.add(mark)
+        reason = "it is damaged or was saved with another key" if error.damaged else str(cause)
+        kept = f"\nA copy was saved to {error.copy}" if error.copy else ""
+        say(f"\nWARNING: Wire {error}: {reason}.\nFile: {error.path}{kept}\n{advice}")
+
+    @staticmethod
+    def valid_contacts(value: object) -> bool:
+        return (isinstance(value, dict)
+                and all(isinstance(value.get(key, []), list) for key in ("friends", "blocked"))
+                and isinstance(value.get("identities", {}), dict)
+                and all(isinstance(item, dict) for item in value.get("identities", {}).values()))
+
+    def contacts(self) -> dict:
+        """Return the signed-in user's encrypted local friend and block lists.
+
+        Raises UnreadableFile when the file is there but cannot be read."""
+        contacts = None
+        if self.history_key:
+            advice = ("It holds your block list and your friends' safety keys, so new rooms are refused for now.\n"
+                      "Put back a good copy of the file, or type /contacts reset to start a new one (the old file is kept).")
+            contacts = self.read_encrypted_json(self.contacts_path(), self.valid_contacts, "your contacts file",
+                                                if_damaged=advice, if_closed=advice)
+        contacts = contacts or {}
+        return {
+            "friends": [name for name in contacts.get("friends", []) if isinstance(name, str)],
+            "blocked": [name for name in contacts.get("blocked", []) if isinstance(name, str)],
+            "identities": contacts.get("identities", {}),
+        }
 
     def save_contacts(self, contacts: dict) -> None:
         self.require_login()
         if not self.history_key:
             raise ValueError("sign in first")
         payload = json.dumps(contacts, separators=(",", ":")).encode("utf-8")
-        replace_private_bytes(self.contacts_path(), Fernet(self.history_key).encrypt(payload))
+        with self.contacts_lock:
+            self.contacts()  # raises instead of replacing a file we cannot read
+            replace_private_bytes(self.contacts_path(), Fernet(self.history_key).encrypt(payload))
+
+    def reset_contacts(self) -> None:
+        """Move an unreadable contacts file aside; only ever on the user's request."""
+        self.require_login()
+        with self.contacts_lock:
+            try:
+                self.contacts()
+            except UnreadableFile as exc:
+                kept = exc.copy or aside_path(exc.path, None)
+                exc.path.replace(kept)
+            else:
+                raise ValueError("your contacts file is fine; nothing to reset")
+        say(f"started a new contacts file; the old one is kept at {kept}")
+        say("your block list is empty and the next key each friend shows will be trusted;"
+            " compare /safety <name> with them, and /block people again")
 
     def verify_peer_identity(self, name: str, public: bytes, sign_public: bytes) -> None:
         """Trust a peer on first use and reject silent identity-key changes."""
-        contacts = self.contacts()
+        with self.contacts_lock:
+            self.check_peer_identity(name, public, sign_public)
+
+    def check_peer_identity(self, name: str, public: bytes, sign_public: bytes) -> None:
+        try:
+            contacts = self.contacts()
+        except UnreadableFile as exc:
+            raise ValueError(f"{exc}, so {name}'s safety key cannot be checked; connection refused") from exc
         identities = contacts.setdefault("identities", {})
         key = name.lower()
         current = identities.get(key)
@@ -1650,23 +2233,32 @@ class Wire:
             raise ValueError("username must be 3-24 letters/numbers")
         if username.lower() == self.name.lower():
             raise ValueError("you cannot add yourself")
-        contacts = self.contacts()
-        other_name = "blocked" if list_name == "friends" else "friends"
-        target = contacts[list_name]
-        if add:
-            contacts[other_name] = [item for item in contacts[other_name] if item.lower() != username.lower()]
-            if not any(item.lower() == username.lower() for item in target):
-                target.append(username)
-            if list_name == "blocked":
-                peer = self.peers.pop(username.lower(), None)
-                if peer and self.room == username.lower():
-                    self.room = None
-        else:
-            contacts[list_name] = [item for item in target if item.lower() != username.lower()]
-        self.save_contacts(contacts)
+        with self.contacts_lock:
+            contacts = self.contacts()
+            other_name = "blocked" if list_name == "friends" else "friends"
+            target = contacts[list_name]
+            if add:
+                contacts[other_name] = [item for item in contacts[other_name] if item.lower() != username.lower()]
+                if not any(item.lower() == username.lower() for item in target):
+                    target.append(username)
+                if list_name == "blocked":
+                    self.room_asks.pop(username.lower(), None)
+                    peer = self.peers.pop(username.lower(), None)
+                    if peer and self.room == username.lower():
+                        self.room = None
+                    for blocked in (peer, self.links.pop(username.lower(), None)):
+                        if blocked:
+                            self.drop_connection(blocked)
+            else:
+                contacts[list_name] = [item for item in target if item.lower() != username.lower()]
+            self.save_contacts(contacts)
 
     def is_blocked(self, username: str) -> bool:
-        return any(item.lower() == username.lower() for item in self.contacts()["blocked"])
+        try:
+            blocked = self.contacts()["blocked"]
+        except UnreadableFile:
+            return True  # the block list is unknown, so let nobody through
+        return any(item.lower() == username.lower() for item in blocked)
 
     def show_friends(self) -> None:
         self.server_send({"type": "friends_list"})
@@ -1677,7 +2269,7 @@ class Wire:
         say(f"notifications: {'on' if self.settings['notifications'] else 'off'}")
         say(f"do not disturb: {'on' if self.settings['do_not_disturb'] else 'off'}")
         say(f"allow group invites: {'on' if self.settings['allow_group_invites'] else 'off'}")
-        say(f"voice activation: {'always on' if self.settings['voice_mode'] == 'open' else 'hold F12 to talk'}")
+        say(f"voice activation: {'always on' if self.settings['voice_mode'] == 'open' else ptt_hint(self.settings.get('voice_ptt_key'))}")
         say(f"echo cancellation: {'on' if self.settings['voice_echo'] else 'off'}")
         say(f"noise removal: {('off', 'light', 'normal', 'strong')[self.settings['voice_noise']]}")
         say(f"auto volume: {'on' if self.settings['voice_gain'] else 'off'}")
@@ -1697,44 +2289,166 @@ class Wire:
             self.server_send({"type": "preferences", "dnd": self.settings["do_not_disturb"],
                               "allow_group_invites": self.settings["allow_group_invites"]})
 
+    def change_settings(self, **values: object) -> None:
+        """Change and save in one step, so a synced copy arriving now cannot come between."""
+        with SETTINGS_LOCK:
+            self.settings.update(values)
+            save_settings(self.settings, *values)
+
+    def replace_settings(self, settings: dict) -> None:
+        """Keep the same object: a running call holds on to it."""
+        self.settings.update(settings)
+        for key in set(self.settings) - set(settings):
+            del self.settings[key]
+
     def sync_settings(self) -> None:
         if not self.server or not self.history_key:
             return
         if not self.settings.get("_sync_updated"):
-            save_settings(self.settings)
-        payload = json.dumps({"updated": self.settings["_sync_updated"], "settings": self.settings}, separators=(",", ":")).encode("utf-8")
-        blob = Fernet(self.history_key).encrypt(payload).decode("ascii")
-        try:
-            self.server_send({"type": "sync_put_settings", "blob": blob})
-        except (OSError, ConnectionError):
-            pass
+            return  # mostly defaults until apply_sync_state has seen the synced copy
+        with SETTINGS_SEND_LOCK:
+            with SETTINGS_LOCK:
+                self.sync_soon = ""
+                if not self.sync_met:
+                    # The copy on its way may hold newer changes from another device.
+                    self.sync_waiting = self.sync_name()
+                    return
+                self.sync_waiting = ""
+                updated = self.settings["_sync_updated"]
+                shared = {key: value for key, value in self.settings.items() if key != "_sync_base"}
+                payload = json.dumps({"updated": updated, "settings": shared}, separators=(",", ":")).encode("utf-8")
+                self.settings_sent.append(updated)
+            blob = Fernet(self.history_key).encrypt(payload).decode("ascii")
+            try:
+                self.server_send({"type": "sync_put_settings", "blob": blob})
+            except (OSError, ConnectionError):
+                pass
 
-    def apply_sync_state(self, packet: dict) -> None:
-        if not self.history_key:
-            return
+    def sync_settings_soon(self, preferences: bool = False) -> None:
+        """For settings changed in quick steps: send them together, not one by one."""
+        with SETTINGS_LOCK:
+            self.sync_soon = self.sync_name()
+            if preferences:
+                self.preferences_soon = self.sync_soon
+            if self.sync_soon and self.sync_timer is None:
+                self.sync_timer = threading.Timer(SYNC_SOON_SECONDS, self.sync_soon_now)
+                self.sync_timer.daemon = True
+                self.sync_timer.start()
+
+    def sync_soon_now(self) -> None:
+        with SETTINGS_LOCK:
+            if self.sync_timer:
+                self.sync_timer.cancel()
+            self.sync_timer = None
+            # Empty when another change took it along. After signing in to another
+            # account it stays here until the next sign-in to its own.
+            due = self.sync_soon and self.sync_soon == self.sync_name()
+            self.sync_soon = ""
+            preferences_due = self.preferences_soon and self.preferences_soon == self.sync_name()
+            self.preferences_soon = ""
+        if due:
+            self.sync_settings()
+        if preferences_due:
+            try:
+                self.sync_preferences()
+            except OSError:
+                pass  # reconnecting sends them
+
+    def sync_name(self) -> str:
+        return (getattr(self, "name", None) or "").lower()
+
+    def settings_saved(self) -> None:
+        """The directory stored the oldest settings copy it had not confirmed yet."""
+        with SETTINGS_LOCK:
+            updated = self.settings_sent.popleft() if self.settings_sent else 0
+            if updated and updated == self.settings.get("_sync_updated"):
+                self.remember_synced(updated)
+
+    def remember_synced(self, updated: int) -> None:
+        """This device and the account's synced copy now hold the same settings."""
+        base = sync_base(self.sync_name(), updated)
+        if self.settings.get("_sync_base") != base and write_settings({**self.settings, "_sync_base": base}):
+            self.settings["_sync_base"] = base
+
+    def compare_sync(self, remote_updated: int) -> str:
+        """What to do with the account's synced copy: "take", "merge", "send" or "keep"."""
+        local_updated = int(self.settings.get("_sync_updated", 0))
+        if remote_updated > local_updated:
+            return "take" if local_updated else "merge"
+        base = self.settings.get("_sync_base")
+        if remote_updated == local_updated or not base:
+            return "keep"
+        if base["name"] == self.sync_name():
+            # Older than the copy we last agreed with: the directory lost ours.
+            return "merge" if base["changed"] and remote_updated >= base["updated"] else "send"
+        # Never send one account's settings to another just for signing in.
+        return "send" if base["changed"] and not base["name"] else "keep"
+
+    def meet_synced_copy(self, remote: dict, remote_updated: int) -> list[Callable[[], None]]:
+        action = self.compare_sync(remote_updated)
+        local_updated = int(self.settings.get("_sync_updated", 0))
+        if action in ("send", "keep"):
+            if remote_updated and remote_updated == local_updated:
+                self.remember_synced(remote_updated)
+            return [self.sync_settings] if action == "send" else []
+        changed = []
+        if action == "merge":
+            changed = self.settings["_sync_base"]["changed"] if local_updated else self.settings.get("_sync_changed", [])
+        merged = merge_changed_settings(self.settings, remote, changed)
+        remote["_sync_updated"] = next_sync_stamp(max(local_updated, remote_updated)) if merged else remote_updated
+        remote["_sync_base"] = sync_base(self.sync_name(), remote_updated, changed if merged else ())
+        remote.pop("_sync_changed", None)
+        # Sound devices and displays belong to this machine; another
+        # device's numbers would pick the wrong microphone here.
+        for key in DEVICE_LOCAL_SETTINGS:
+            if key in self.settings:
+                remote[key] = self.settings[key]
+            else:
+                remote.pop(key, None)
+        settings = parse_settings(remote)
+        write_settings(remote)
+        self.replace_settings(settings)
+        # Merged and sent now, or the synced copy was newer.
+        self.sync_waiting = self.sync_soon = self.preferences_soon = ""
+        # Signing in sent the preferences from before.
+        sends = [self.sync_settings, self.sync_preferences] if merged else [self.sync_preferences]
+        return [self.apply_voice_settings, *sends]
+
+    def apply_synced_settings(self, packet: dict) -> list[Callable[[], None]]:
+        """Returns what to do once SETTINGS_LOCK is released."""
+        sends: list[Callable[[], None]] = []
         setting_blob = packet.get("settings")
+        if isinstance(setting_blob, str) or packet.get("done"):
+            self.sync_met = True
         if isinstance(setting_blob, str):
             try:
                 value = json.loads(Fernet(self.history_key).decrypt(setting_blob.encode("ascii")))
                 remote = value.get("settings") if isinstance(value, dict) else None
                 remote_updated = value.get("updated", 0) if isinstance(value, dict) else 0
-                local_updated = int(self.settings.get("_sync_updated", 0))
-                if isinstance(remote, dict) and isinstance(remote_updated, int) and remote_updated > local_updated:
-                    remote["_sync_updated"] = remote_updated
-                    # Sound devices and displays belong to this machine; another
-                    # device's numbers would pick the wrong microphone here.
-                    for key in DEVICE_LOCAL_SETTINGS:
-                        if key in self.settings:
-                            remote[key] = self.settings[key]
-                        else:
-                            remote.pop(key, None)
-                    SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-                    replace_private_bytes(SETTINGS_FILE, json.dumps(remote).encode("utf-8"))
-                    self.settings = load_settings()
+                if isinstance(remote, dict) and isinstance(remote_updated, int):
+                    sends = self.meet_synced_copy(remote, remote_updated)
             except (ValueError, InvalidTag, InvalidToken, json.JSONDecodeError):
                 pass
         elif packet.get("done") and not packet.get("messages"):
-            self.sync_settings()
+            # The account has no synced copy yet, so this device's settings are it.
+            if not self.settings.get("_sync_updated"):
+                first = {**self.settings, "_sync_updated": next_sync_stamp(0)}
+                first.pop("_sync_changed", None)
+                if not write_settings(first):
+                    return []  # defaults standing in for a file we cannot read; other devices must not get them
+                self.replace_settings(first)
+            sends = [self.sync_settings]
+        if self.sync_met and self.sync_waiting and self.sync_waiting == self.sync_name() and not sends:
+            sends = [self.sync_settings]  # nothing above sends it
+        return sends
+
+    def apply_sync_state(self, packet: dict) -> None:
+        if not self.history_key:
+            return
+        with SETTINGS_LOCK:  # a change made meanwhile waits until this is done
+            sends = self.apply_synced_settings(packet)
+        for send in sends:
+            send()
         for item in packet.get("messages", []):
             try:
                 message_id, blob = item
@@ -1748,7 +2462,7 @@ class Wire:
                         or len(record.get("text", "")) > MAX_MESSAGE_CHARS):
                     continue
                 with self.history_lock:
-                    records = self.read_history(peer_name)
+                    records = self.history_for_writing(peer_name)
                     existing = next((index for index, saved in enumerate(records) if saved.get("id") == message_id), None)
                     if existing is None:
                         records.append(record)
@@ -1766,8 +2480,9 @@ class Wire:
         return bool(self.settings["notifications"] and not self.settings["do_not_disturb"])
 
     def apply_voice_settings(self) -> None:
-        for call in list(self.calls.values()):
-            call.apply_settings()
+        hub = getattr(self, "voice_hub", None)
+        if hub:
+            hub.apply_settings()
 
     def voice_devices(self, direction: str) -> list[tuple[int, str]]:
         if _sd() is None:
@@ -1825,11 +2540,14 @@ class Wire:
             input_id, output_id = self.settings.get("voice_input"), self.settings.get("voice_output")
             input_name = next((name for index, name in inputs if index == input_id), "Windows default")
             output_name = next((name for index, name in outputs if index == output_id), "Windows default")
+            ptt = self.settings.get("voice_ptt_key")
+            ptt_label = ptt_key_label(usable_ptt_key(ptt))
+            ptt_trouble = missing_ptt_key(ptt) if _keyboard() else "does not work here"
             rows = [
                 ("Notifications", "On" if self.settings["notifications"] else "Off"),
                 ("Do Not Disturb", "On" if self.settings["do_not_disturb"] else "Off"),
                 ("Allow group invites", "On" if self.settings["allow_group_invites"] else "Off"),
-                ("Voice activation", "Always on" if self.settings["voice_mode"] == "open" else "Push-to-talk (F12)"),
+                ("Voice activation", "Always on" if self.settings["voice_mode"] == "open" else f"Push-to-talk ({', '.join(filter(None, (ptt_label, ptt_trouble)))})"),
                 ("Echo cancellation", "On" if self.settings["voice_echo"] else "Off"),
                 ("Noise removal", ("Off", "Light", "Normal", "Strong")[self.settings["voice_noise"]]),
                 ("Auto volume", "On" if self.settings["voice_gain"] else "Off"),
@@ -1852,7 +2570,9 @@ class Wire:
                 "Windows notifications appear only while Wire is not the active window.",
                 "Suppresses Wire notifications and tells the directory you are unavailable.",
                 "When off, the directory rejects new group invitations for you.",
-                "Always on sends audio continuously; push-to-talk uses F12.",
+                f"Always on sends audio continuously; push-to-talk sends while you hold {ptt_label}. /voice ptt <key> changes the key."
+                + ("" if not ptt_note() else " On Wayland the key only works while an X11 window has the focus." if _keyboard()
+                   else " Push-to-talk does not work here."),
                 "Applies to your next and current voice calls.",
                 "Higher noise removal can use more CPU.",
                 "Keeps voice volume steady.",
@@ -1884,7 +2604,10 @@ class Wire:
             elif key == "down":
                 selected = (selected + 1) % len(rows)
             elif key in ("left", "right"):
-                    direction = -1 if key == "left" else 1
+                direction = -1 if key == "left" else 1
+                monitors = self.monitor_count() if selected == 11 else 1
+                with SETTINGS_LOCK:
+                    before = dict(self.settings)
                     if selected == 0:
                         self.settings["notifications"] = not self.settings["notifications"]
                     elif selected == 1:
@@ -1915,7 +2638,7 @@ class Wire:
                             self.settings["stream_window"] = windows[(position + direction) % len(windows)]
                             self.settings["stream_source"] = "window"
                     elif selected == 11:
-                        self.settings["stream_monitor"] = ((self.settings["stream_monitor"] - 1 + direction) % self.monitor_count()) + 1
+                        self.settings["stream_monitor"] = ((self.settings["stream_monitor"] - 1 + direction) % monitors) + 1
                     elif selected == 12:
                         self.settings["stream_resolution"] = (self.settings["stream_resolution"] + direction) % len(STREAM_RESOLUTIONS)
                     elif selected == 13:
@@ -1935,16 +2658,19 @@ class Wire:
                         self.settings["stream_system_audio"] = not self.settings["stream_system_audio"]
                     elif selected == 19:
                         self.settings["stream_latency"] = "balanced" if self.settings["stream_latency"] == "low" else "low"
-                    save_settings(self.settings)
-                    self.sync_settings()
-                    self.apply_voice_settings()
-                    self.sync_preferences()
+                    changed = [name for name in before if self.settings.get(name) != before[name]]
+                    if changed:
+                        save_settings(self.settings, *changed)
+                        # A held arrow key must not reach the directory's command limit.
+                        self.sync_settings_soon(preferences=selected in (1, 2))
+                self.apply_voice_settings()
             elif key in ("enter", "escape") and selected == 20:
-                print()
-                return
+                break
             elif key == "escape":
-                print()
-                return
+                break
+        print()
+        if self.sync_soon or self.preferences_soon:
+            self.sync_soon_now()
 
     def show_voice_devices(self) -> None:
         if _sd() is None:
@@ -1979,28 +2705,24 @@ class Wire:
                 raise ValueError
         except Exception as exc:
             raise ValueError("that is not a valid voice device") from exc
-        self.settings[f"voice_{direction}"] = index
-        self.settings[f"voice_{direction}_name"] = str(device["name"])[:256]
-        save_settings(self.settings)
+        self.change_settings(**{f"voice_{direction}": index, f"voice_{direction}_name": str(device["name"])[:256]})
         self.sync_settings()
         say(f"voice {direction} set to {index}: {device['name']}")
 
     def set_voice_mode(self, value: str) -> None:
         if value not in ("open", "ptt"):
             raise ValueError("use: settings voice mode open|ptt")
-        self.settings["voice_mode"] = value
-        save_settings(self.settings)
+        self.change_settings(voice_mode=value)
         self.sync_settings()
         self.apply_voice_settings()
-        say("voice is always on" if value == "open" else f"voice is push-to-talk (hold {ptt_key_label(self.settings.get('voice_ptt_key'))})")
+        say("voice is always on" if value == "open" else f"voice is push-to-talk: {ptt_hint(self.settings.get('voice_ptt_key'))}")
+        if value == "ptt" and ptt_note():
+            say(ptt_note())
 
     def set_voice_effects(self, value: str) -> None:
         if value not in ("on", "off"):
             raise ValueError("use: settings voice effects on|off")
-        self.settings["voice_effects"] = value == "on"
-        self.settings["voice_echo"] = value == "on"
-        self.settings["voice_noise"] = 2 if value == "on" else 0
-        save_settings(self.settings)
+        self.change_settings(voice_effects=value == "on", voice_echo=value == "on", voice_noise=2 if value == "on" else 0)
         self.sync_settings()
         self.apply_voice_settings()
         say(f"voice effects {value}")
@@ -2008,8 +2730,7 @@ class Wire:
     def set_setting(self, name: str, value: str) -> None:
         if name != "notifications" or value not in ("on", "off"):
             raise ValueError("use: settings notifications on|off")
-        self.settings["notifications"] = value == "on"
-        save_settings(self.settings)
+        self.change_settings(notifications=value == "on")
         self.sync_settings()
         say(f"notifications {value}")
 
@@ -2027,24 +2748,54 @@ class Wire:
         save_users(users)
         for path in HISTORY_DIR.glob(f"{self.name.lower()}--*.wire"):
             path.unlink(missing_ok=True)
+        for path in HISTORY_DIR.glob(f"{self.name.lower()}--*.wire.unreadable-*"):
+            path.unlink(missing_ok=True)
+        for path in CONTACTS_DIR.glob(f"{self.name.lower()}.wire.unreadable-*"):
+            path.unlink(missing_ok=True)
         self.contacts_path().unlink(missing_ok=True)
         say(f"deleted local account {self.name}; the username remains reserved on Wire")
         self.close()
 
     def read_history(self, peer_name: str) -> list[dict]:
+        """Saved messages for display; an unreadable file is reported and shown as empty.
+
+        Anything that saves afterwards must use history_for_writing."""
+        try:
+            return self.load_history(peer_name)
+        except UnreadableFile:
+            return []
+
+    def load_history(self, peer_name: str) -> list[dict]:
         if not self.history_key:
             return []
         path = self.history_path(peer_name)
-        if not path.exists():
+        plaintext = self.cached_history_plaintext(path)
+        if plaintext is not None:
+            return json.loads(plaintext.decode("utf-8"))
+        records = self.read_encrypted_json(
+            path, lambda value: isinstance(value, list), f"your saved messages with {safe_terminal_text(peer_name)}",
+            if_damaged="Nothing was deleted. New messages go in a new file; the old one is kept next to it.",
+            if_closed="The file was left alone. Until it opens again, new messages are shown but not being saved.")
+        if records is None:
             return []
+        self.remember_history_plaintext(path, json.dumps(records, separators=(",", ":")).encode("utf-8"))
+        return records
+
+    def history_for_writing(self, peer_name: str) -> list[dict]:
+        """Records to build the next save on. Call with history_lock held.
+
+        A damaged file is moved aside first, so the save cannot replace it. A
+        file that merely cannot be opened (permissions, disk error) may be
+        fine, so it stays put and UnreadableFile stops the save."""
         try:
-            plaintext = self.cached_history_plaintext(path)
-            if plaintext is None:
-                plaintext = Fernet(self.history_key).decrypt(path.read_bytes())
-                self.remember_history_plaintext(path, plaintext)
-            records = json.loads(plaintext.decode("utf-8"))
-            return records if isinstance(records, list) else []
-        except Exception:
+            return self.load_history(peer_name)
+        except UnreadableFile as exc:
+            if not exc.damaged:
+                raise
+            try:
+                exc.path.replace(exc.copy or aside_path(exc.path, None))
+            except OSError:
+                raise exc from None
             return []
 
     def cached_history_plaintext(self, path: Path) -> bytes | None:
@@ -2090,7 +2841,11 @@ class Wire:
             # new line costs one record encode instead of a full parse+encode.
             parts = self.cached_history_parts(path)
             if parts is None:
-                parts = [json.dumps(saved, separators=(",", ":")).encode("utf-8") for saved in self.read_history(peer_name)]
+                try:
+                    saved_records = self.history_for_writing(peer_name)
+                except UnreadableFile:
+                    return message_id  # shown, but not saved; the user has been told
+                parts = [json.dumps(saved, separators=(",", ":")).encode("utf-8") for saved in saved_records]
             parts = parts[-499:] + [json.dumps(record, separators=(",", ":")).encode("utf-8")]
             plaintext = b"[" + b",".join(parts) + b"]"
             encrypted = Fernet(self.history_key).encrypt(plaintext)
@@ -2104,6 +2859,8 @@ class Wire:
             raise ValueError("sign in first")
         path = self.history_path(peer_name)
         with self.history_lock:
+            if self.cached_history_plaintext(path) is None:
+                self.history_for_writing(peer_name)  # moves a damaged file aside
             records = records[-500:]
             parts = self.replaced_history_parts(path, records, changed)
             if parts is None:
@@ -2414,11 +3171,12 @@ class Wire:
         file_id = matches[0]
         if not valid_transfer_id(file_id):
             raise ValueError("invalid file transfer code")
-        state = self.pending_files.pop(file_id)
+        state = self.pending_files[file_id]
         sender, offer = state.get("from"), state.get("offer")
         peer = self.peers.get(str(sender).lower())
         if not peer or not isinstance(offer, dict):
             raise ValueError("open a room with that person before accepting their file")
+        self.pending_files.pop(file_id, None)
         if not accept:
             peer.send_control({"kind": "file_relay_decline", "id": file_id})
             say("file declined; nothing was downloaded")
@@ -2558,7 +3316,7 @@ class Wire:
         options = options or {}
         if os.name != "nt" and os.environ.get("WAYLAND_DISPLAY") and not wayland_capture_available():
             raise ValueError("Wayland screen sharing needs wf-recorder (wlroots/Hyprland/Sway); install it and try again")
-        if self.webrtc_shares:
+        if any(sid not in self.viewing_shares for sid in self.webrtc_shares):
             raise ValueError("you are already sharing a screen")
         share_id = uuid.uuid4().hex
         resolution = options.get("res") or STREAM_RESOLUTIONS[self.settings["stream_resolution"]]
@@ -2582,7 +3340,7 @@ class Wire:
             window_hwnd = None  # Linux capture looks the window up by title
         if self.settings.get("stream_source") == "window" and not window_name and "monitor" not in options:
             raise ValueError("choose an application window in /setting before sharing")
-        media = WebRTCShare(lambda _: None, lambda _: None, lambda state: say(f"screen share: {state}"), *resolution, fps, monitor, self.settings["stream_codec"], STREAM_BITRATES[self.settings["stream_bitrate"]] * 1_000_000, self.settings["stream_hardware"], quality == "auto", system_audio, window_name, window_hwnd)
+        media = WebRTCShare(lambda _: None, lambda _: None, lambda state: self.own_share_state(share_id, state), *resolution, fps, monitor, self.settings["stream_codec"], STREAM_BITRATES[self.settings["stream_bitrate"]] * 1_000_000, self.settings["stream_hardware"], quality == "auto", system_audio, window_name, window_hwnd)
         self.webrtc_shares[share_id] = media
         self.share_peers[share_id] = peer.name
         try:
@@ -2595,29 +3353,36 @@ class Wire:
             raise
         say(f"WebRTC screen-share offer sent to {peer.name}; waiting for them to accept")
 
-    def stop_screen_share(self) -> None:
-        """Cancel an unanswered offer or end an active share immediately."""
-        had_webrtc = bool(self.webrtc_shares)
+    def own_share_state(self, share_id: str, state: str) -> None:
+        say(f"screen share: {state}")
+        if state in ("closed", "failed") and share_id in self.webrtc_shares:
+            # Their side vanished: without this the next /share said "already sharing". Not on this
+            # thread, it is the one that closes the connection.
+            self.start_worker(self.stop_share_id, share_id)
+
+    def drop_unanswered_shares(self, peer: Peer) -> None:
+        """The room is gone, and with it an offer nobody accepted yet."""
         for share_id, media in list(self.webrtc_shares.items()):
-            peer_name = self.share_peers.get(share_id)
-            peer = self.peers.get(str(peer_name).lower()) if peer_name else None
+            if share_id not in self.viewing_shares and media.stats.state == "new" \
+                    and str(self.share_peers.get(share_id, "")).lower() == peer.name.lower():
+                self.stop_share_id(share_id)
+                say("screen share offer withdrawn: the connection was lost")
+
+    def stop_screen_share(self) -> None:
+        """End your own share or its unanswered offer. Without one, stop watching theirs."""
+        own = [share_id for share_id in list(self.webrtc_shares) if share_id not in self.viewing_shares]
+        targets = own or list(self.webrtc_shares)
+        if not targets:
+            say("no screen share is active")
+            return
+        for share_id in targets:
+            peer = self.peers.get(str(self.share_peers.get(share_id, "")).lower())
             if peer:
                 try: peer.send_control({"kind": "webrtc_stop", "id": share_id})
                 except (OSError, ConnectionError): pass
-            media.close()
-        self.webrtc_shares.clear()
-        self.share_peers.clear()
-        for stop in list(self.share_viewer_stops.values()):
-            stop.set()
-        for viewer in list(self.share_viewers.values()):
-            if viewer.is_alive(): viewer.join(timeout=3)
-            if viewer.is_alive(): viewer.terminate()
-        self.share_viewers.clear()
-        self.share_viewer_stops.clear()
-        if not had_webrtc:
-            say("no screen share is active")
-            return
-        say("screen share stopped")
+            self.stop_share_id(share_id)
+        watching = any(share_id in self.viewing_shares for share_id in self.webrtc_shares)
+        say("screen share stopped" + ("; you are still watching theirs (/share stop again closes it)" if own and watching else ""))
 
     def answer_share_offer(self, code: str, accept: bool) -> None:
         matches = [key for key in self.pending_shares if key.startswith(code.lower())]
@@ -2626,7 +3391,10 @@ class Wire:
         share_id = matches[0]
         if accept and screen_viewer_process is _DEFAULT_SCREEN_VIEWER and screen_viewer_backend() is None:
             raise ValueError("cannot show screen shares: install pygame-ce (pip install pygame-ce) or Tk (e.g. pacman -S tk)")
-        state = self.pending_shares.pop(share_id)
+        state = self.pending_shares[share_id]
+        if accept and str(state["from"]).lower() not in self.peers:
+            raise ValueError("open a room with that person before accepting their screen share")
+        self.pending_shares.pop(share_id)
         if not accept:
             peer = self.peers.get(str(state["from"]).lower())
             if peer:
@@ -2636,7 +3404,7 @@ class Wire:
             return
         peer = self.peers.get(str(state["from"]).lower())
         if not peer:
-            raise ValueError("open a room with that person before accepting their screen share")
+            raise ValueError("the room with that person has just closed")
         self.start_worker(self.webrtc_viewer, peer, state)
         say("opening encrypted screen-share viewer...")
 
@@ -2653,6 +3421,7 @@ class Wire:
             say(f"screen share: {status}")
             if status in ("closed", "failed", "stream ended"): stream_ended.set()
         media = WebRTCShare(lambda _: None, on_frame, on_state, *(offer.get("resolution") or [1280, 720]), int(offer.get("fps", 30)), codec=offer.get("codec", "auto"))
+        self.viewing_shares.add(share_id)
         self.webrtc_shares[share_id] = media
         self.share_peers[share_id] = peer.name
         try:
@@ -2673,6 +3442,7 @@ class Wire:
             say(f"screen share failed: {exc}")
             report_background_failure("screen share", exc)
         finally:
+            self.viewing_shares.discard(share_id)
             self.share_viewers.pop(share_id, None)
             self.share_viewer_stops.pop(share_id, None)
             self.share_peers.pop(share_id, None)
@@ -2988,16 +3758,28 @@ class Wire:
         state["temp"].unlink(missing_ok=True)
         say(f"image transfer stopped by {peer.name}")
 
+    def open_voice(self) -> VoiceHub:
+        try:
+            return VoiceHub(self.settings, self.refresh_typing_status)
+        except ValueError:
+            raise
+        except Exception as exc:  # PortAudioError is a plain Exception
+            raise ValueError(f"microphone or speaker not available ({exc})") from exc
+
     def start_call(self, peer: Peer, opus: bool = False) -> None:
-        if peer.name.lower() in self.calls:
-            return
-        if self.voice_hub is None:
-            self.voice_hub = VoiceHub(self.settings, self.refresh_typing_status)
-        self.calls[peer.name.lower()] = VoiceCall(peer, self.voice_hub, opus)
-        key = self.settings.get("voice_ptt_key", "f12").upper()
-        activation = "always on" if self.settings.get("voice_mode") == "open" else f"hold {key} to talk"
+        with self.call_lock:
+            if peer.name.lower() in self.calls:
+                return
+            if getattr(peer, "gone", False):
+                raise ValueError("the room is closed")
+            if self.voice_hub is None:
+                self.voice_hub = self.open_voice()
+            self.calls[peer.name.lower()] = VoiceCall(peer, self.voice_hub, opus)
+        activation = "always on" if self.settings.get("voice_mode") == "open" else ptt_hint(self.settings.get("voice_ptt_key"))
         codec = "opus" if opus and wire_voice.libopus() else "pcm (their Wire is older)"
         say(f"voice call connected with {peer.name} ({codec}); {activation}, /hangup to end, /voice stats")
+        if self.settings.get("voice_mode") != "open" and ptt_note():
+            say(ptt_note())
         self.broadcast_voice_roster()
 
     def broadcast_voice_roster(self) -> None:
@@ -3030,6 +3812,7 @@ class Wire:
                     say(f"{name} is in this call; open a room with them (/open {name}) to hear each other")
                 continue
             if me < key:  # one side dials, so the two offers never cross
+                self.calls_asked[key] = time.monotonic()
                 other.send_voice_frame({"kind": "offer", "codecs": ["opus"], "mesh": True})
 
     def show_call_stats(self) -> None:
@@ -3040,35 +3823,99 @@ class Wire:
             say(line)
 
     def request_call(self, peer: Peer) -> None:
+        key, asked = peer.name.lower(), time.monotonic()
+        self.calls_asked[key] = asked
         peer.send_voice_frame({"kind": "offer", "codecs": ["opus"]})
         say(f"calling {peer.name}; waiting for them to accept")
 
+        def give_up() -> None:
+            if self.calls_asked.get(key) == asked:
+                self.calls_asked.pop(key, None)
+                say(f"\n{peer.name} did not answer")
+        timer = threading.Timer(CALL_WAIT, give_up)
+        timer.daemon = True
+        timer.start()
+
     def accept_call(self, peer: Peer) -> None:
-        if peer.name.lower() not in self.call_requests:
+        key = peer.name.lower()
+        if key not in self.call_requests:
             raise ValueError("no voice call request from that person")
-        self.call_requests.discard(peer.name.lower())
-        self.start_call(peer, opus=peer.name.lower() in self.opus_peers)
+        if key in self.calls_missed or time.monotonic() - self.call_requests[key] > CALL_ANSWER:
+            # They stopped waiting (told it did not work, or it took too long), so ask them.
+            if self.voice_hub is None:
+                self.open_voice().close()  # does it work by now?
+            self.call_requests.pop(key, None)
+            self.request_call(peer)
+            return
+        try:
+            self.start_call(peer, opus=key in self.opus_peers)
+        except ValueError as exc:
+            self.calls_missed.add(key)
+            peer.send_voice_frame({"kind": "end"})
+            raise ValueError(f"the call did not start: {exc}. Once that is fixed, /acceptcall {peer.name} calls them back") from exc
+        self.call_requests.pop(key, None)
         peer.send_voice_frame({"kind": "accept", "codecs": ["opus"]})
 
-    def end_call(self, peer: Peer, tell_peer: bool = True) -> None:
-        call = self.calls.pop(peer.name.lower(), None)
-        if call:
-            call.close()
-        if self.voice_hub and not self.calls:
-            self.voice_hub.close()
-            self.voice_hub = None
-            self.voice_mesh_allowed.clear()
-            self.voice_mesh_hinted.clear()
+    def end_call(self, peer: Peer, tell_peer: bool = True, why: str = "") -> None:
+        with self.call_lock:
+            self.calls_asked.pop(peer.name.lower(), None)
+            call = self.calls.pop(peer.name.lower(), None)
+            if call:
+                call.close()
+            if self.voice_hub and not self.calls:
+                self.voice_hub.close()
+                self.voice_hub = None
+                for key in self.voice_mesh_allowed:
+                    self.calls_asked.pop(key, None)
+                self.voice_mesh_allowed.clear()
+                self.voice_mesh_hinted.clear()
         if tell_peer:
             peer.send_voice_frame({"kind": "end"})
-        say(f"voice call with {peer.name} ended")
+        say(f"voice call with {peer.name} ended{why}")
+
+    def drop_call(self, peer: Peer) -> None:
+        """This connection is over, and with it a call or call request on it."""
+        key = peer.name.lower()
+        with self.call_lock:
+            peer.gone = True
+            if not any(table.get(key) not in (None, peer) for table in (self.peers, self.links)):
+                self.calls_asked.pop(key, None)
+                self.call_requests.pop(key, None)
+                self.calls_missed.discard(key)
+            call = self.calls.get(key)
+            if call and call.peer is peer:
+                self.end_call(peer, tell_peer=False, why=": the room closed")
+
+    def drop_connection(self, peer: Peer) -> None:
+        if peer.sock:
+            try:
+                peer.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            peer.sock.close()
+        self.drop_call(peer)
+
+    def hang_up(self) -> None:
+        """End the call in this room, or without one every call: no microphone without a way to turn it off."""
+        peer = self.peers.get(self.room or "")
+        if self.calls and (not peer or not {*self.calls, *self.calls_asked} & {peer.name.lower()}):
+            for call in list(self.calls.values()):
+                try:
+                    self.end_call(call.peer)
+                except OSError:
+                    pass  # the call is over here, they are just not told
+            return
+        if not peer:
+            raise ValueError("no active room")
+        self.end_call(peer)
 
     def handle_voice(self, peer: Peer, packet: dict) -> None:
         frame = json.loads(peer.aead.decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-voice").decode("utf-8"))
         kind = frame.get("kind")
         opus = isinstance(frame.get("codecs"), list) and "opus" in frame["codecs"]
         if kind == "offer":
-            self.call_requests.add(peer.name.lower())
+            self.call_requests[peer.name.lower()] = time.monotonic()
+            self.calls_missed.discard(peer.name.lower())
             if opus:
                 self.opus_peers.add(peer.name.lower())
             if frame.get("mesh") is True and self.calls and peer.name.lower() in self.voice_mesh_allowed:
@@ -3077,11 +3924,22 @@ class Wire:
                 return
             say(f"\n{peer.name} wants a voice call. Type /acceptcall {peer.name} or /declinecall {peer.name}")
         elif kind == "accept":
-            self.start_call(peer, opus=opus)
+            asked = self.calls_asked.pop(peer.name.lower(), None)
+            if asked is not None and time.monotonic() - asked <= CALL_WAIT:
+                try:
+                    self.start_call(peer, opus=opus)
+                except ValueError as exc:
+                    say(f"\nthe call with {peer.name} did not start: {exc}")
+                    peer.send_voice_frame({"kind": "end"})
+            elif peer.name.lower() not in self.calls:
+                peer.send_voice_frame({"kind": "end"})  # not asked, or not any more
         elif kind == "end":
-            self.call_requests.discard(peer.name.lower())
+            asked = self.calls_asked.pop(peer.name.lower(), None) is not None
+            self.call_requests.pop(peer.name.lower(), None)
             if peer.name.lower() in self.calls:
                 self.end_call(peer, tell_peer=False)
+            elif asked:
+                say(f"\n{peer.name} did not take the call")
         elif kind == "roster":
             self.join_voice_mesh(peer, frame.get("names"))
         elif kind == "ping" and peer.name.lower() in self.calls:
@@ -3106,15 +3964,15 @@ class Wire:
         elif sub in ("input", "output") and len(pieces) == 2:
             self.set_voice_device(sub, pieces[1])
             if hub:
-                hub.engine.open_streams()
+                try:
+                    hub.engine.open_streams()
+                except Exception as exc:  # PortAudioError is a plain Exception
+                    raise ValueError(f"microphone or speaker not available ({exc})") from exc
         elif sub == "ptt" and len(pieces) == 2:
             if pieces[1].lower() == "off":
                 self.set_voice_mode("open")
                 return
-            key = parse_ptt_key(pieces[1])
-            self.settings["voice_ptt_key"] = pieces[1].lower()
-            if hub:
-                hub.ptt_key = key
+            self.change_settings(voice_ptt_key=check_ptt_key(pieces[1]))
             self.set_voice_mode("ptt")
         elif sub == "open":
             self.set_voice_mode("open")
@@ -3134,8 +3992,9 @@ class Wire:
             except ValueError as exc:
                 raise ValueError("use: /voice volume <name> <0-200>") from exc
             name = pieces[1].lower()
-            self.settings.setdefault("voice_volumes", {})[name] = percent
-            save_settings(self.settings)
+            with SETTINGS_LOCK:
+                self.change_settings(voice_volumes={**(self.settings.get("voice_volumes") or {}), name: percent})
+                self.sync_settings_soon()
             if hub and name in hub.engine.remotes:
                 hub.engine.remotes[name].volume = percent / 100.0
             say(f"voice volume for {pieces[1]}: {percent}%")
@@ -3147,15 +4006,72 @@ class Wire:
         if call:
             call.play(peer.aead.decrypt(unb64(packet["nonce"]), unb64(packet["data"]), b"wire-v1-audio"))
 
+    def want_room(self, name: str) -> int:
+        """Switch to this person when they connect. Returns the number of this request for forget_room."""
+        self.room_wanted, self.room_unanswered = name.lower(), False
+        self.room_ask += 1
+        return self.room_ask
+
+    def forget_room(self, name: str, ask: int) -> None:
+        """That request failed: a later connection from them does not switch the chat."""
+        if self.room_ask == ask and self.room_wanted == name.lower():
+            self.room_wanted, self.room_unanswered = "", False
+
+    def ask_room(self, name: str, packet: dict) -> None:
+        """Send /open or /accept to the directory."""
+        ask = self.want_room(name)
+        self.room_unanswered = True
+        self.room_asks[name.lower()] = RoomAsk(ask, ROOM_ERRORS[2:] if packet["type"] == "accept" else ROOM_ERRORS[:2])
+        try:
+            self.server_send(packet)
+        except Exception:
+            self.forget_room(name, ask)
+            self.room_asks.pop(name.lower(), None)
+            raise
+
+    def room_answered(self, name: object) -> None:
+        asked = self.room_asks.get(str(name).lower())
+        if self.room_wanted == str(name).lower() or asked and asked.number == self.room_ask:
+            self.room_unanswered = False
+
+    def room_not_asked(self, message: str = "") -> None:
+        """The last /open or /accept did not get through: the directory said so, or (without a message) is gone."""
+        self.forget_room(self.room_wanted, self.room_ask)
+        for name, asked in list(self.room_asks.items()):
+            if asked.number == self.room_ask:
+                if not message:
+                    self.room_asks.pop(name, None)
+                elif message in asked.refusal:
+                    # The error does not say whom it is about. "waiting" may still follow and put this right.
+                    asked.refused = True
+
+    def room_agreed(self, name: str) -> bool:
+        """The directory says a room with this person is agreed on. True if we asked for it."""
+        asked = self.room_asks.get(name.lower())
+        if not asked or asked.refused:
+            return False
+        asked.agreed = True
+        return True
+
     def attach(self, peer: Peer) -> None:
         old = self.peers.get(peer.name.lower())
-        if old and old.sock:
-            old.sock.close()
         self.peers[peer.name.lower()] = peer
-        if self.room is None:
-            self.room = peer.name.lower()
+        if old and old is not peer:
+            self.drop_connection(old)
+        key = peer.name.lower()
+        asked = self.room_asks.get(key)
+        if asked and asked.agreed:  # not one typed since, which the other side has yet to answer
+            self.room_asks.pop(key, None)
+        self.requests.pop(key, None)
+        if self.room_wanted == key:
+            self.room, self.group_room, self.room_wanted = key, None, ""
+        elif self.room is None:
+            self.room = key
         say(f"connected: {peer.name}  fingerprint: {fingerprint(peer.public_key)}")
-        say(f"room open: {peer.name} (type normally; /help for commands)")
+        if self.room == key and not self.group_room:
+            say(f"room open: {peer.name} (type normally; /help for commands)")
+        else:
+            say(f"room ready: {peer.name} (/room {peer.name} to switch to it)")
         self.show_history(peer.name)
         restart_blank_prompt_after_background_output()
         redraw_prompt()
@@ -3283,6 +4199,10 @@ class Wire:
             return
         message_id = packet.get("id") if valid_transfer_id(packet.get("id")) else uuid.uuid4().hex
         reply_to = packet.get("reply_to") if valid_transfer_id(packet.get("reply_to")) else None
+        if self.already_received(peer.name, message_id):
+            # Its receipt got lost with a dropped connection, so they sent it again: answer, but show it once.
+            peer.send_control({"kind": "message_read", "id": message_id})
+            return
         self.record_history(peer.name, peer.name, text, message_id, reply_to)
         # Wire renders incoming room messages immediately, so that is the
         # honest moment to acknowledge them as read. One receipt is enough:
@@ -3294,6 +4214,20 @@ class Wire:
         redraw_prompt()
         if self.notifications_allowed():
             toast(f"new message from {peer.name}")
+
+    def already_received(self, name: str, message_id: str) -> bool:
+        """True when this person's message was shown before (also before a restart, if history is kept)."""
+        key = name.lower()
+        seen = self.received_ids.get(key)
+        if seen is None:
+            seen = self.received_ids[key] = {str(record.get("id")): None for record in self.read_history(name)[-1000:]
+                                             if str(record.get("from", "")).lower() == key}
+        if message_id in seen:
+            return True
+        seen[message_id] = None
+        while len(seen) > 1000:
+            del seen[next(iter(seen))]
+        return False
 
     def apply_message_control(self, peer: Peer, control: dict) -> None:
         message_id = control.get("id")
@@ -3352,8 +4286,10 @@ class Wire:
             except OSError:
                 pass
             self.pause_peer_files(peer)
+            self.drop_call(peer)
             if not self.closing.is_set() and (was_room or not link):
                 say(f"\n{peer.name} disconnected")
+                self.drop_unanswered_shares(peer)
 
     # -- peer-to-peer connections ------------------------------------------
     def p2p_allowed(self, name: str) -> bool:
@@ -3370,15 +4306,28 @@ class Wire:
         return None
 
     def p2p_expect(self, name: str, public: bytes, purpose: str) -> threading.Event:
+        """Let this person connect. Whoever waits for the event calls p2p_give_up when nobody came."""
         with self.p2p_lock:
             entry = self.p2p_expected.get(name.lower())
-            if entry and entry["public"] == public:
-                if purpose == "room":
-                    entry["purpose"] = "room"
-                return entry["event"]
-            entry = {"public": public, "purpose": purpose, "event": threading.Event()}
-            self.p2p_expected[name.lower()] = entry
+            if not entry or entry["public"] != public:
+                entry = {"public": public, "purpose": purpose, "event": threading.Event(), "waiting": []}
+                self.p2p_expected[name.lower()] = entry
+            if purpose == "room":
+                entry["purpose"] = "room"
+            entry["waiting"].append(purpose)
             return entry["event"]
+
+    def p2p_give_up(self, name: str, event: threading.Event, purpose: str) -> bool:
+        """One attempt timed out; they stay expected while another one waits. True if that is for a room."""
+        with self.p2p_lock:
+            entry = self.p2p_expected.get(name.lower())
+            if not entry:
+                return False
+            if entry["event"] is event:
+                entry["waiting"].remove(purpose)
+                if not entry["waiting"]:
+                    self.p2p_expected.pop(name.lower())
+            return "room" in entry["waiting"]
 
     def p2p_handshake(self, name: str, sock) -> Peer:
         """Run Wire's signed v3 handshake over a fresh data channel.
@@ -3394,6 +4343,7 @@ class Wire:
         return peer
 
     def p2p_ready(self, name: str, sock) -> None:
+        event = None
         try:
             with self.p2p_lock:
                 entry = self.p2p_expected.get(name.lower())
@@ -3403,15 +4353,17 @@ class Wire:
                     raise ValueError("unexpected peer-to-peer connection")
                 public, _ = self.verify_directory_peer(name, member.get("public"), member.get("sign_public"),
                                                        member.get("identity_signature"))
-                self.p2p_expect(name, public, "link")
+                event = self.p2p_expect(name, public, "link")
                 with self.p2p_lock:
-                    entry = self.p2p_expected.get(name.lower())
+                    entry = self.p2p_expected[name.lower()]
             peer = self.p2p_handshake(name, sock)
             if not hmac.compare_digest(peer.public_key, entry["public"]):
                 raise ValueError("peer key does not match the directory")
             self.p2p_bind_voice(peer, sock)
         except Exception as exc:
             sock.close()
+            if event:
+                self.p2p_give_up(name, event, "link")
             if not self.closing.is_set() and not isinstance(exc, (ConnectionError, OSError)):
                 say(f"connection refused: {safe_terminal_text(exc)}")
             return
@@ -3420,7 +4372,8 @@ class Wire:
                 self.p2p_expected.pop(name.lower(), None)
         if getattr(sock, "relayed", False):
             say(f"no direct path to {peer.name}; using the encrypted TURN relay (it cannot read your messages)")
-        if entry["purpose"] == "room":
+        # A new connection from someone in a room here means they have lost the old one.
+        if entry["purpose"] == "room" or peer.name.lower() in self.peers:
             self.links.pop(peer.name.lower(), None)
             self.attach(peer)
         else:
@@ -3451,28 +4404,50 @@ class Wire:
     def p2p_incoming(self, name: str, sock) -> None:
         self.p2p_ready(name, sock)
 
-    def p2p_dial(self, name: str) -> None:
+    def p2p_dial(self, name: str, again: bool = False) -> None:
         try:
-            sock = self.p2p.connect(name, timeout=P2P_CONNECT_SECONDS - 5)
+            sock = self.p2p.connect(name, timeout=P2P_CONNECT_SECONDS - 5, again=again)
         except Exception:
             return
         self.p2p_ready(name, sock)
 
-    def open_p2p_room(self, name: str, public_value: str, sign_public_value: str, identity_signature: str) -> None:
-        """Turn a directory "accepted" into a direct, encrypted room."""
-        public, _ = self.verify_directory_peer(name, public_value, sign_public_value, identity_signature)
+    def room_accepted(self, name: str, public_value: str, sign_public_value: str, identity_signature: str) -> None:
+        """Turn a directory "accepted" into a direct, encrypted room.
+
+        Runs on the directory reader thread up to p2p_expect: the friend's
+        offer can be the very next packet, and it is dropped unless we already
+        expect them. Only the slow part goes to a worker."""
+        ask = self.room_ask
+        try:
+            public, _ = self.verify_directory_peer(name, public_value, sign_public_value, identity_signature)
+        except Exception as exc:
+            self.forget_room(name, ask)
+            reason = safe_terminal_text(exc) or "the directory sent a bad signature"
+            say(f"\nroom with {safe_terminal_text(name)} refused: {reason}")
+            return
         link = self.links.pop(name.lower(), None)
         if link and link.sock and not getattr(link.sock, "closed", False):
-            self.attach(link)
+            self.start_worker(self.attach, link)
             return
-        event = self.p2p_expect(name, public, "room")
+        self.start_worker(self.open_p2p_room, name, self.p2p_expect(name, public, "room"), ask)
+
+    def open_p2p_room(self, name: str, event: threading.Event, ask: int) -> None:
         if self.p2p and self.p2p.offers_to(name):
-            self.p2p_dial(name)
+            # Both sides have just agreed on the room, so an earlier call that
+            # is still unanswered was probably lost.
+            self.p2p_dial(name, again=True)
+        elif self.p2p and not event.wait(P2P_RING_SECONDS) and not self.closing.is_set():
+            # They should have called by now. They do not if they still see an
+            # old group connection to us, so ask; ignored if they are at it.
+            try:
+                self.p2p.ring(name)
+            except (OSError, ConnectionError):
+                pass
         if event.wait(P2P_CONNECT_SECONDS) or self.closing.is_set():
             return
-        with self.p2p_lock:
-            self.p2p_expected.pop(name.lower(), None)
-        say(f"connection refused: could not reach {safe_terminal_text(name)} peer-to-peer")
+        self.forget_room(name, ask)
+        if not self.p2p_give_up(name, event, "room"):
+            say(f"connection refused: could not reach {safe_terminal_text(name)} peer-to-peer")
 
     def ensure_link(self, member: dict) -> Peer:
         name = str(member.get("name", ""))
@@ -3489,12 +4464,15 @@ class Wire:
         if self.p2p.offers_to(name):
             self.p2p_dial(name)
         else:
-            self.p2p.ring(name)
+            try:
+                self.p2p.ring(name)
+            except (OSError, ConnectionError):
+                self.p2p_give_up(name, event, "link")
+                raise
         event.wait(P2P_CONNECT_SECONDS)
         peer = self.peers.get(key) or self.links.get(key)
         if not peer:
-            with self.p2p_lock:
-                self.p2p_expected.pop(key, None)
+            self.p2p_give_up(name, event, "link")
             raise ConnectionError(f"could not reach {name} peer-to-peer")
         return peer
 
@@ -3583,6 +4561,10 @@ class Wire:
         if self.server:
             self.server.close()
             self.server = None
+        with SETTINGS_LOCK:
+            self.sync_met = False
+        if str(host).lower() in LOCAL_HOSTS and int(port) == DEFAULT_DIRECTORY_PORT:
+            LOCAL_DIRECTORY.ensure()
         sock, tls_public = open_directory_socket(str(host), int(port), timeout=8)
         self.directory_public = tls_public
         try:
@@ -3600,6 +4582,7 @@ class Wire:
                 raise ConnectionError(reply.get("message", "directory rejected login"))
             self.turn_configured = configure_turn(reply.get("turn"))
             sock.settimeout(None)
+            self.settings_sent.clear()
             self.server = sock
             if self.p2p:
                 self.p2p.close()
@@ -3644,6 +4627,7 @@ class Wire:
             raise ValueError("close the active chat with /exit before switching servers")
         old = load_directory_config()
         save_directory_config(mode, host, port)
+        self.room_asks.clear()  # the same name is somebody else there
         if not self.name:
             say(f"{mode} server saved: {host}:{port}; log in to connect")
             return
@@ -3769,7 +4753,12 @@ class Wire:
                     name, public, sign_public_value, identity_signature = packet["from"], packet["public"], packet.get("sign_public"), packet.get("identity_signature")
                     if not isinstance(sign_public_value, str) or not isinstance(identity_signature, str):
                         raise ValueError("directory sent an unsigned identity")
-                    self.verify_directory_peer(name, public, sign_public_value, identity_signature)
+                    try:
+                        self.verify_directory_peer(name, public, sign_public_value, identity_signature)
+                    except ValueError as exc:
+                        # One refused person must not cost us the directory connection.
+                        say(f"\nignored room request from {safe_terminal_text(name)}: {safe_terminal_text(exc)}")
+                        continue
                     if self.is_blocked(name):
                         say(f"\nignored room request from blocked user {name}")
                         continue
@@ -3777,6 +4766,10 @@ class Wire:
                     say(f"\n{name} wants to open a room. Type: accept {name}")
                     redraw_prompt()
                 elif kind == "waiting":
+                    self.room_answered(packet["to"])
+                    asked = self.room_asks.get(str(packet["to"]).lower())
+                    if asked:
+                        asked.refused = False
                     say(f"waiting for {packet['to']} to accept")
                 elif kind == "discover":
                     users = packet.get("users", [])
@@ -3873,7 +4866,8 @@ class Wire:
                 elif kind == "sync_state":
                     self.apply_sync_state(packet)
                 elif kind == "sync_saved":
-                    pass
+                    if packet.get("kind") == "settings":
+                        self.settings_saved()
                 elif kind == "server_stats":
                     uptime = int(packet.get("uptime", 0))
                     say("\nWIRE SERVER STATUS")
@@ -3881,20 +4875,35 @@ class Wire:
                     say(f"online {packet.get('online', 0)}; accounts {packet.get('accounts', 0)}; groups {packet.get('groups', 0)}")
                     say(f"queued packets {packet.get('queued_packets', 0)}; TURN {'enabled' if packet.get('turn') else 'disabled'}")
                 elif kind == "accepted":
-                    if self.is_blocked(packet["name"]):
+                    self.room_answered(packet["name"])
+                    try:
+                        blocked = any(item.lower() == packet["name"].lower() for item in self.contacts()["blocked"])
+                    except UnreadableFile as exc:
+                        self.forget_room(packet["name"], self.room_ask)
+                        say(f"ignored room from {safe_terminal_text(packet['name'])}: {exc}")
+                        continue
+                    if blocked:
+                        self.forget_room(packet["name"], self.room_ask)
                         say(f"ignored room from blocked user {packet['name']}")
                         continue
-                    self.start_worker(self.open_p2p_room, packet["name"], packet["public"], packet["sign_public"], packet["identity_signature"])
+                    if not self.room_agreed(packet["name"]):
+                        say(f"ignored room from {safe_terminal_text(packet['name'])}: you did not ask for it (/open {safe_terminal_text(packet['name'])})")
+                        continue
+                    self.room_accepted(packet["name"], packet["public"], packet["sign_public"], packet["identity_signature"])
                 elif kind == "p2p_signal":
                     sender = packet.get("from")
                     if self.p2p and isinstance(sender, str) and not self.is_blocked(sender):
                         self.p2p.handle_signal(sender, packet)
                 elif kind == "error":
                     message = str(packet.get("message", "error"))
+                    if self.room_unanswered and message in ROOM_ERRORS:
+                        self.room_not_asked(message)
                     say(f"directory: {safe_terminal_text(message)}")
         except Exception as exc:
             if self.server is sock:
                 self.server = None
+                if self.room_unanswered:  # lost with the connection
+                    self.room_not_asked()
                 if not isinstance(exc, (ConnectionError, OSError)):
                     report_background_failure("username directory connection", exc)
                 if not self.closing.is_set():
@@ -3952,7 +4961,12 @@ class Wire:
 
     def connect(self, expected: str, host: str, port: int) -> None:
         self.require_login()
-        sock = socket.create_connection((host, port), timeout=12)
+        ask = self.want_room(expected)
+        try:
+            sock = socket.create_connection((host, port), timeout=12)
+        except Exception:
+            self.forget_room(expected, ask)
+            raise
         try:
             mine = self.hello()
             send_frame(sock, mine)
@@ -3961,11 +4975,17 @@ class Wire:
             sock.settimeout(None)
             self.attach(peer)
         except Exception:
+            self.forget_room(expected, ask)
             sock.close()
             raise
 
     def close(self) -> None:
         self.closing.set()
+        if self.sync_soon or self.preferences_soon:
+            # A setting changed just now; do not wait long for a dead connection.
+            last = threading.Thread(target=self.sync_soon_now, daemon=True)
+            last.start()
+            last.join(1)
         for timer in self.typing_timers.values():
             timer.cancel()
         self.typing_timers.clear()
@@ -4036,12 +5056,8 @@ class Wire:
             return
         self.room = None
         peer = self.peers.pop(room_name, None)
-        if peer and peer.sock:
-            try:
-                peer.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            peer.sock.close()
+        if peer:
+            self.drop_connection(peer)
         say("chat closed")
 
 
@@ -4129,7 +5145,7 @@ HELP_SECTIONS = [
         ("/share accept|decline <code>", "Answer a screen-share request."),
         ("/share pause|resume", "Freeze or continue your outgoing picture."),
         ("/share stats", "fps, encoder, bitrate, loss and latency."),
-        ("/share stop", "End the share (/share close works too)."),
+        ("/share stop", "End your share, or stop watching theirs (/share close works too)."),
     ]),
     ("GROUPS", [
         ("/group list", "Your groups and who is online."),
@@ -4146,6 +5162,7 @@ HELP_SECTIONS = [
         ("/friends", "Friends, who is online, pending requests."),
         ("/friend add|accept|decline|remove <name>", "Manage friends."),
         ("/block|unblock <name>", "Block someone; /blocked lists them."),
+        ("/contacts reset", "Start a new contacts file if the old one cannot be read."),
         ("/identity", "Your own safety fingerprint."),
         ("/fingerprint <name>", "Someone else's fingerprint."),
         ("/safety <name>", "Safety number shared with a connected friend."),
@@ -4225,6 +5242,8 @@ monitor through PipeWire or PulseAudio. Wayland needs wf-recorder.""",
   /voice ptt off                 always on: sends only while you speak
   /voice devices                 list microphones and speakers
   /voice input 3 | output 5      choose devices (unplugged headset falls back)
+On Wayland the push-to-talk key only works while an X11 window has the focus,
+and without XWayland not at all. /voice ptt off works everywhere.
 Echo cancellation, noise removal and auto volume are in /settings.""",
     "history": """/history <name> [ids]
 
@@ -4288,8 +5307,17 @@ def main() -> None:
         print(render_help(" ".join(sys.argv[2:])))
         return
     enable_terminal_color()
+    global LOCAL_DIRECTORY
+    LOCAL_DIRECTORY = LocalDirectory()
     if local_directory_requested():
-        ensure_local_directory()
+        LOCAL_DIRECTORY.ensure(starting=True)
+    try:
+        run_client()
+    finally:
+        LOCAL_DIRECTORY.stop()
+
+
+def run_client() -> None:
     app = Wire()
     print(f"wire  {wire_version()}\ntype /help")
     # Do not make startup depend on GitHub being reachable. The background
@@ -4350,6 +5378,8 @@ def main() -> None:
             # A room is normal chat: plain text goes straight to the active person.
             # Prefix commands with / while inside a room, for example /leave.
             room_peer = app.peers.get(app.room or "")
+            if not line.startswith("/") and (app.group_room or room_peer):
+                app.room_wanted = ""  # they went on writing here, so do not switch under their fingers
             if app.group_room and not line.startswith("/"):
                 try:
                     app.send_group_message(app.group_room, line)
@@ -4385,7 +5415,11 @@ def main() -> None:
                 elif command == "signup":
                     app.signup(argument or input("username: ").strip())
                 elif command == "login":
-                    app.login(argument or input("username: ").strip())
+                    name = argument or input("username: ").strip()
+                    if app.name and name.lower() != app.name.lower():
+                        # The open rooms belong to this account: the others would go on seeing its name.
+                        raise ValueError(f"signed in as {app.name}; type /logout first")
+                    app.login(name)
                 elif command == "private":
                     if not argument:
                         configured = load_directory_config()
@@ -4421,6 +5455,10 @@ def main() -> None:
                 elif command == "unblock":
                     app.edit_contact("blocked", argument, add=False)
                     print(f"unblocked: {argument}")
+                elif command == "contacts":
+                    if argument.strip().lower() != "reset":
+                        raise ValueError("use: /contacts reset (starts a new contacts file when the old one cannot be read)")
+                    app.reset_contacts()
                 elif command == "blocked":
                     print("\n".join(app.contacts()["blocked"]) or "no blocked users")
                 elif command == "history":
@@ -4452,6 +5490,7 @@ def main() -> None:
                             raise ValueError(f"no group named {pieces[1]}; /group list shows yours")
                         app.group_room = group["name"].lower()
                         app.room = None
+                        app.room_wanted = ""
                         print(f"group open: {group['name']} (type normally; /group leave {group['name']} to leave)")
                         app.show_group_members(group)
                         app.show_history(f"group-{group['name']}")
@@ -4590,14 +5629,11 @@ def main() -> None:
                     peer = app.peers.get(argument.lower())
                     if not peer:
                         raise ValueError("that person is not in a room")
-                    app.call_requests.discard(peer.name.lower())
+                    app.call_requests.pop(peer.name.lower(), None)
                     peer.send_voice_frame({"kind": "end"})
                     print("voice call declined")
                 elif command == "hangup":
-                    room_peer = app.peers.get(app.room or "")
-                    if not room_peer:
-                        raise ValueError("no active room")
-                    app.end_call(room_peer)
+                    app.hang_up()
                 elif command == "server":
                     pieces = argument.split()
                     if pieces == ["stats"]:
@@ -4607,16 +5643,20 @@ def main() -> None:
                 elif command == "open":
                     if not argument:
                         raise ValueError("use: open <username>")
+                    if app.name:
+                        app.contacts()  # says so when the block list cannot be read
                     if app.is_blocked(argument):
                         raise ValueError("unblock that user before opening a room")
-                    app.server_send({"type": "open", "to": argument})
+                    app.ask_room(argument, {"type": "open", "to": argument})
                 elif command == "accept":
+                    if app.name:
+                        app.contacts()  # says so when the block list cannot be read
                     if app.is_blocked(argument):
                         raise ValueError("unblock that user before accepting")
                     public = app.requests.get(argument.lower())
                     if not public:
                         raise ValueError("no pending request from that user")
-                    app.server_send({"type": "accept", "from": argument})
+                    app.ask_room(argument, {"type": "accept", "from": argument})
                 elif command == "listen":
                     app.listen(int(argument or PORT))
                 elif command == "connect":
@@ -4642,6 +5682,7 @@ def main() -> None:
                         raise ValueError("not connected to that user")
                     app.room = peer.name.lower()
                     app.group_room = None
+                    app.room_wanted = ""
                     print(f"room open: {peer.name}")
                 elif command == "leave":
                     if app.group_room:

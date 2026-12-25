@@ -68,7 +68,7 @@ The Rust version becomes wire 2.0. What is left, from the code, the notes and th
 
 - The way from 1.x: `/update` there installs a Python commit and cannot bring anybody a Rust program. It needs a last 1.x that installs 2.0, and a decision what `wire` starts afterwards (now the program is called `wire-rs`).
 - Release files: a workflow that builds both programs, names them as the installers expect, adds the `.sha256` files and signs. Today the checksum lies next to the file, so it does not protect against a changed release; the signed manifest covers only Python commits.
-- Merge `main` (license, `/open` and `/accept` a second time), version 2.0.0, README and changelog, licenses of all crates and Cisco's file.
+- Version 2.0.0, README and changelog, licenses of all crates and Cisco's file.
 - Notifications on Windows are not written.
 - Watching a share on X11 is not written; on GNOME and KDE it was not tried (a container would do).
 - A security review of what came after 2026-12-22, and a long run with the threads of the handover.

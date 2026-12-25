@@ -1,5 +1,125 @@
 # Changelog
 
+## 1.9.0
+
+A big round of fixes. The short version:
+
+- Rooms and calls only start with people you asked or accepted.
+- `/open` and `/accept` can be typed again after a try that failed, and both of you
+  can share your screens at the same time.
+- Your microphone goes off when it should: when you let go of the push-to-talk key,
+  hang up, or lose the connection.
+- A damaged file is never saved over, and settings changed on one device no longer
+  get lost on the way to your others.
+
+Wire 1.9.0 still talks to 1.8 and to the server you already use. Everything in detail:
+
+- You can share your screen while watching the other person's.
+- `/share stop` ends only your own share and leaves theirs open. When you are not
+  sharing, it closes the share you are watching.
+- After the other side vanished during your share, `/share` works again without
+  `/share stop` first.
+- A message that is sent again after a dropped connection is shown once.
+- `/open` or `/accept` typed again while the first try is still running now starts
+  over. Before, the second try hung on the lost first one and usually failed too.
+- `/login` with another name while signed in asks you to `/logout` first. Before,
+  open rooms stayed open and the others still saw the old name.
+- A contacts or history file that cannot be read is no longer treated as empty
+  and saved over. Wire tells you, saves a copy next to it
+  (`<file>.unreadable-...`), and leaves the bytes alone. Damaged history: new
+  messages start a new file. Damaged contacts: new rooms are refused, because
+  safety keys cannot be checked; put back a good copy or type `/contacts reset`.
+- The same goes for the saved server identities (`directory-keys.json`).
+- A damaged `settings.json` was silently replaced with default settings. Wire now
+  tells you and keeps the old file as `settings.json.unreadable-...`. If the file
+  cannot be opened at all it is left alone, and defaults are not sent to your
+  other devices.
+- Changing a setting before the first sign-in on a new install, or after a damaged
+  `settings.json`, no longer replaces the settings on your other devices with
+  defaults. Your synced settings are used, with the ones you changed on top.
+- A setting changed while signed out now reaches your other devices at the next
+  sign-in instead of waiting for another change.
+- A setting changed right after signing in, before your synced settings have
+  arrived, no longer overwrites a newer copy from another device.
+- `/voice volume <name> <n>` now reaches your other devices within about a second.
+  Before, it waited for the next setting change or sign-in.
+- A setting changed at the very moment your synced settings arrive is no longer
+  lost. During a call, settings that arrive from another device no longer cut the
+  call off from later changes to your voice settings.
+- Holding an arrow key in `/settings` sends the changes together, about once a
+  second and when you close the menu. With a fast key repeat the directory used to
+  drop the connection.
+- Voice settings that arrive from another device during a call (noise removal, echo
+  cancellation, auto volume, a person's volume, the push-to-talk key) now apply to
+  that call.
+- Changing the push-to-talk key while holding the old one no longer leaves the
+  microphone on, and changing voice processing during a call keeps the measured
+  sound delay that echo cancellation needs.
+- A push-to-talk key set on another device that does not exist here (F21 to F24 on
+  Linux, for example) no longer stops calls from starting. Wire uses F12 on this
+  device, says so, and leaves the saved key alone.
+- `/settings` shows the push-to-talk key you set instead of always F12.
+- Push-to-talk with a letter, digit, symbol or Tab: pressing Shift while talking no
+  longer leaves the microphone on after you let go, and the key also works while
+  Shift is down.
+- `/acceptcall` without a working microphone or speaker no longer closes Wire. It
+  says what is wrong, the caller sees that you did not take the call, and
+  `/acceptcall` calls them back once it works. A declined call is shown too.
+- A room only opens with someone you asked with `/open` or answered with `/accept`.
+  Anything else is ignored, and Wire says so in one line.
+- A call only connects if you called that person or accepted their call. Before, a
+  modified Wire in an open room could turn on your microphone by itself.
+- A call that fails to start no longer keeps the microphone open.
+- Push-to-talk on Linux: letting go of the key could go unnoticed, with the
+  microphone left on, while the focus was in an X11 window that does not listen for
+  it, or when the X server went away. Wire now checks that the key is still down.
+- Push-to-talk on Wayland only works while an X11 (XWayland) window has the focus.
+  Wire now says so when a call starts and when you choose push-to-talk.
+- A call ends when its room closes or the connection is lost for good. Before, the
+  microphone stayed open. `/hangup` without an open room ends every call.
+- Blocking someone closes the open connection with them.
+- A call request runs out after 90 seconds and the caller is told. Before, an answer
+  hours later still turned on the caller's microphone. `/acceptcall` after that calls
+  them back.
+- Voice calls work without an X server (Wayland without XWayland). Before, Wire said
+  voice support was not installed. Only push-to-talk needs X: Wire says that it does
+  not work there and keeps the microphone off until you type `/voice ptt off`.
+- `/accept` and `/open` switch to that person when another chat or a group is open.
+  Before, Wire said "room open" but went on sending what you typed to the old chat.
+  If you go on writing there before they connect, you stay, and Wire says
+  `/room <name>` switches.
+- When `/connect`, `/open` or `/accept` fails, Wire no longer waits for that person.
+  Before, a much later connection from them still switched the chat.
+- `/voice ptt <key>` also refuses a key that does not exist where Wire cannot read
+  the keyboard. Before, a typo was saved there and sent to your other devices.
+- Opening a room with someone from a group who had just restarted Wire or lost the
+  network could end in a dead room, or in "could not reach", until `/open` was typed
+  again. A screen share from them was then refused.
+- `/share accept` and `/file accept` without an open room no longer use up the
+  request; it can be accepted once the room is open.
+- Two people connecting at the same moment could lose one saved safety key.
+- A room request from someone whose key changed no longer drops the directory
+  connection.
+- A friend's connection offer that arrived right after they accepted could be
+  dropped, ending in "could not reach" after 45 seconds or more.
+- With a private server on this machine at another port, Wire no longer starts a
+  second server of its own on 47666. When it does start one (localhost:47666 or
+  `WIRE_LOCAL_DIRECTORY=1`), it listens on this machine only, unless `WIRE_HOST`
+  is set, and stops when Wire exits.
+- Several Wires on one machine can share that server: when the one that started it
+  exits, another one starts it again and reconnects within a few seconds. It stops
+  with the last one. A server you run yourself is never replaced.
+- A Wire that is killed or crashes no longer leaves that server running.
+
+Server 1.6.1 and 1.6.2 (for people who run their own):
+
+- A phone that lost its network can sign in again within seconds. Before, the dead
+  connection could keep its name taken for hours.
+- Two people signing up for the same new name at the same moment: one gets it, the
+  other is told that it is taken.
+- Everyone has to accept before they are in a group, also when the invitation comes
+  from a very old Wire.
+
 ## 1.8.1
 
 Fixes from the laptop full test (live multi-client harness in `tests/harness.py`,
