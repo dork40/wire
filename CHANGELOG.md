@@ -55,6 +55,8 @@
 - `/acceptcall` without a working microphone or speaker no longer closes Wire. It
   says what is wrong, the caller sees that you did not take the call, and
   `/acceptcall` calls them back once it works. A declined call is shown too.
+- A room only opens with someone you asked with `/open` or answered with `/accept`.
+  Anything else is ignored, and Wire says so in one line.
 - A call only connects if you called that person or accepted their call. Before, a
   modified Wire in an open room could turn on your microphone by itself.
 - A call that fails to start no longer keeps the microphone open.

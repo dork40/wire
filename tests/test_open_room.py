@@ -52,9 +52,9 @@ class LostLinkTests(test_p2p.TwoClients):
 
     def open_between(self, asks, answers, seconds=40):
         answers.requests.clear()
-        asks.server_send({"type": "open", "to": answers.name})
+        asks.ask_room(answers.name, {"type": "open", "to": answers.name})
         test_p2p.wait_until(lambda: asks.name in answers.requests, message="room request")
-        answers.server_send({"type": "accept", "from": asks.name})
+        answers.ask_room(asks.name, {"type": "accept", "from": asks.name})
         test_p2p.wait_until(lambda: answers.name in asks.peers and asks.name in answers.peers, seconds, "room")
 
     def check_room(self, one, other):
@@ -101,9 +101,9 @@ class LostLinkTests(test_p2p.TwoClients):
         lost = threading.Event()
         with mock.patch.object(self.bob.p2p, "handle_signal", lambda *_args: lost.set()):
             self.bob.requests.clear()
-            self.alice.server_send({"type": "open", "to": "bob"})
+            self.alice.ask_room("bob", {"type": "open", "to": "bob"})
             test_p2p.wait_until(lambda: "alice" in self.bob.requests, message="room request")
-            self.bob.server_send({"type": "accept", "from": "alice"})
+            self.bob.ask_room("alice", {"type": "accept", "from": "alice"})
             self.assertTrue(lost.wait(20), "alice did not call")
         self.open_between(self.alice, self.bob, 20)
         self.check_room(self.alice, self.bob)
