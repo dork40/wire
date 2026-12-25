@@ -10,6 +10,9 @@ use wire_core::{Error, Result, printable};
 use wire_p2p::client::Client;
 use wire_voice::device::{self, Choice, Info, Running};
 use wire_voice::engine::{self, Effects, Engine};
+use wire_voice::sounds::Playing;
+
+use crate::notify;
 
 pub const USAGE: &str = "use: /voice stats | devices | input <n> | output <n> | mode open|ptt | ptt off | talk on|off | mute | unmute | \
 deafen | undeafen | volume <name> <0-200> | echo on|off | noise 0-3 | gain on|off";
@@ -65,6 +68,7 @@ pub struct Calls {
     muted: bool,
     deafened: bool,
     talking: bool,
+    ringing: Option<Playing>,
 }
 
 struct Settings {
@@ -117,8 +121,25 @@ impl Calls {
             muted: false,
             deafened: false,
             talking: false,
+            ringing: None,
         };
         (calls, receiver)
+    }
+
+    pub fn active(&self) -> bool {
+        self.call.is_some() || !self.asked.is_empty()
+    }
+
+    /// The microphone is on.
+    pub fn connected(&self) -> bool {
+        self.call.is_some()
+    }
+
+    /// Quiet, as soon as nobody waits for an answer or one has been given.
+    fn answered(&mut self) {
+        if self.offered.is_empty() || self.connected() {
+            self.ringing = None;
+        }
     }
 
     /// Asks these people. Those already in the call are left out.
@@ -147,12 +168,14 @@ impl Calls {
         // When there is no microphone the offer stays, and the other side is not told a lie.
         self.join(client, name, opus).await?;
         self.offered.remove(&key);
+        self.answered();
         client.voice_signal(name, VoiceSignal::Accept { opus: true }).await?;
         self.tell_everyone(client).await
     }
 
     pub async fn decline(&mut self, client: &Client, name: &str) -> Result<()> {
         self.offered.remove(&name.to_lowercase()).ok_or(Error::Invalid("no voice call request from that person"))?;
+        self.answered();
         client.voice_signal(name, VoiceSignal::End).await?;
         say!("voice call declined");
         Ok(())
@@ -193,6 +216,9 @@ impl Calls {
                 if self.waiting_for(&key) || (mesh && self.call.is_some() && self.mesh.contains(&key)) {
                     return self.accept(client, peer).await;
                 }
+                // A second caller only writes: everybody in the call would hear the ringing.
+                self.ringing = if self.connected() { None } else { notify::ring() };
+                notify::toast(&format!("{peer} is calling"));
                 say!("{peer} wants a voice call. Type /acceptcall {peer} or /declinecall {peer}");
             }
             VoiceSignal::Accept { opus } if self.waiting_for(&key) => {
@@ -228,6 +254,7 @@ impl Calls {
             }
             _ => {}
         }
+        self.answered();
         Ok(())
     }
 
@@ -348,6 +375,7 @@ impl Calls {
     /// The connection with this person is gone.
     pub async fn peer_left(&mut self, name: &str) {
         self.offered.remove(&name.to_lowercase());
+        self.answered();
         self.leave(name).await;
     }
 
@@ -373,11 +401,6 @@ impl Calls {
             }
         }
     }
-
-    pub fn active(&self) -> bool {
-        self.call.is_some() || !self.asked.is_empty()
-    }
-
     /// Who is speaking, for the line above the prompt. Empty without a call.
     pub fn label(&self) -> String {
         let Some(call) = &self.call else { return String::new() };

@@ -9,6 +9,7 @@ pub mod engine;
 pub mod jitter;
 pub mod mixer;
 pub mod packet;
+pub mod sounds;
 pub mod speech;
 pub mod system;
 

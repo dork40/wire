@@ -77,8 +77,8 @@ impl Drop for Speech {
     }
 }
 
-/// How much of a virtual speaker's sound has each of these pitches, 0 to 1. Listens for two seconds, keeps nothing.
-fn heard(speaker: &str, pitches: &[f32]) -> Vec<f32> {
+/// Two seconds of what a virtual speaker plays.
+fn listen(speaker: &str) -> Vec<f32> {
     let device = format!("--device={speaker}.monitor");
     let words = ["--record", &device, "--rate=48000", "--channels=1", "--format=s16le", "--latency-msec=40"];
     let mut recorder = Command::new("pacat").args(words).stdout(Stdio::piped()).spawn().unwrap();
@@ -86,7 +86,12 @@ fn heard(speaker: &str, pitches: &[f32]) -> Vec<f32> {
     recorder.stdout.take().unwrap().read_exact(&mut data).unwrap();
     let _ = recorder.kill();
     let _ = recorder.wait();
-    let sound: Vec<f32> = data.as_chunks::<2>().0.iter().map(|bytes| f32::from(i16::from_le_bytes(*bytes))).collect();
+    data.as_chunks::<2>().0.iter().map(|bytes| f32::from(i16::from_le_bytes(*bytes))).collect()
+}
+
+/// How much of a virtual speaker's sound has each of these pitches, 0 to 1. Listens for two seconds, keeps nothing.
+fn heard(speaker: &str, pitches: &[f32]) -> Vec<f32> {
+    let sound = listen(speaker);
     let all: f32 = sound.iter().map(|sample| sample * sample).sum();
     if all / (sound.len() as f32) < 100.0 {
         return vec![0.0; pitches.len()];
@@ -225,6 +230,45 @@ fn two_people_hear_each_other_and_every_way_out_releases_the_microphone() {
     b.quit();
     a.wait("voice call with bvoice2 ended");
     assert_eq!(microphones_in_use(), 0, "after /quit");
+}
+
+/// To the default speaker, which is not the one of the call here, and with the microphone off.
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON and PipeWire"]
+fn a_call_can_be_heard_ringing_until_it_is_answered() {
+    if !in_lab("a_call_can_be_heard_ringing_until_it_is_answered") {
+        return;
+    }
+    let server = Server::start();
+    let homes = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    devices(homes[0].path(), "a");
+    devices(homes[1].path(), "b");
+    pactl(&["set-default-sink", "far"]);
+    let mut a = Client::start(Program::Rust, "avoice1", homes[0].path(), &server);
+    let mut b = Client::start(Program::Rust, "bvoice2", homes[1].path(), &server);
+    a.sign_up();
+    b.sign_up();
+    open_room(&mut a, &mut b);
+    let level = || {
+        let sound = listen("far");
+        (sound.iter().map(|sample| sample * sample).sum::<f32>() / sound.len() as f32).sqrt()
+    };
+    assert!(level() < 1.0);
+    a.send("/call");
+    b.wait("wants a voice call");
+    let ringing = [level(), level(), level()];
+    assert!(ringing.iter().all(|level| *level > 100.0), "{ringing:?}");
+    assert_eq!(microphones_in_use(), 0);
+    b.send("/declinecall avoice1");
+    a.wait("bvoice2 declined the voice call");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(level() < 1.0, "quiet after an answer");
+    a.send("/call");
+    b.wait("wants a voice call");
+    a.send("/hangup");
+    b.wait("no longer wants to call");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(level() < 1.0, "quiet after they gave up");
 }
 
 #[test]

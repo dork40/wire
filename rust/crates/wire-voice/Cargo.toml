@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+lewton = "0.10"
 opus = "0.4"
 sonora = "0.3"
 

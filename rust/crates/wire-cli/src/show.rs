@@ -8,7 +8,7 @@ use wire_core::transfer::TransferEvent;
 use wire_core::{Result, printable, printable_line, printable_message};
 use wire_p2p::client::{ClientEvent, PathNews};
 
-use crate::{App, Connected, Place, SignedIn, TYPING_LASTS, notify};
+use crate::{App, Connected, Place, SignedIn, TYPING_LASTS, notify, screen};
 
 /// Lines of history shown when a chat opens.
 const EARLIER: usize = 30;
@@ -60,6 +60,18 @@ fn presence(online: bool) -> &'static str {
 }
 
 impl App {
+    /// The sound for a new message, unless the user sees it anyway. During a call the others would hear it too.
+    fn ping(&self, place: &Place) {
+        let same = |here: &Place| match (here, place) {
+            (Place::Person(here), Place::Person(there)) | (Place::Group(here), Place::Group(there)) => {
+                here.eq_ignore_ascii_case(there)
+            }
+            _ => false,
+        };
+        let seen = screen::looking() && self.place.as_ref().is_some_and(same);
+        notify::ping(seen || self.calls.connected());
+    }
+
     pub fn show_history(&self, name: &str, ids: bool) -> Result<()> {
         let history = self.client()?.history(name)?;
         if history.is_empty() {
@@ -255,6 +267,7 @@ impl App {
                 let group = printable(&group);
                 say!("[{group}] {from} > {}", printable_message(&text));
                 notify::toast(&format!("new group message in {group} from {from}"));
+                self.ping(&Place::Group(group));
             }
             ClientEvent::Notice(text) => say!("{}", printable(&text)),
         }
@@ -267,6 +280,7 @@ impl App {
                 self.status();
                 say!("{}", render(&Record::new(id, peer, &text, reply_to), false));
                 notify::toast(&format!("new message from {peer}"));
+                self.ping(&Place::Person(peer.to_owned()));
             }
             RoomEvent::Typing => {
                 self.typing.insert(peer.to_owned(), Instant::now() + TYPING_LASTS);

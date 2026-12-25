@@ -379,6 +379,16 @@ impl App {
                 let text = rest.split_once(char::is_whitespace).map_or("", |(_, text)| text.trim());
                 self.client()?.say(&peer.name, text).await
             }
+            ("dnd", [word]) if matches!(word.to_lowercase().as_str(), "on" | "off") => {
+                let quiet = word.eq_ignore_ascii_case("on");
+                data()?.change_settings(|settings| drop(settings.insert("do_not_disturb".into(), quiet.into())))?;
+                if let Some(SignedIn { client, .. }) = &self.signed_in {
+                    client.settings_changed().await?;
+                }
+                say!("do not disturb: {}", if quiet { "on, no notifications and no sounds" } else { "off" });
+                Ok(())
+            }
+            ("dnd", _) => Err(Error::Invalid("use: /dnd on | off")),
             ("leave", []) => {
                 say!("{}", if matches!(self.place, Some(Place::Group(_))) { "group closed" } else { "room closed" });
                 self.place = None;

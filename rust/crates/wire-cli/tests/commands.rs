@@ -466,6 +466,33 @@ fn a_group_that_was_lost_while_offline_is_forgotten() {
     ask_until(&mut b, "/group members trio", "btest2 (you) [online]");
 }
 
+/// Their names go into a file here. Nothing is played.
+#[test]
+#[ignore = "needs WIRE_TEST_PYTHON"]
+fn a_call_rings_and_a_burst_of_messages_makes_one_sound() {
+    let Pair { mut a, mut b, home_a, home_b, _server } = pair(Program::Rust, Program::Rust);
+    let sounds = |home: &Path| fs::read_to_string(home.join("sounds")).unwrap_or_default();
+    sleep(Duration::from_secs(4)); // the greeting of the pair
+    let before = sounds(home_b.path());
+    for n in 0..4 {
+        a.send(&format!("number {n}"));
+        b.wait(&format!("number {n}"));
+    }
+    a.send("/call");
+    b.wait("atest1 wants a voice call");
+    b.send("/declinecall atest1");
+    a.wait("declined the voice call");
+    assert_eq!(sounds(home_b.path()).strip_prefix(&before).unwrap(), "ping\nring\n");
+    b.send("/dnd on");
+    sleep(Duration::from_secs(4));
+    a.send("psst");
+    b.wait("psst");
+    a.send("/call");
+    b.wait("atest1 wants a voice call");
+    assert_eq!(sounds(home_b.path()).strip_prefix(&before).unwrap(), "ping\nring\n", "do not disturb");
+    assert!(!sounds(home_a.path()).contains("ring"));
+}
+
 /// The directory of today passes on an "accept" that nobody asked for. That must not open a room, nor show our addresses.
 #[test]
 #[ignore = "needs WIRE_TEST_PYTHON"]

@@ -85,6 +85,7 @@ const SECTIONS: [Section; 6] = [
             ("/signup [name] / /login [name]", "Create an account or sign in."),
             ("/logout", "Sign out but keep Wire open."),
             ("/settings", "Arrow-key settings menu; changes save automatically."),
+            ("/dnd on|off", "Do Not Disturb: no notifications, no sounds."),
             ("/settings delete", "Delete this device's local account data."),
             ("/private <server>", "Use a self-hosted Wire server (port 47666)."),
             ("/public", "Go back to the public directory."),

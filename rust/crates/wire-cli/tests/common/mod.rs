@@ -121,6 +121,10 @@ pub fn prepare(command: &mut Command, home: &Path, server: &Server) {
         std::fs::set_permissions(programs.join("notify-send"), PermissionsExt::from_mode(0o755)).unwrap();
         command.env("PATH", format!("{}:{}", programs.display(), std::env::var("PATH").unwrap()));
     }
+    // In the lab for sound there are only virtual speakers. Elsewhere their names go into a file instead.
+    if std::env::var_os("WIRE_AUDIO_LAB").is_none() {
+        command.env("WIRE_TEST_SOUNDS", home.join("sounds"));
+    }
     if Path::new(TEST_ROOT).exists() {
         command.env("SSL_CERT_FILE", TEST_ROOT);
     }
