@@ -30,7 +30,7 @@ commented. They put `wire` into `~/.local/bin` (`%USERPROFILE%\.local\bin`) and 
 with wire's release key: the Linux installer checks that where OpenSSL 3 is installed, and `/update` inside wire always does. The files are
 on the [release page](https://github.com/dork40/wire/releases) too.
 
-On the first screen share wire downloads Cisco's H.264 encoder (about 1 MB) from Cisco and checks it.
+On the first screen share wire downloads Cisco's H.264 encoder (less than 2 MB) from Cisco and checks it.
 
 ### Coming from wire 1.x
 
@@ -75,11 +75,13 @@ configure.
 ## Known limits
 
 - Screen shares are encoded by the processor. On a laptop (Ryzen 7 7735HS) that gives 1080p at 30 pictures per second; slower computers
-  get smaller pictures. `/settings` can hand this to the graphics card, but with an AMD card the whole screen hung twice in tests.
+  get smaller pictures. `/settings` can hand this to the graphics card, but the video engine of an AMD card hung twice in tests.
 - On a slow line a share gets fewer pictures and then smaller ones. When a line suddenly gets much worse, the picture can stand still for up to
   a second, and a call next to it can lag for two or three seconds.
 - You can share from an X11 desktop but not watch there. GNOME and KDE were only tried in containers.
 - Voice calls were judged mostly by measurements, not by many ears.
+- Push-to-talk, the default in calls, has no key of its own: type `/voice talk on` and `off`, bind `wire talk toggle` to a key in your desktop, or
+  leave the microphone on with `/voice mode open`.
 - x86-64 only. No macOS.
 
 ## Privacy & security

@@ -566,7 +566,7 @@ to 540p. Not measured again on a real mobile line yet.
 
 ### Who encodes: the CPU, unless the user asks for the graphics card (2026-12-24, `session.rs`)
 
-The video engine of an AMD card hung twice (section 17), and with it the whole screen. A share is not worth that risk, so 2.0 encodes on the CPU everywhere, whatever the card is.
+The video engine of an AMD card hung twice (section 17) and the kernel had to reset it, on the card that also draws the screen. A share is not worth that risk, so 2.0 encodes on the CPU everywhere, whatever the card is.
 
 - **Opt-in:** "Share with graphics card" in /settings, kept per computer (`share_with_gpu` in the local file, not synced). The old `stream_hardware`, which is on for everybody coming from 1.x, now only means
   watching. Nothing changes over to the card by itself, also not when the CPU codec is missing: then the share says so.

@@ -69,7 +69,7 @@ const ROWS: [(Row, &str, &str); 22] = [
     (
         Row::ShareOnCard,
         "Share with graphics card",
-        "Risky: with some cards the whole screen hung. For your next share, with a good connection only.",
+        "Risky: the video engine of some cards hangs. For your next share, with a good connection only.",
     ),
     (Row::SystemAudio, "System audio", "Shares what your speakers play, encrypted like the picture."),
     (Row::Back, "Back", "Return to chat."),

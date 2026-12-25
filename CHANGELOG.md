@@ -11,12 +11,13 @@ talks to wire 1.6 and newer and to wire for Android.
   leave room for a call that is going on.
 - Rooms, calls and shares survive a change of network when both sides have 2.0.
 - wire rings when somebody calls, and has a sound for new messages. `/settings` switches each of them off, `/dnd on` everything.
-- Shares are encoded by the processor. The graphics card can do it if you switch that on in `/settings`, at your own risk: with an AMD card the
-  screen hung in tests.
+- Shares are encoded by the processor. The graphics card can do it if you switch that on in `/settings`, at your own risk: the video engine
+  of an AMD card hung in tests.
 - `/update` works on Linux too, and checks the signature and checksum of the new program first.
 - The installer replaces wire 1.x and copies your data first. The README says how to go back.
 
-What is different: push-to-talk has no key of its own on Wayland, bind `wire talk on` and `wire talk off` in your desktop. Watching a share is
+What is different: push-to-talk no longer has a key of its own (it was F12): bind `wire talk toggle` in your desktop, type
+`/voice talk on`, or use `/voice mode open`. Watching a share is
 not possible on X11 yet. For a server of your own on the same computer use Docker (`compose.yaml`); wire no longer starts one by itself.
 
 ## 1.9.0
