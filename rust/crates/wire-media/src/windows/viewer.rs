@@ -154,7 +154,10 @@ pub struct SoftViewer {
     window: Window,
     decoder: SoftDecoder,
     waiting: Queue<Decoded>,
+    /// The picture that was drawn last. The next one is decoded into its memory.
     spare: Option<Decoded>,
+    /// The size of the window it was drawn for.
+    size: Option<(u32, u32)>,
     refresh: Refresh,
     /// Drawn, and on the screen from the time in it unless something else is drawn before.
     drawn: Option<Shown>,
@@ -172,6 +175,7 @@ impl SoftViewer {
             decoder: SoftDecoder::open(coding)?,
             waiting: Queue::default(),
             spare: None,
+            size: None,
             drawn: None,
             shown: Vec::new(),
             skipped: 0,
@@ -186,7 +190,17 @@ impl SoftViewer {
     fn show_due(&mut self) -> Result<()> {
         self.shown.extend(self.drawn.take_if(|drawn| drawn.at <= now_us()));
         let refresh = self.refresh.get(&self.window);
-        let Some((number, picture)) = self.waiting.take(now_us(), refresh) else { return Ok(()) };
+        let Some((number, picture)) = self.waiting.take(now_us(), refresh) else {
+            // A picture that stands still follows a new size of the window.
+            if self.window.size() != self.size
+                && let Some(picture) = &self.spare
+            {
+                self.size = self.window.size();
+                self.window.draw(picture)?;
+            }
+            return Ok(());
+        };
+        self.size = self.window.size();
         let at = self.window.draw(&picture)?;
         if let Some(before) = self.drawn.replace(Shown { picture: number, at }) {
             // Drawing takes time: the one before may have made it meanwhile.

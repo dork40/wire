@@ -2,6 +2,7 @@
 //! one reached the screen.
 use std::fs::File;
 use std::os::fd::AsFd;
+use std::os::unix::fs::FileExt;
 use std::time::Duration;
 
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
@@ -27,6 +28,10 @@ use wayland_protocols::wp::presentation_time::client::{
     wp_presentation_feedback::{self, WpPresentationFeedback},
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
+use wayland_protocols::xdg::decoration::zv1::client::{
+    zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+    zxdg_toplevel_decoration_v1::{Mode, ZxdgToplevelDecorationV1},
+};
 use wayland_protocols::xdg::shell::client::{
     xdg_surface::{self, XdgSurface},
     xdg_toplevel::{self, XdgToplevel},
@@ -35,7 +40,8 @@ use wayland_protocols::xdg::shell::client::{
 
 use super::gpu::{Plane, Result};
 use super::screen::XRGB8888;
-use super::wait_for_events;
+use super::{memory_file, wait_for_events};
+use crate::card;
 use crate::video::Shown;
 
 pub struct Overlay {
@@ -49,6 +55,49 @@ impl Overlay {
         self.surface.attach(Some(buffer), 0, 0);
         self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
         self.surface.commit();
+    }
+}
+
+/// Carries the picture where it does not fill the window. The window itself is black then.
+struct Front {
+    surface: WlSurface,
+    part: WlSubsurface,
+    viewport: WpViewport,
+    black: WlBuffer,
+}
+
+/// What the window shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Content {
+    /// That the first picture is still to come.
+    Card,
+    /// A picture of this size.
+    Picture((u32, u32)),
+}
+
+/// The largest size of the same shape as `from` within `window`, and where it begins, so that it is in the middle.
+fn middle(from: (u32, u32), window: (i32, i32)) -> ((i32, i32), (i32, i32)) {
+    let scale = (f64::from(window.0) / f64::from(from.0)).min(f64::from(window.1) / f64::from(from.1));
+    let side = |from: u32, window: i32| {
+        let side = ((f64::from(from) * scale).round() as i32).max(1);
+        // Rounding shall not leave a line at the edge.
+        if (window - side).abs() <= 1 { window } else { side }
+    };
+    let size = (side(from.0, window.0), side(from.1, window.1));
+    (size, ((window.0 - size.0) / 2, (window.1 - size.1) / 2))
+}
+
+impl Content {
+    /// Its size in the window, and where it begins.
+    fn place(self, window: (i32, i32)) -> ((i32, i32), (i32, i32)) {
+        match self {
+            Content::Picture(size) => middle(size, window),
+            Content::Card => {
+                let (width, height) = card::size(card::dot(window.0.max(0) as u32));
+                let size = (width as i32, height as i32);
+                (size, ((window.0 - size.0) / 2, (window.1 - size.1) / 2))
+            }
+        }
     }
 }
 
@@ -80,6 +129,10 @@ pub struct Window {
     dmabuf: Option<ZwpLinuxDmabufV1>,
     shm: WlShm,
     _shell: (XdgWmBase, XdgSurface),
+    _decoration: Option<ZxdgToplevelDecorationV1>,
+    front: Option<Front>,
+    /// What is shown, for which size of the window, and whether `front` carries it.
+    placed: Option<(Content, (i32, i32), bool)>,
 }
 
 fn text(error: impl std::fmt::Display) -> String {
@@ -99,6 +152,12 @@ impl Window {
         let toplevel = shell_surface.get_toplevel(&handle, ());
         toplevel.set_title(title.into());
         toplevel.set_app_id(app.into());
+        // Without being asked, KDE leaves away the title and the button that closes the window.
+        let decorations: Option<ZxdgDecorationManagerV1> = globals.bind(&handle, 1..=1, ()).ok();
+        let decoration = decorations.map(|manager| manager.get_toplevel_decoration(&toplevel, &handle, ()));
+        if let Some(decoration) = &decoration {
+            decoration.set_mode(Mode::ServerSide);
+        }
         surface.commit();
         let mut state = State { size: Some(size), ready: true, ..State::default() };
         // Missing when the compositor draws without a GPU.
@@ -125,6 +184,9 @@ impl Window {
             surface,
             toplevel,
             _shell: (shell, shell_surface),
+            _decoration: decoration,
+            front: None,
+            placed: None,
         })
     }
 
@@ -180,24 +242,113 @@ impl Window {
 
     /// Shows only a part of the picture: from `top` on, `height` rows.
     pub fn show_rows(&mut self, buffer: &WlBuffer, width: u32, top: u32, height: u32, picture: u64) -> Result<()> {
-        self.viewport.set_source(0.0, f64::from(top), f64::from(width), f64::from(height));
-        self.show(buffer, (width, height), picture)
+        self.put(buffer, Content::Picture((width, height)), Some(top), Some(picture))
     }
 
-    /// Puts a picture into the window, as large as fits without distortion.
+    /// Puts a picture into the middle of the window, as large as fits without distortion.
     pub fn show(&mut self, buffer: &WlBuffer, size: (u32, u32), picture: u64) -> Result<()> {
+        self.put(buffer, Content::Picture(size), None, Some(picture))
+    }
+
+    /// Opens the window before there is a picture, and says in it that one is coming.
+    pub fn show_card(&mut self) -> Result<()> {
+        let (width, _) = self.window();
+        // Twice as fine as the window, for monitors that enlarge everything.
+        let card = card::connecting(card::dot(width.max(0) as u32) * 2);
+        let buffer = self.still(&card.pixels, (card.width as i32, card.height as i32))?;
+        self.put(&buffer, Content::Card, None, None)
+    }
+
+    fn window(&self) -> (i32, i32) {
+        self.state.size.unwrap_or((1, 1))
+    }
+
+    fn put(&mut self, buffer: &WlBuffer, content: Content, top: Option<u32>, picture: Option<u64>) -> Result<()> {
         let handle = self.queue.handle();
-        let (width, height) = self.state.size.unwrap_or((size.0 as i32, size.1 as i32));
-        let scale = (f64::from(width) / f64::from(size.0)).min(f64::from(height) / f64::from(size.1));
-        let fitted = |side: u32| ((f64::from(side) * scale).round() as i32).max(1);
-        self.viewport.set_destination(fitted(size.0), fitted(size.1));
-        self.surface.attach(Some(buffer), 0, 0);
-        self.surface.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
-        self.presentation.feedback(&self.surface, &handle, picture);
-        self.surface.frame(&handle, ());
-        self.state.ready = false;
+        let window = self.window();
+        let (size, place) = content.place(window);
+        // A picture that fills the window is alone in it, so the desktop has as little to do as possible.
+        let in_front = size != window;
+        if in_front && self.front.is_none() {
+            let surface = self.compositor.create_surface(&handle, ());
+            let part = self.subcompositor.get_subsurface(&surface, &self.surface, &handle, ());
+            part.place_above(&self.surface);
+            let viewport = self.viewporter.get_viewport(&surface, &handle, ());
+            self.front = Some(Front { part, viewport, black: self.still(&[0; 4], (1, 1))?, surface });
+        }
+        let before = self.placed.replace((content, window, in_front));
+        let (surface, viewport) = match &self.front {
+            Some(front) if in_front => {
+                if before.is_none_or(|(_, size, in_front)| size != window || !in_front) {
+                    self.viewport.set_source(-1.0, -1.0, -1.0, -1.0);
+                    self.viewport.set_destination(window.0, window.1);
+                    self.surface.attach(Some(&front.black), 0, 0);
+                    self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+                }
+                front.part.set_position(place.0, place.1);
+                (&front.surface, &front.viewport)
+            }
+            front => {
+                if let (Some(front), Some((_, _, true))) = (front, before) {
+                    front.surface.attach(None, 0, 0);
+                    front.surface.commit();
+                }
+                (&self.surface, &self.viewport)
+            }
+        };
+        match (content, top) {
+            (Content::Picture((width, height)), Some(top)) => {
+                viewport.set_source(0.0, f64::from(top), f64::from(width), f64::from(height));
+            }
+            _ => viewport.set_source(-1.0, -1.0, -1.0, -1.0),
+        }
+        viewport.set_destination(size.0, size.1);
+        surface.attach(Some(buffer), 0, 0);
+        surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        if let Some(picture) = picture {
+            self.presentation.feedback(surface, &handle, picture);
+            self.surface.frame(&handle, ());
+            self.state.ready = false;
+        }
+        if in_front {
+            // Waits for the commit of the window, so both change at once.
+            surface.commit();
+        }
         self.surface.commit();
         self.queue.flush().map_err(text)
+    }
+
+    /// An image that stays as it is. `released` does not tell of it.
+    fn still(&self, pixels: &[u8], size: (i32, i32)) -> Result<WlBuffer> {
+        let handle = self.queue.handle();
+        let file = memory_file("wire-still", pixels.len())?;
+        file.write_all_at(pixels, 0).map_err(text)?;
+        let pool = self.shm.create_pool(file.as_fd(), pixels.len() as i32, &handle, ());
+        let buffer = pool.create_buffer(0, size.0, size.1, size.0 * 4, wl_shm::Format::Xrgb8888, &handle, ());
+        pool.destroy();
+        Ok(buffer)
+    }
+
+    /// After a new size of the window, what is in front moves to the middle without a new picture.
+    fn follow(&mut self) -> Result<()> {
+        let window = self.window();
+        let (Some((content, before, true)), Some(front)) = (self.placed, &self.front) else { return Ok(()) };
+        if before == window {
+            return Ok(());
+        }
+        let (size, place) = content.place(window);
+        self.viewport.set_destination(window.0, window.1);
+        front.part.set_position(place.0, place.1);
+        front.viewport.set_destination(size.0, size.1);
+        front.surface.commit();
+        self.surface.commit();
+        self.placed = Some((content, window, true));
+        self.queue.flush().map_err(text)
+    }
+
+    /// The window has another size since the last picture, and only showing one again brings it into place.
+    pub fn outgrown(&self) -> bool {
+        self.placed.is_some_and(|(_, window, in_front)| !in_front && window != self.window())
     }
 
     /// Handles events until `done` or the time is up.
@@ -211,6 +362,7 @@ impl Window {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             let first = std::cell::Cell::new(true);
             wait_for_events(&mut self.queue, &mut self.state, left, |_| !first.replace(false))?;
+            self.follow()?;
             if left.is_zero() {
                 return Ok(done(self));
             }
@@ -383,3 +535,21 @@ delegate_noop!(State: ignore ZwpLinuxBufferParamsV1);
 delegate_noop!(State: ignore WpPresentation);
 delegate_noop!(State: WpViewporter);
 delegate_noop!(State: WpViewport);
+delegate_noop!(State: ZxdgDecorationManagerV1);
+delegate_noop!(State: ignore ZxdgToplevelDecorationV1);
+delegate_noop!(State: ignore WlBuffer);
+
+#[cfg(test)]
+mod tests {
+    use super::middle;
+
+    #[test]
+    fn a_picture_is_in_the_middle_as_large_as_fits() {
+        assert_eq!(middle((1920, 1080), (1280, 720)), ((1280, 720), (0, 0)));
+        assert_eq!(middle((960, 1200), (1280, 720)), ((576, 720), (352, 0)));
+        assert_eq!(middle((1280, 720), (1000, 1000)), ((1000, 563), (0, 218)));
+        // Off by a pixel: no line at the edge.
+        assert_eq!(middle((1366, 768), (1280, 720)), ((1280, 720), (0, 0)));
+        assert_eq!(middle((1920, 1080), (1, 1)), ((1, 1), (0, 0)));
+    }
+}
