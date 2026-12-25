@@ -7,6 +7,9 @@ use crate::rtp_::{Bitrate, DataSize, MidRid, TwccClusterId};
 mod control;
 pub(crate) use control::PacerControl;
 
+mod flight;
+pub(crate) use flight::FlightLimit;
+
 mod null;
 use null::NullPacer;
 
@@ -23,6 +26,13 @@ pub(crate) enum PacerImpl {
 }
 
 impl PacerImpl {
+    /// Wire: nothing but unpaced packets and probes leaves while this is on.
+    pub fn hold(&mut self, hold: bool) {
+        if let PacerImpl::LeakyBucket(pacer) = self {
+            pacer.held = hold;
+        }
+    }
+
     pub fn leaky_bucket(rate: Bitrate) -> PacerImpl {
         PacerImpl::LeakyBucket(LeakyBucketPacer::new(rate))
     }

@@ -1385,6 +1385,11 @@ impl TwccSendRegister {
         Some((lost as f32) / (total as f32))
     }
 
+    /// Wire: bytes sent after the last packet the other side has reported about.
+    pub fn in_flight(&self) -> usize {
+        self.queue.iter().rev().take_while(|s| s.recv_report.is_none()).map(|s| s.size()).sum()
+    }
+
     /// Calculate the RTT for the most recently reported packet.
     pub fn rtt(&self) -> Option<Duration> {
         self.queue.iter().rev().find_map(|s| s.rtt())

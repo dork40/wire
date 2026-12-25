@@ -50,6 +50,8 @@ pub struct LeakyBucketPacer {
     completed_probe: Option<TwccClusterId>,
     /// Gates poll_queue() until handle_timeout() is called after packet emission.
     needs_timeout_before_next_poll: bool,
+    /// Wire: see `flight.rs`.
+    pub(crate) held: bool,
 }
 
 impl Pacer for LeakyBucketPacer {
@@ -182,6 +184,7 @@ impl LeakyBucketPacer {
             probe_queue: VecDeque::new(),
             completed_probe: None,
             needs_timeout_before_next_poll: true,
+            held: false,
         }
     }
 
@@ -271,6 +274,10 @@ impl LeakyBucketPacer {
         // Unpaced packets (such as audio by default) are sent immediately.
         if let Some((queued_at, qs)) = unpaced {
             return Some(((queued_at, PacerReason::Unpaced), Some(qs)));
+        }
+
+        if self.held && self.probe_queue.is_empty() {
+            return None;
         }
 
         let non_empty_queue = {
@@ -400,6 +407,9 @@ impl LeakyBucketPacer {
     /// Returns `Some(PaddingRequest)` if padding is enabled and the current queue state
     /// allows padding, otherwise returns `None`.
     fn maybe_create_padding_request(&mut self, now: Instant) -> Option<PaddingRequest> {
+        if self.held && self.probe_queue.is_empty() {
+            return None;
+        }
         // Queues must be empty.
         let all_queues_empty = self
             .queue_states

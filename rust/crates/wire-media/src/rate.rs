@@ -16,32 +16,32 @@ const DOWN: f64 = 0.85;
 const UP: f64 = 1.25;
 /// Of the bitrate that turned out to be too much. Deep, because a keyframe that is too large again costs another third of a
 /// second of standing still, while the way back up takes only a few seconds.
-const CONGESTED: f64 = 0.25;
+const CONGESTED: f64 = 0.4;
 /// Of the estimate, which is still falling at that moment.
 const SHARE_WHILE_FALLING: f64 = 0.4;
 const PAUSE_DOWN: Duration = Duration::from_millis(500);
-const PAUSE_UP: Duration = Duration::from_secs(2);
+const PAUSE_UP: Duration = Duration::from_secs(1);
 /// Until something was too much for the first time.
 const FIRST_PAUSE_UP: Duration = Duration::from_millis(700);
 const FIRST_STEADY: Duration = Duration::from_millis(300);
 /// After going up was a mistake the pause doubles, up to this.
-const LONGEST_PAUSE_UP: Duration = Duration::from_secs(6);
+const LONGEST_PAUSE_UP: Duration = Duration::from_secs(2);
 /// Going up was a mistake when it has to be taken back within this time.
 const MISTAKE: Duration = Duration::from_secs(5);
 /// Going up needs an estimate that held for this long.
-const STEADY: Duration = Duration::from_millis(1000);
+const STEADY: Duration = Duration::from_millis(600);
 /// After congestion the estimate still falls for a while. What it says then is no reason to go up.
-const STILL_FALLING: Duration = Duration::from_millis(2500);
+const STILL_FALLING: Duration = Duration::from_millis(1500);
 /// What was too much is not tried again for this long, doubling with every further time up to the longest.
-const REMEMBER: Duration = Duration::from_secs(6);
-const LONGEST_REMEMBER: Duration = Duration::from_secs(12);
+const REMEMBER: Duration = Duration::from_secs(3);
+const LONGEST_REMEMBER: Duration = Duration::from_secs(8);
 /// Of what was too much, safe to use meanwhile.
 const BELOW_TOO_MUCH: f64 = 0.65;
 /// A probe is so short that queues on the way hide how little gets through. So the bitrate at most doubles per step, and
 /// grows only a little when it passes what was too much before.
 const STEP_UP: f64 = 2.0;
 const STEP_PAST: f64 = 1.6;
-const ASK_EVERY: Duration = Duration::from_millis(1500);
+const ASK_EVERY: Duration = Duration::from_millis(1000);
 
 pub struct Rate {
     highest: u32,

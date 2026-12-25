@@ -35,9 +35,11 @@ const PYTHON_HISTORY: u64 = 128;
 const FIRST_ROUND_TRIP: Duration = Duration::from_millis(60);
 /// The path has become much narrower when packets wait this long to be sent. What waits then is thrown away and
 /// the stream starts again with a keyframe: showing the present is worth more than completing the past.
-const LATE: Duration = Duration::from_millis(180);
+const LATE: Duration = Duration::from_millis(900);
 /// With little bandwidth a single keyframe takes this long, and that is no congestion.
-const LATE_AT_LOW_RATE: Duration = Duration::from_millis(400);
+const LATE_AT_LOW_RATE: Duration = Duration::from_millis(900);
+/// While something waits for so long nothing new is added.
+const FULL: Duration = Duration::from_millis(25);
 /// Throwing away a keyframe that is half sent only means sending another one.
 const LATE_AFTER_KEYFRAME: Duration = Duration::from_millis(900);
 /// What has just been sent needs this long to arrive, also through a queue in a router.
@@ -204,7 +206,7 @@ impl PendingShare {
         let format = formats().find(|params| is_high(params)).or(formats().next());
         let format = format.ok_or("the viewer cannot show H.264")?;
         let (pt, high_profile) = (format.pt(), is_high(format));
-        let (pictures, from_encoder) = mpsc::channel(2);
+        let (pictures, from_encoder) = mpsc::channel(1);
         let (to_encoder, requests) = mpsc::unbounded_channel();
         let (sound, from_speakers) = mpsc::channel(SOUNDS);
         let opus = self.sound.and_then(|mid| {
@@ -482,7 +484,8 @@ impl Driver {
             let look = self.network.next_look();
             tokio::select! {
                 datagram = self.network.receive() => self.arrived(datagram)?,
-                picture = pictures.recv() => match picture {
+                // One that cannot leave yet stays with the encoder, which then makes fewer. Thrown away here it would cost a keyframe.
+                picture = pictures.recv(), if !self.connected || !self.waiting_for(mid, FULL) => match picture {
                     Some(picture) if self.connected && (picture.keyframe || !need_keyframe) => {
                         need_keyframe = false;
                         if picture.keyframe {
@@ -510,6 +513,13 @@ impl Driver {
                 () = sleep_until(deadline.into()) => self.tick()?,
             }
         }
+    }
+
+    /// Whether the oldest packet has waited for longer than `limit`.
+    fn waiting_for(&mut self, mid: Mid, limit: Duration) -> bool {
+        let mut api = self.rtc.direct_api();
+        let queue = api.stream_tx_by_mid(mid, None).and_then(|stream| stream.queue_info());
+        queue.and_then(|queue| queue.first_unsent()).is_some_and(|at| at.elapsed() > limit)
     }
 
     /// Whether packets still wait to be sent.

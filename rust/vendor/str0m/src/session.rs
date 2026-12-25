@@ -19,7 +19,7 @@ use crate::media::Media;
 use crate::media::{KeyframeRequestKind, MID_PROBE};
 use crate::media::{MediaAdded, MediaChanged};
 use crate::pacer::PacerControl;
-use crate::pacer::{Pacer, PacerImpl};
+use crate::pacer::{FlightLimit, Pacer, PacerImpl};
 use crate::packet::{RedBlock, RedDecoder, red_same_pt_blocks};
 use crate::poll::Wake;
 use crate::rtp::{Extension, RawPacket};
@@ -95,6 +95,7 @@ pub(crate) struct Session {
     twcc: u64,
     twcc_rx_register: TwccRecvRegister,
     twcc_tx_register: TwccSendRegister,
+    flight: FlightLimit,
     max_rx_seq_lookup: HashMap<Ssrc, SeqNoWindow>,
 
     bwe: Option<Bwe>,
@@ -201,7 +202,9 @@ impl Session {
             last_twcc: already_happened(),
             twcc: 0,
             twcc_rx_register: TwccRecvRegister::new(100),
-            twcc_tx_register: TwccSendRegister::new(1000),
+            // Wire: 1000 are less than a second at 10 Mbit/s.
+            twcc_tx_register: TwccSendRegister::new(5000),
+            flight: FlightLimit::default(),
             max_rx_seq_lookup: HashMap::new(),
             bwe,
             bwe_last_event: None,
@@ -361,12 +364,14 @@ impl Session {
         // payload type supporting TWCC feedback. No prior media packet or RTX
         // stream is required. The Direct API uses its configured capabilities.
         let probe_media = self.srtp_tx.as_ref().and_then(|_| self.probe_media());
+        // Wire: no question whether the line carries more while it is behind.
+        let behind = self.pacer.active_cluster().is_none() && self.line_is_full();
         let do_probe = probe_media.is_some();
         let bwe = self.bwe.as_mut()?;
 
         if let Some(probe_config) = bwe.handle_timeout(now, do_probe) {
             // Only start the probe in the pacer if the estimator accepted it.
-            if bwe.start_probe(probe_config, now) {
+            if !behind && bwe.start_probe(probe_config, now) {
                 #[cfg(feature = "_internal_test_exports")]
                 {
                     self.pending_probe = Some(probe_config);
@@ -383,6 +388,12 @@ impl Session {
         probe_media
     }
 
+    /// Wire: more is on its way than the line carries.
+    pub(crate) fn line_is_full(&self) -> bool {
+        let estimate = self.bwe.as_ref().and_then(|bwe| bwe.last_estimate());
+        self.flight.known() && estimate.is_some_and(|estimate| self.flight.full(self.twcc_tx_register.in_flight(), estimate.as_f64()))
+    }
+
     fn update_queue_state(&mut self, now: Instant, probe_media: Option<(Mid, Pt)>) {
         // Do not make unsendable media/padding ready before DTLS supplies keys.
         // Otherwise an immediate pacer deadline can starve the application's I/O.
@@ -390,6 +401,10 @@ impl Session {
             return;
         }
 
+        let estimate = self.bwe.as_ref().and_then(|bwe| bwe.last_estimate());
+        let hold = self.flight.known()
+            && estimate.is_some_and(|estimate| self.flight.hold(now, self.twcc_tx_register.in_flight(), estimate.as_f64()));
+        self.pacer.hold(hold);
         let probe_media = probe_media.filter(|_| self.pacer.active_cluster().is_some());
         self.streams.set_probe_media(probe_media);
         let medias = &self.medias;
@@ -944,11 +959,14 @@ impl Session {
 
             if let RtcpFb::Twcc(twcc) = fb {
                 trace!("Handle TWCC: {:?}", twcc);
+                let before = self.twcc_tx_register.in_flight();
                 let maybe_records = self.twcc_tx_register.apply_report(twcc, now);
 
                 if let (Some(maybe_records), Some(bwe)) = (maybe_records, &mut self.bwe) {
                     bwe.update(maybe_records, now);
                 }
+                let through = before.saturating_sub(self.twcc_tx_register.in_flight());
+                self.flight.report(now, through, self.twcc_tx_register.rtt());
                 need_configure_pacer = true;
 
                 // The funky thing about TWCC reports is that they are never stapled
@@ -1272,6 +1290,7 @@ impl Session {
         }
 
         self.pacer.register_send(now, payload_size.into(), midrid);
+        self.flight.sent(now);
 
         if let Some(raw_packets) = &mut self.raw_packets {
             raw_packets.push_back(Box::new(RawPacket::RtpTx(header.clone(), buf.clone())));
