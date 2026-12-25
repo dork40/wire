@@ -48,6 +48,8 @@ class EarlyOfferTests(unittest.TestCase):
         self.workers = []
         # The worst case for the race: the worker has not run at all yet.
         self.app.start_worker = lambda target, *args: self.workers.append((target, args))
+        self.app.server_send = lambda _packet: None
+        self.app.ask_room("ann", {"type": "open", "to": "ann"})
 
     def receive(self, *packets):
         queue = list(packets)

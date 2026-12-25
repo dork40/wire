@@ -1727,6 +1727,15 @@ class VoiceCall:
         self.hub.calls.pop(self.key, None)
 
 
+@dataclass
+class RoomAsk:
+    """One /open or /accept."""
+    number: int  # Wire.room_ask
+    refusal: tuple[str, ...]  # the directory's answers that mean it did not reach them
+    refused: bool = False
+    agreed: bool = False  # the directory said "accepted"; the room is being opened
+
+
 class Wire:
     room_wanted = ""  # whom the user asked for last with /open, /accept or /connect, until it fails or they do something else
     room_ask = 0  # counts those requests, so an old one that fails does not undo a newer one
@@ -1762,6 +1771,8 @@ class Wire:
         # limits a user, not an individual file, so separate workers must not
         # each assume they own the full bandwidth allowance.
         self.requests: dict[str, str] = {}
+        # Whom we asked with /open or answered with /accept, until that room is open. Nobody else's "accepted" opens one.
+        self.room_asks: dict[str, RoomAsk] = {}
         self.incoming_images: dict[str, dict] = {}
         self.pending_images: dict[str, dict] = {}
         self.outgoing_images: dict[str, dict] = {}
@@ -2231,6 +2242,7 @@ class Wire:
                 if not any(item.lower() == username.lower() for item in target):
                     target.append(username)
                 if list_name == "blocked":
+                    self.room_asks.pop(username.lower(), None)
                     peer = self.peers.pop(username.lower(), None)
                     if peer and self.room == username.lower():
                         self.room = None
@@ -4009,15 +4021,37 @@ class Wire:
         """Send /open or /accept to the directory."""
         ask = self.want_room(name)
         self.room_unanswered = True
+        self.room_asks[name.lower()] = RoomAsk(ask, ROOM_ERRORS[2:] if packet["type"] == "accept" else ROOM_ERRORS[:2])
         try:
             self.server_send(packet)
         except Exception:
             self.forget_room(name, ask)
+            self.room_asks.pop(name.lower(), None)
             raise
 
     def room_answered(self, name: object) -> None:
-        if self.room_wanted == str(name).lower():
+        asked = self.room_asks.get(str(name).lower())
+        if self.room_wanted == str(name).lower() or asked and asked.number == self.room_ask:
             self.room_unanswered = False
+
+    def room_not_asked(self, message: str = "") -> None:
+        """The last /open or /accept did not get through: the directory said so, or (without a message) is gone."""
+        self.forget_room(self.room_wanted, self.room_ask)
+        for name, asked in list(self.room_asks.items()):
+            if asked.number == self.room_ask:
+                if not message:
+                    self.room_asks.pop(name, None)
+                elif message in asked.refusal:
+                    # The error does not say whom it is about. "waiting" may still follow and put this right.
+                    asked.refused = True
+
+    def room_agreed(self, name: str) -> bool:
+        """The directory says a room with this person is agreed on. True if we asked for it."""
+        asked = self.room_asks.get(name.lower())
+        if not asked or asked.refused:
+            return False
+        asked.agreed = True
+        return True
 
     def attach(self, peer: Peer) -> None:
         old = self.peers.get(peer.name.lower())
@@ -4025,6 +4059,10 @@ class Wire:
         if old and old is not peer:
             self.drop_connection(old)
         key = peer.name.lower()
+        asked = self.room_asks.get(key)
+        if asked and asked.agreed:  # not one typed since, which the other side has yet to answer
+            self.room_asks.pop(key, None)
+        self.requests.pop(key, None)
         if self.room_wanted == key:
             self.room, self.group_room, self.room_wanted = key, None, ""
         elif self.room is None:
@@ -4589,6 +4627,7 @@ class Wire:
             raise ValueError("close the active chat with /exit before switching servers")
         old = load_directory_config()
         save_directory_config(mode, host, port)
+        self.room_asks.clear()  # the same name is somebody else there
         if not self.name:
             say(f"{mode} server saved: {host}:{port}; log in to connect")
             return
@@ -4728,6 +4767,9 @@ class Wire:
                     redraw_prompt()
                 elif kind == "waiting":
                     self.room_answered(packet["to"])
+                    asked = self.room_asks.get(str(packet["to"]).lower())
+                    if asked:
+                        asked.refused = False
                     say(f"waiting for {packet['to']} to accept")
                 elif kind == "discover":
                     users = packet.get("users", [])
@@ -4844,6 +4886,9 @@ class Wire:
                         self.forget_room(packet["name"], self.room_ask)
                         say(f"ignored room from blocked user {packet['name']}")
                         continue
+                    if not self.room_agreed(packet["name"]):
+                        say(f"ignored room from {safe_terminal_text(packet['name'])}: you did not ask for it (/open {safe_terminal_text(packet['name'])})")
+                        continue
                     self.room_accepted(packet["name"], packet["public"], packet["sign_public"], packet["identity_signature"])
                 elif kind == "p2p_signal":
                     sender = packet.get("from")
@@ -4852,13 +4897,13 @@ class Wire:
                 elif kind == "error":
                     message = str(packet.get("message", "error"))
                     if self.room_unanswered and message in ROOM_ERRORS:
-                        self.forget_room(self.room_wanted, self.room_ask)
+                        self.room_not_asked(message)
                     say(f"directory: {safe_terminal_text(message)}")
         except Exception as exc:
             if self.server is sock:
                 self.server = None
                 if self.room_unanswered:  # lost with the connection
-                    self.forget_room(self.room_wanted, self.room_ask)
+                    self.room_not_asked()
                 if not isinstance(exc, (ConnectionError, OSError)):
                     report_background_failure("username directory connection", exc)
                 if not self.closing.is_set():
