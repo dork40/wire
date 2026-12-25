@@ -172,10 +172,10 @@ fn made_up() -> bool {
     std::env::var_os("WIRE_TEST_MEDIA").is_some()
 }
 
-/// The user does not want the video engine.
-fn by_choice() -> bool {
-    let settings = DataDir::default_path().and_then(|path| DataDir::new(path).checked_settings());
-    settings.is_ok_and(|settings| !settings.on("stream_hardware"))
+/// The user wants the graphics card to encode. A setting of this computer, because it depends on its card.
+fn on_the_card() -> bool {
+    let local = DataDir::default_path().and_then(|path| DataDir::new(path).local());
+    !desktop::software_only() && local.is_ok_and(|local| local.share_with_gpu)
 }
 
 const MADE_UP: (u32, u32) = (1280, 720);
@@ -415,7 +415,7 @@ impl Shares {
         let settings = DataDir::new(DataDir::default_path()?).checked_settings()?;
         let Options { wish, target, sound } = parse(words, &targets, &settings)?;
         let target = target.ok_or(Error::Invalid("no display found"))?;
-        let processor = !settings.on("stream_hardware");
+        let processor = !on_the_card();
         let size = if made_up() { MADE_UP } else { desktop::size(&target).map_err(Error::Media)? };
         let kind = if matches!(target, Target::Window(_)) { ShareKind::Window } else { ShareKind::Screen };
         let asks = !made_up() && desktop::asks(&target);
@@ -620,8 +620,8 @@ impl Shares {
                 match pending.accept(&sdp) {
                     Ok(link) => {
                         ours.sound = ours.wants_sound.then(|| link.sound.clone());
-                        // A camera cannot be open twice, and its small pictures are no work for the video engine.
-                        let engine = ours.kind != ShareKind::Camera && !desktop::software_only() && !by_choice();
+                        // The small pictures of a camera are no work for it.
+                        let engine = ours.kind != ShareKind::Camera && on_the_card();
                         ours.running = Some(session::send(link, open, ours.wish, ours.size, engine, events));
                     }
                     Err(problem) => {

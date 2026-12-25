@@ -71,15 +71,15 @@ The Rust version becomes wire 2.0. What is left, from the code, the notes and th
 - Version 2.0.0, README and changelog, licenses of all crates and Cisco's file.
 - Notifications on Windows are not written.
 - Watching a share on X11 is not written; on GNOME and KDE it was not tried (a container would do).
-- A security review of what came after 2026-12-22, and a long run with the threads of the handover.
+- A security review of what came after 2026-12-22.
 - Tests with the Python client on Windows are left out in CI.
 
 **Needs a real device or a decision**
 
-- The change to a real video engine on a good line, and one choice captured twice through a real portal. If the engine misbehaves: `stream_hardware` off keeps everything on the CPU.
+- Sharing with the graphics card (opt-in) on a real card.
 - Whether the hang of the video engine on a slow line may be looked for on that card.
 - A long call judged by ear, and echo with loudspeakers.
-- Windows: sound of a share, push-to-talk, notifications, a real user's installation, the handover with its encoder.
+- Windows: sound of a share, push-to-talk, notifications, a real user's installation.
 - Real GNOME, KDE and old computers.
 - `/public`, `/checkupdate`, `turns:` against the real servers.
 - Signing key and name of the program, and when 1.x stops.

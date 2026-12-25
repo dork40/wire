@@ -1,11 +1,10 @@
-//! The change between the CPU and the video engine during a share. No graphics card has any part in this: both encoders are made up,
+//! Who encodes a share: the CPU, or the video engine for those who asked for it. No graphics card has any part in this: both encoders are made up,
 //! and the test plays the network.
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc as tokio_mpsc;
 use wire_media::clock::now_us;
-use wire_media::handover::safe;
 use wire_media::quality::Wish;
 use wire_media::session::{self, Event, OpenSource, Running};
 use wire_media::transport::{Outgoing, Request};
@@ -104,7 +103,7 @@ struct Share {
     log: Log,
 }
 
-fn share(size: (u32, u32), engine: Engine, wish: Wish) -> Share {
+fn share(size: (u32, u32), engine: Engine, asked_for: bool) -> Share {
     let log = Log::default();
     let inside = log.clone();
     let open: OpenSource = Arc::new(move |settings, software, _| {
@@ -132,7 +131,8 @@ fn share(size: (u32, u32), engine: Engine, wish: Wish) -> Share {
         far: Arc::default(),
     };
     let (tell, events) = mpsc::channel();
-    let running = session::send(link, open, wish, size, true, Arc::new(move |event| drop(tell.send(event))));
+    let running =
+        session::send(link, open, Wish::default(), size, asked_for, Arc::new(move |event| drop(tell.send(event))));
     requests.send(Request::Connected).unwrap();
     Share { running: Some(running), requests, pictures, events, log }
 }
@@ -212,7 +212,8 @@ impl Share {
         assert_eq!(opened, closed, "{log:?}");
         for did in &log {
             if let Did::Open(true, settings) | Did::Change(true, settings) = did {
-                assert!(safe(settings), "the video engine was asked for {settings:?}");
+                let enough = settings.bitrate >= 3_000_000 && settings.width * settings.height >= 800_000;
+                assert!(enough, "the video engine was asked for {settings:?}");
             }
         }
         log
@@ -220,111 +221,62 @@ impl Share {
 }
 
 #[test]
-fn a_good_line_has_full_quality_from_the_video_engine_within_three_seconds_and_without_a_gap() {
-    let mut share =
-        share(SCREEN, Engine { begins_after: Duration::from_millis(400), ..Engine::default() }, Wish::default());
+fn nobody_gets_the_video_engine_without_asking_for_it() {
+    let mut share = share(SCREEN, Engine::default(), false);
     let got = share.climb();
-    println!("{got:?}");
-    assert!(got.cpu.unwrap() < 300 && got.engine.unwrap() < 3000, "{got:?}");
-    assert!(got.longest < 100, "{got:?}");
-    assert!(got.cpu_last <= got.engine, "never back and forth: {got:?}");
-    let report = share.running.as_ref().unwrap().report();
-    let settings = report.settings.unwrap();
-    assert_eq!((settings.width, settings.height, settings.fps, settings.bitrate), (1920, 1080, 60, 20_000_000));
-    assert_eq!(report.engine, "GPU (made up)");
-    assert!(matches!(share.events.try_iter().next(), Some(Event::Started("CPU (made up)"))));
-    assert_eq!((share.opened(true), share.opened(false)), (1, 1));
-    assert!(share.log().contains(&Did::Close(false)), "the first source is closed");
+    assert!(got.cpu.unwrap() < 300 && got.engine.is_none() && got.longest < 200, "{got:?}");
+    assert!(share.during(4000).engine.is_none());
+    assert_eq!((share.opened(true), share.opened(false)), (0, 1));
+    let settings = share.running.as_ref().unwrap().report().settings.unwrap();
+    assert_eq!((settings.width, settings.height), (1920, 1080), "5 ms per picture are enough for that: {settings:?}");
     share.end();
 }
 
 #[test]
-fn on_a_weak_line_the_video_engine_is_never_touched() {
-    let mut share = share(SCREEN, Engine::default(), Wish::default());
-    for megabits in [1.7, 2.3, 2.9, 0.2, 1.5, 3.9, 0.15, 3.0] {
-        share.bitrate(megabits);
-        let got = share.during(500);
-        assert!(got.engine.is_none() && got.longest < 200, "{got:?}");
-    }
+fn also_a_missing_codec_does_not_bring_the_video_engine() {
+    let mut share = share(SCREEN, Engine { alone: true, ..Engine::default() }, false);
+    assert!(share.during(1500).engine.is_none());
+    assert_eq!(share.opened(true), 0);
+    assert_eq!(share.events.try_iter().last(), Some(Event::Ended(Some("no codec".into()))));
+}
+
+#[test]
+fn whoever_asked_for_the_video_engine_has_it_from_the_beginning() {
+    let mut share = share(SCREEN, Engine::default(), true);
+    let got = share.climb();
+    assert!(got.engine.unwrap() < 300 && got.cpu.is_none(), "{got:?}");
+    let settings = share.running.as_ref().unwrap().report().settings.unwrap();
+    assert_eq!((settings.width, settings.height, settings.fps, settings.bitrate), (1920, 1080, 60, 20_000_000));
+    share.end();
+}
+
+#[test]
+fn a_line_that_stays_weak_gets_the_cpu_for_the_rest_of_the_share() {
+    let mut share = share(SCREEN, Engine::default(), true);
+    share.climb();
+    share.bitrate(1.2);
+    let got = share.during(7000);
+    println!("{got:?}");
+    assert!((4900..6000).contains(&got.cpu.unwrap()) && got.longest < 300, "{got:?}");
+    share.bitrate(20.0);
+    assert!(share.during(3000).engine.is_none());
+    assert_eq!(share.opened(true), 1);
+    share.end();
+}
+
+#[test]
+fn a_computer_without_a_video_engine_uses_the_cpu_and_looks_only_once() {
+    let mut share = share(SCREEN, Engine { missing: true, ..Engine::default() }, true);
+    let got = share.climb();
+    assert!(got.cpu.unwrap() < 500 && got.engine.is_none(), "{got:?}");
+    assert_eq!(share.opened(true), 1);
+    share.end();
+}
+
+#[test]
+fn small_windows_are_no_work_for_the_video_engine() {
+    let mut share = share((900, 600), Engine::default(), true);
+    assert!(share.climb().engine.is_none());
     assert_eq!(share.opened(true), 0);
     share.end();
-}
-
-#[test]
-fn when_the_line_gets_weak_the_cpu_takes_over_at_once_and_the_engine_is_asked_for_nothing_more() {
-    let mut share = share(SCREEN, Engine::default(), Wish::default());
-    assert!(share.climb().engine.is_some());
-    share.bitrate(5.0);
-    assert!(share.during(400).cpu.is_none(), "still good enough");
-    let before = share.log().len();
-    share.bitrate(1.2);
-    share.requests.send(Request::Keyframe).unwrap();
-    let got = share.during(1000);
-    println!("{got:?}");
-    assert!(got.cpu.unwrap() < 200 && got.engine_last.is_none_or(|last| last < 200), "{got:?}");
-    let since = share.log().split_off(before);
-    assert!(!since.iter().any(|did| matches!(did, Did::Change(true, _) | Did::Keyframe(true))), "{since:?}");
-    assert!(since.contains(&Did::Close(true)), "{since:?}");
-    // Good again, but that has to last now.
-    share.bitrate(20.0);
-    assert!(share.during(5000).engine.is_none());
-    share.end();
-}
-
-#[test]
-fn a_computer_without_a_video_engine_stays_on_the_cpu_and_looks_only_once() {
-    let mut share = share(SCREEN, Engine { missing: true, ..Engine::default() }, Wish::default());
-    let got = share.climb();
-    assert!(got.engine.is_none() && got.longest < 200, "{got:?}");
-    assert_eq!(share.opened(true), 1);
-    share.end();
-}
-
-#[test]
-fn a_video_engine_that_does_not_begin_holds_nothing_up() {
-    let mut share =
-        share(SCREEN, Engine { begins_after: Duration::from_secs(8), ..Engine::default() }, Wish::default());
-    let first = share.climb();
-    let then = share.during(6500);
-    assert!(first.engine.is_none() && then.engine.is_none(), "{first:?} {then:?}");
-    assert!(first.longest < 200 && then.longest < 200, "{first:?} {then:?}");
-    assert_eq!(share.opened(true), 1);
-    share.end();
-}
-
-#[test]
-fn when_the_video_engine_stops_the_cpu_goes_on() {
-    let stops_after = Some(Duration::from_millis(1500));
-    let mut share = share(SCREEN, Engine { stops_after, ..Engine::default() }, Wish::default());
-    assert!(share.climb().engine.is_some());
-    let got = share.during(1500);
-    println!("{got:?}");
-    assert!(got.cpu_last.is_some() && got.longest < 300, "{got:?}");
-    assert_eq!(share.opened(true), 1, "not at once again");
-    share.end();
-}
-
-#[test]
-fn small_windows_stay_on_the_cpu() {
-    let mut share = share((900, 600), Engine::default(), Wish::default());
-    assert!(share.climb().engine.is_none());
-    assert!(share.during(2500).engine.is_none());
-    share.end();
-}
-
-#[test]
-fn without_a_codec_the_video_engine_works_alone_but_not_with_little() {
-    let mut share = share(SCREEN, Engine { alone: true, ..Engine::default() }, Wish::default());
-    let got = share.during(1000);
-    assert!(got.engine.is_some() && got.cpu.is_none(), "{got:?}");
-    share.bitrate(0.3);
-    assert!(share.during(500).engine.is_some());
-    share.end();
-}
-
-#[test]
-fn when_nothing_can_encode_the_share_says_what_is_missing() {
-    let mut share = share(SCREEN, Engine { alone: true, missing: true, ..Engine::default() }, Wish::default());
-    assert!(share.during(1000).engine.is_none());
-    assert_eq!(share.events.try_iter().last(), Some(Event::Ended(Some("no codec".into()))));
 }

@@ -237,6 +237,11 @@ pub struct Local {
     pub share_outline: bool,
     /// Whether Cisco's OpenH264 may be fetched and used where there is no video engine.
     pub cisco_codec: bool,
+    /// Whether the graphics card encodes what is shared. Off unless asked for: some of them hang.
+    pub share_with_gpu: bool,
+    /// Ringing for a call, and a short sound for a new message.
+    pub ring_sound: bool,
+    pub message_sound: bool,
     /// Names of the sound devices, empty for what the system uses. Python numbers and names them differently.
     pub microphone: String,
     pub speaker: String,
@@ -244,7 +249,15 @@ pub struct Local {
 
 impl Default for Local {
     fn default() -> Local {
-        Local { share_outline: true, cisco_codec: true, microphone: String::new(), speaker: String::new() }
+        Local {
+            share_outline: true,
+            cisco_codec: true,
+            share_with_gpu: false,
+            ring_sound: true,
+            message_sound: true,
+            microphone: String::new(),
+            speaker: String::new(),
+        }
     }
 }
 

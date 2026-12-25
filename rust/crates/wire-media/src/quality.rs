@@ -27,11 +27,13 @@ const fn level(width: u32, fps: u32, least: u32, most: u32, who: Who) -> Level {
 
 /// On a weak line a sharp picture counts for more than a smooth one: text has to stay readable. A slow CPU gets smaller
 /// pictures instead, as half as many would be a waste of a good line.
-const LEVELS: [Level; 10] = [
+const LEVELS: [Level; 12] = [
     level(2560, 60, 12_000_000, 30_000_000, Who::Both),
     level(1920, 60, 5_000_000, 20_000_000, Who::Both),
-    level(1600, 60, 3_500_000, 14_000_000, Who::Both),
-    level(1280, 60, 2_200_000, 9_000_000, Who::Both),
+    level(1600, 60, 3_500_000, 14_000_000, Who::Network),
+    level(1920, 30, 0, 12_000_000, Who::Processor),
+    level(1600, 30, 0, 8_000_000, Who::Processor),
+    level(1280, 60, 2_200_000, 9_000_000, Who::Network),
     level(1280, 30, 1_200_000, 5_000_000, Who::Both),
     level(1280, 15, 500_000, 2_500_000, Who::Network),
     level(960, 30, 0, 2_500_000, Who::Processor),
@@ -40,18 +42,15 @@ const LEVELS: [Level; 10] = [
     level(640, 15, 0, 800_000, Who::Both),
 ];
 /// Where a computer without a video engine begins: 720p30, or 540p30 with few cores.
-const SOFTWARE_START: usize = 4;
-const WEAK_START: usize = 6;
-
-/// Enough for a size somebody has chosen.
-const PLENTY: u32 = 8_000_000;
+const SOFTWARE_START: usize = 6;
+const WEAK_START: usize = 8;
 
 /// Of the time between two pictures, the part encoding may take. The rest is for the shared program.
 const BUSY: f64 = 0.6;
 /// What the next better level may take by calculation before it is tried.
 const ROOM: f64 = 0.4;
 const SLOW_AFTER: Duration = Duration::from_secs(1);
-const TRY_AFTER: Duration = Duration::from_secs(6);
+const TRY_AFTER: Duration = Duration::from_secs(2);
 /// After a better level turned out to be too much.
 const TRY_AGAIN_AFTER: Duration = Duration::from_secs(60);
 
@@ -120,25 +119,15 @@ impl Quality {
         self.processor = self.processor.max(if cores < 4 { WEAK_START } else { SOFTWARE_START });
     }
 
-    /// The video engine has the work now, and the CPU no longer limits anything.
-    pub fn engine(&mut self) {
-        self.processor = 0;
-        (self.slow, self.fast) = (None, None);
-    }
-
     pub fn settings(&self) -> Settings {
         self.at(self.network.max(self.processor))
     }
 
-    /// What a video engine would be asked for.
-    pub fn for_engine(&self) -> Settings {
-        self.at(self.network)
-    }
-
-    /// The network carries the best this share can be, or nearly.
-    pub fn full(&self) -> bool {
-        let best = Quality::new(self.wish, self.original, self.high_profile);
-        if self.wish.automatic() { self.network == best.network } else { self.bitrate >= best.bitrate.min(PLENTY) }
+    /// For a video engine, which the CPU does not limit and which gets this bitrate at least.
+    pub fn for_engine(&self, least: u32) -> Settings {
+        let mut quality = Quality::new(self.wish, self.original, self.high_profile);
+        quality.network(self.bitrate.max(least));
+        quality.settings()
     }
 
     fn at(&self, level: usize) -> Settings {
@@ -266,8 +255,8 @@ mod tests {
         quality.software(2);
         assert_eq!(size(&quality), (960, 600, 30));
         assert!(!quality.processor(ms(3), after(0)));
-        assert!(!quality.processor(ms(3), after(5000)));
-        assert!(quality.processor(ms(3), after(6100)), "enough room for 720p30");
+        assert!(!quality.processor(ms(3), after(1900)));
+        assert!(quality.processor(ms(3), after(2100)), "enough room for 720p30");
         assert_eq!(size(&quality), (1280, 800, 30));
         assert!(!quality.processor(ms(25), after(7000)), "one slow second first");
         assert!(quality.processor(ms(25), after(8100)));

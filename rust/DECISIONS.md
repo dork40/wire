@@ -564,18 +564,24 @@ Made-up lines, a real libwebrtc viewer, 35 s, 3 runs each with a page of text (7
 The version before used 0.29 on the bursts line, at 360p to 720p, and text below 18 px could not be read; now 10 px can. In one of three Wi-Fi runs with scenery the CPU of the laptop (saving power) was too slow and the size went
 to 540p. Not measured again on a real mobile line yet.
 
-### Who encodes: the CPU first, the video engine once the line is good (`handover.rs`, `session.rs`)
+### Who encodes: the CPU, unless the user asks for the graphics card (2026-12-24, `session.rs`)
 
-The video engine of an AMD card hung with a new encoder for 960x540 at 1.4 Mbit/s (section 17), which is just what a careful start asks for. So:
+The video engine of an AMD card hung twice (section 17), and with it the whole screen. A share is not worth that risk, so 2.0 encodes on the CPU everywhere, whatever the card is.
 
-- **Every share begins on the CPU.** The video engine takes over when the line has carried full quality (6.25 Mbit/s for 1080p60) for 0.5 s, or at least 4 Mbit/s for 2 s.
-- **The new source is opened beside the old one**, each on its own thread, and takes over with its first keyframe. So nothing stands still, however long the driver needs. If it
-  brings no picture within 5 s, or there is no video engine, the CPU goes on and it is not tried again in this share.
-- **Below 3 Mbit/s the CPU takes over again.** The video engine is told nothing more then, neither the new bitrate nor the wish for a keyframe. It comes back after 10 s of a good line at the
-  earliest, then 20 s, up to 5 min; when it stopped by itself (a window with a new size) after 3 s, doubling too.
-- **It is never asked for less than 800,000 pixels or 3 Mbit/s.** So small windows, a bitrate chosen below 4 Mbit/s and the camera (720p, 2.5 Mbit/s, and it cannot be opened twice) stay on the CPU.
-  Price: the camera costs a computer with a video engine about a quarter of a core more than before (section 9: 8.6 ms per picture), on old ones more, where size steps down by the measured time.
-- **Exception:** where the CPU cannot encode at all (Cisco's file missing or switched off, a desktop that keeps pictures inside the GPU) the video engine works alone, with at least 4 Mbit/s as before.
-  A weak line freezes there as it always did. The file is fetched when a share is offered.
-- Tested with made-up encoders and a made-up network (`tests/handover.rs`): 1080p60 from the "engine" within 3 s, no gap over 100 ms although it takes 400 ms to open. **Not tried with a real video engine**, on
-  purpose; also open: whether every desktop portal lets one choice be captured twice at the same time (if not, the CPU goes on).
+- **Opt-in:** "Share with graphics card" in /settings, kept per computer (`share_with_gpu` in the local file, not synced). The old `stream_hardware`, which is on for everybody coming from 1.x, now only means
+  watching. Nothing changes over to the card by itself, also not when the CPU codec is missing: then the share says so.
+- **Opted in** the card works from the beginning, never with less than 800,000 pixels or 4 Mbit/s. If it does not work, or the line carries less than 3 Mbit/s for 5 s, the CPU does the rest of that share.
+- An automatic change on a good line was written and tested with made-up encoders on 2026-12-23 and taken out again.
+- **What the CPU reaches** (Ryzen 7 7735HS, saving power, one thread, scenery that changes everywhere): 11.5 ms per 1080p picture, 4.7 ms at 720p. It begins at 720p30 and takes the next step after 2 s when
+  that would use less than 40 % of the time: 1080p30 here. 1080p60 needs a CPU about twice as fast. One half as fast stays at 900p30 or 720p30.
+- **One thread.** OpenH264 can only use more with slices of limited size; that made it 25 to 35 % faster and broke its bitrate control (up to 56 of 90 pictures left out at 720p).
+- Tested with made-up encoders (`tests/engine.rs`); no real video engine was used.
+
+### A call next to a share (2026-12-24, `vendor/str0m/src/pacer/flight.rs`)
+
+A line that suddenly carries little fills its queue with what the share still sends, and the call waits behind it. On mobile data the call was 5.6 s late. In the lab a line falling from 5 to 0.4 Mbit/s
+did the same: 5.1 s late, more than 400 ms for 12 s, because the estimate needs half a second to react and the share then went on just fast enough to keep the queue full.
+
+- Not more is sent than came through lately within the shortest round trip and 60 ms. That holds before any estimate has changed.
+- When the round trip is 300 ms longer than the shortest, only one packet per 200 ms goes out until the queue is gone, and what the line carried before is forgotten.
+- Repeats go through the same limit. Pictures wait at the encoder, which then makes fewer, instead of being thrown away at the cost of a keyframe.

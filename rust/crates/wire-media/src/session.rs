@@ -12,18 +12,22 @@ use tokio::time::timeout;
 
 use crate::clock::now_us;
 use crate::feedback::Far;
-use crate::handover::{ENOUGH, Handover};
 use crate::quality::{Quality, Wish};
 use crate::transport::{Incoming, Outgoing, Request};
-use crate::video::{Coding, Encoded, Result, Settings, Source, Viewer, fit};
+use crate::video::{Coding, Encoded, Result, Settings, Source, Viewer};
 
 /// How long the numbers in a report look back.
 const WINDOW: i64 = 10_000_000;
 /// A shared window that changes its size ends the capture. Opening it again gets the new size.
 const REOPEN: usize = 5;
 const REOPEN_WITHIN: Duration = Duration::from_secs(3);
-/// The video engine has to deliver its first picture within this time.
-const TAKES_OVER_WITHIN: Duration = Duration::from_secs(5);
+/// Bits per second and pixels the video engine is never asked for less of: that of an AMD card hung twice right after a new
+/// encoder for a small picture with little bitrate.
+const ENOUGH: u32 = 4_000_000;
+const SMALLEST: u32 = 800_000;
+/// A line that carries less for so long gets the CPU for the rest of the share.
+const TOO_LITTLE: u32 = 3_000_000;
+const WEAK_FOR: Duration = Duration::from_secs(5);
 /// How long to wait for a picture before looking at the network again.
 const NEWS: Duration = Duration::from_millis(5);
 /// Pictures in a row the video engine may refuse before the CPU takes over.
@@ -173,9 +177,8 @@ pub type OpenSource = Arc<dyn Fn(Settings, bool, &dyn Fn() -> bool) -> Result<Bo
 /// Opens a window. The flag asks for decoding without the video engine.
 pub type OpenViewer = Box<dyn Fn(bool, Coding) -> Result<Box<dyn Viewer>> + Send>;
 
-/// Starts sending once the viewer is connected. The screen or camera is not touched before. It begins on the CPU; with
-/// `engine` the video engine takes over once the line is good, for which the source is open twice for a moment. That is not
-/// possible with a camera.
+/// Starts sending once the viewer is connected. The screen or camera is not touched before. The CPU encodes, or with
+/// `engine` the video engine, until that fails or the line is too weak for it.
 pub fn send(
     link: Outgoing,
     open: OpenSource,
@@ -209,11 +212,14 @@ fn sending(
     let mut quality = Quality::new(wish, original, link.high_profile);
     quality.network(link.start);
     quality.software(cores);
-    let mut handover = Handover::new(engine);
-    // The CPU cannot do it at all: the codec is missing, or the desktop keeps its pictures inside the GPU. Says why.
-    let mut only_engine: Option<String> = None;
+    // The video engine only when the user has asked for it, and never for small pictures (DECISIONS.md, section 17).
+    let mut engine = engine && original.0 * original.1 >= SMALLEST;
+    let wanted = |quality: &mut Quality, engine: bool| {
+        if engine { quality.for_engine(ENOUGH) } else { quality.settings() }
+    };
     let mut failed: VecDeque<Instant> = VecDeque::new();
-    let mut stage = Stage::new(Worker::start(shared, open, quality.settings(), false));
+    let mut weak: Option<Instant> = None;
+    let mut worker = Worker::start(shared, open, wanted(&mut quality, engine), engine);
     let mut shown: Option<Settings> = None;
     let mut last = i64::MIN;
     loop {
@@ -227,98 +233,55 @@ fn sending(
         while let Ok(request) = link.requests.try_recv() {
             match request {
                 Request::Bitrate(bitrate) => {
-                    quality.network(if only_engine.is_some() { bitrate.max(ENOUGH) } else { bitrate });
+                    quality.network(bitrate);
+                    if bitrate >= TOO_LITTLE {
+                        weak = None;
+                    } else {
+                        weak.get_or_insert_with(Instant::now);
+                    }
                 }
                 Request::Keyframe | Request::Connected => keyframe = true,
             }
         }
         let now = Instant::now();
-        quality.processor(stage.now.cost(), now);
-
-        if !shared.paused.load(Ordering::Relaxed) && only_engine.is_none() {
-            let wanted = quality.for_engine();
-            let engine = handover.decide(&stage.now.real(wanted, original), quality.full(), now);
-            if engine == stage.now.engine {
-                // No longer needed.
-                stage.next(None);
-            } else if let Some(next) = &mut stage.next {
-                next.ask(if engine { wanted } else { quality.settings() });
-                if engine && next.since.elapsed() > TAKES_OVER_WITHIN {
-                    crate::note("the video engine does not begin");
-                    handover.impossible();
-                    stage.next(None);
-                }
-            } else {
-                if !engine {
-                    quality.software(cores);
-                }
-                let settings = if engine { wanted } else { quality.settings() };
-                stage.next(Some(Worker::start(shared, open, settings, engine)));
+        if engine {
+            if weak.is_some_and(|since| now.duration_since(since) > WEAK_FOR) {
+                crate::note("the line is too weak for the video engine; the CPU goes on");
+                engine = false;
+                worker.close();
+                worker = Worker::start(shared, open, quality.settings(), false);
             }
+        } else {
+            quality.processor(worker.cost(), now);
         }
-        // While the CPU is taking over the video engine goes on as it was: what the line needs now is not for it.
-        if !(stage.now.engine && stage.next.is_some()) {
-            stage.now.ask(if stage.now.engine { quality.for_engine() } else { quality.settings() });
-            if keyframe {
-                stage.now.keyframe();
-            }
+        worker.ask(wanted(&mut quality, engine));
+        if keyframe {
+            worker.keyframe();
         }
 
         let mut picture = None;
-        match stage.next.as_mut().and_then(Worker::news) {
-            Some(Made::Picture(first)) if first.keyframe => {
-                stage.take_over();
-                if stage.now.engine {
-                    quality.engine();
-                }
-                crate::note(&format!("{} from now on: {}", now_us() / 1000, stage.now.state.engine));
-                picture = Some(first);
-            }
+        match worker.wait(NEWS) {
+            Some(Made::Picture(next)) => picture = Some(next),
             Some(Made::Failed(problem)) => {
-                crate::note(&format!("no change of the encoder: {problem}"));
-                let engine = stage.next.as_ref().is_some_and(|next| next.engine);
-                stage.next(None);
-                if engine {
-                    handover.impossible();
+                failed.retain(|at| now.duration_since(*at) < REOPEN_WITHIN);
+                failed.push_back(now);
+                if engine && !worker.worked {
+                    crate::note(&format!("no video engine, the CPU goes on: {problem}"));
+                    engine = false;
+                    failed.clear();
+                } else if failed.len() > REOPEN {
+                    return Err(problem);
                 } else {
-                    quality.engine();
-                    quality.network(quality.for_engine().bitrate.max(ENOUGH));
-                    only_engine = Some(problem);
+                    crate::note(&format!("opening the picture again: {problem}"));
                 }
+                // A camera can only be opened after it has been closed.
+                worker.close();
+                worker = Worker::start(shared, open, wanted(&mut quality, engine), engine);
             }
-            _ => match stage.now.wait(NEWS) {
-                Some(Made::Picture(next)) => picture = Some(next),
-                Some(Made::Failed(problem)) => {
-                    failed.retain(|at| now.duration_since(*at) < REOPEN_WITHIN);
-                    failed.push_back(now);
-                    let never = stage.now.asked == stage.now.state.answered && !stage.now.worked;
-                    let was_engine = stage.now.engine;
-                    if only_engine.is_none() && !was_engine && engine && never && failed.len() > 1 {
-                        crate::note(&format!("the CPU cannot encode this: {problem}"));
-                        quality.engine();
-                        quality.network(quality.for_engine().bitrate.max(ENOUGH));
-                        only_engine = Some(problem);
-                        failed.clear();
-                    } else if failed.len() > REOPEN || only_engine.is_some() && !stage.now.worked {
-                        return Err(only_engine.unwrap_or(problem));
-                    } else {
-                        crate::note(&format!("opening the picture again: {problem}"));
-                        if was_engine {
-                            handover.ended(now);
-                            quality.software(cores);
-                        }
-                    }
-                    let alone = only_engine.is_some();
-                    let settings = if alone { quality.for_engine() } else { quality.settings() };
-                    // A camera can only be opened after it has been closed.
-                    stage.close();
-                    stage = Stage::new(Worker::start(shared, open, settings, alone));
-                }
-                None => {}
-            },
+            None => {}
         }
 
-        let state = &stage.now.state;
+        let state = &worker.state;
         if let Some(settings) = state.settings {
             {
                 let mut counter = shared.counter();
@@ -330,7 +293,7 @@ fn sending(
             }
         }
         if let Some(mut picture) = picture {
-            // Two sources can overlap by a picture.
+            // One source after another.
             picture.taken = picture.taken.max(last.saturating_add(1));
             let first = last == i64::MIN;
             last = picture.taken;
@@ -340,55 +303,12 @@ fn sending(
                 counter.bytes(picture.data.len());
             }
             if first {
-                events(Event::Started(stage.now.state.engine));
+                events(Event::Started(worker.state.engine));
             }
             if link.pictures.blocking_send(picture).is_err() {
                 return Ok(Some("the other person left".into()));
             }
         }
-    }
-}
-
-/// The source whose pictures are sent, and the one that is to take over.
-struct Stage {
-    now: Worker,
-    next: Option<Worker>,
-    /// They are closing. That may take a moment, which the pictures do not wait for.
-    leaving: Vec<JoinHandle<()>>,
-}
-
-impl Stage {
-    fn new(now: Worker) -> Stage {
-        Stage { now, next: None, leaving: Vec::new() }
-    }
-
-    fn next(&mut self, next: Option<Worker>) {
-        if let Some(mut old) = std::mem::replace(&mut self.next, next) {
-            self.leaving.extend(old.leave());
-        }
-    }
-
-    fn take_over(&mut self) {
-        if let Some(next) = self.next.take() {
-            let mut old = std::mem::replace(&mut self.now, next);
-            self.leaving.extend(old.leave());
-        }
-        self.leaving.retain(|thread| !thread.is_finished());
-    }
-
-    /// Returns when nothing is open any more.
-    fn close(&mut self) {
-        self.next(None);
-        self.leaving.extend(self.now.leave());
-        for thread in self.leaving.drain(..) {
-            let _ = thread.join();
-        }
-    }
-}
-
-impl Drop for Stage {
-    fn drop(&mut self) {
-        self.close();
     }
 }
 
@@ -415,9 +335,6 @@ struct State {
 
 /// One open source on a thread of its own.
 struct Worker {
-    /// The video engine is meant to do the work.
-    engine: bool,
-    since: Instant,
     settings: Settings,
     asked: u32,
     worked: bool,
@@ -448,8 +365,6 @@ impl Worker {
             }
         });
         Worker {
-            engine,
-            since: Instant::now(),
             settings,
             asked: 0,
             worked: false,
@@ -470,16 +385,6 @@ impl Worker {
         }
     }
 
-    /// With the size the pictures would really have. `original` may be out of date, because windows change.
-    fn real(&self, wanted: Settings, original: (u32, u32)) -> Settings {
-        let smaller = self.state.settings.filter(|now| {
-            self.state.answered == self.asked && now.width < self.settings.width && now.height < self.settings.height
-        });
-        let original = smaller.map_or(original, |now| (now.width, now.height));
-        let (width, height) = fit(original, (wanted.width, wanted.height));
-        Settings { width, height, ..wanted }
-    }
-
     fn keyframe(&self) {
         let _ = self.asks.send(Ask::Keyframe);
     }
@@ -489,10 +394,6 @@ impl Worker {
         if self.state.answered == self.asked { self.state.cost } else { Duration::ZERO }
     }
 
-    fn news(&mut self) -> Option<Made> {
-        self.wait(Duration::ZERO)
-    }
-
     fn wait(&mut self, limit: Duration) -> Option<Made> {
         let (state, made) = self.made.as_ref()?.recv_timeout(limit).ok()?;
         self.state = state;
@@ -500,11 +401,19 @@ impl Worker {
         made
     }
 
-    /// Ends the thread, which closes the source. It does not wait for a reader any more.
-    fn leave(&mut self) -> Option<JoinHandle<()>> {
+    /// Returns when the source is closed.
+    fn close(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.made = None;
-        self.thread.take()
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

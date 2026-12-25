@@ -22,6 +22,9 @@ Added, marked `Wire:` in the source (`register_nack.rs`, `register.rs`, `receive
 
 - `StreamTx::round_trip`: from the last report of the viewer. A long one shows a queue in the network (`wire-media/src/feedback.rs`).
 
+- `pacer/flight.rs`, `PacerImpl::hold`, `TwccSendRegister::in_flight`: a limit for what is on its way, so that a call next to a share does not wait behind it.
+- `TwccSendRegister` keeps 5000 packets instead of 1000.
+
 For changing networks (`lib.rs`, `sctp/snap.rs`), tested by `wire-cli/tests/moving.rs`:
 
 - `Rtc::take_new_address`: the peer speaks from an address it had not used before.

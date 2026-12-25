@@ -11,6 +11,8 @@ use crate::{screen, share};
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Row {
     Notifications,
+    RingSound,
+    MessageSound,
     DoNotDisturb,
     GroupInvites,
     VoiceMode,
@@ -27,12 +29,15 @@ enum Row {
     ShareBitrate,
     ShareProfile,
     Hardware,
+    ShareOnCard,
     SystemAudio,
     Back,
 }
 
-const ROWS: [(Row, &str, &str); 19] = [
+const ROWS: [(Row, &str, &str); 22] = [
     (Row::Notifications, "Notifications", "They appear only while you look at another window."),
+    (Row::RingSound, "Ringtone", "Rings when somebody calls you. Do Not Disturb keeps it quiet."),
+    (Row::MessageSound, "Message sound", "Not for the room you are looking at. Do Not Disturb keeps it quiet."),
     (Row::DoNotDisturb, "Do Not Disturb", "Suppresses Wire notifications and tells the directory you are unavailable."),
     (Row::GroupInvites, "Allow group invites", "When off, the directory rejects new group invitations for you."),
     (
@@ -60,10 +65,11 @@ const ROWS: [(Row, &str, &str); 19] = [
         "For every profile but auto. The most that is sent; it adapts to the network.",
     ),
     (Row::ShareProfile, "Share profile", "Auto adapts everything. The others are sensible starting points."),
+    (Row::Hardware, "Watch with graphics card", "Off leaves showing other people's shares to the processor."),
     (
-        Row::Hardware,
-        "Hardware acceleration",
-        "Off leaves the video work to the processor, for graphics drivers that misbehave.",
+        Row::ShareOnCard,
+        "Share with graphics card",
+        "Risky: with some cards the whole screen hung. For your next share, with a good connection only.",
     ),
     (Row::SystemAudio, "System audio", "Shares what your speakers play, encrypted like the picture."),
     (Row::Back, "Back", "Return to chat."),
@@ -157,6 +163,9 @@ impl Menu {
             Row::ShareBitrate => format!("{} Mbps", settings.bitrate()),
             Row::ShareProfile => settings.text("stream_profile").into(),
             Row::Hardware => on(settings.on("stream_hardware")),
+            Row::ShareOnCard => on(local.share_with_gpu),
+            Row::RingSound => on(local.ring_sound),
+            Row::MessageSound => on(local.message_sound),
             Row::SystemAudio => on(settings.on("stream_system_audio")),
             Row::Back => String::new(),
         }
@@ -171,8 +180,11 @@ impl Menu {
             KeyCode::Left | KeyCode::Right => {
                 let (row, forward) = (ROWS[self.selected].0, key == KeyCode::Right);
                 let settings = data()?.checked_settings()?;
-                if matches!(row, Row::Microphone | Row::Speakers) {
-                    let local = self.device(row, data()?.local()?, forward);
+                if matches!(
+                    row,
+                    Row::Microphone | Row::Speakers | Row::RingSound | Row::MessageSound | Row::ShareOnCard
+                ) {
+                    let local = self.of_this_computer(row, data()?.local()?, forward);
                     data()?.save_local(&local)?;
                 } else {
                     let changes = self.change(row, &settings, forward);
@@ -188,17 +200,20 @@ impl Menu {
         Ok(Step::Stay)
     }
 
-    fn device(&self, row: Row, local: Local, forward: bool) -> Local {
+    fn of_this_computer(&self, row: Row, local: Local, forward: bool) -> Local {
         let next = |devices: &[Info], chosen: &str| {
             // The first choice is to have none.
             let at = devices.iter().position(|device| device.name == chosen).map_or(0, |at| at + 1);
             let at = step(at, devices.len() + 1, forward);
             at.checked_sub(1).map(|at| devices[at].name.clone()).unwrap_or_default()
         };
-        if row == Row::Microphone {
-            Local { microphone: next(&self.choices.microphones, &local.microphone), ..local }
-        } else {
-            Local { speaker: next(&self.choices.speakers, &local.speaker), ..local }
+        match row {
+            Row::Microphone => Local { microphone: next(&self.choices.microphones, &local.microphone), ..local },
+            Row::Speakers => Local { speaker: next(&self.choices.speakers, &local.speaker), ..local },
+            Row::RingSound => Local { ring_sound: !local.ring_sound, ..local },
+            Row::MessageSound => Local { message_sound: !local.message_sound, ..local },
+            Row::ShareOnCard => Local { share_with_gpu: !local.share_with_gpu, ..local },
+            _ => local,
         }
     }
 
@@ -248,7 +263,13 @@ impl Menu {
             }
             Row::Hardware => set("stream_hardware", switch("stream_hardware")),
             Row::SystemAudio => set("stream_system_audio", switch("stream_system_audio")),
-            Row::ShareWindow | Row::Microphone | Row::Speakers | Row::Back => {}
+            Row::ShareWindow
+            | Row::Microphone
+            | Row::Speakers
+            | Row::RingSound
+            | Row::MessageSound
+            | Row::ShareOnCard
+            | Row::Back => {}
         }
         changes
     }
@@ -321,10 +342,21 @@ mod tests {
         let mut local = Local::default();
         let mut seen = Vec::new();
         for _ in 0..3 {
-            local = menu().device(Row::Microphone, local, true);
+            local = menu().of_this_computer(Row::Microphone, local, true);
             seen.push(local.microphone.clone());
         }
         assert_eq!(seen, ["one", "two", ""]);
-        assert_eq!(menu().device(Row::Speakers, local, true).speaker, "", "there are none");
+        assert_eq!(menu().of_this_computer(Row::Speakers, local, true).speaker, "", "there are none");
+    }
+
+    #[test]
+    fn the_card_encodes_only_when_asked_to() {
+        let start = Local::default();
+        assert!(!start.share_with_gpu && start.ring_sound && start.message_sound);
+        for row in [Row::ShareOnCard, Row::RingSound, Row::MessageSound] {
+            let once = menu().of_this_computer(row, start.clone(), true);
+            assert_ne!(once, start);
+            assert_eq!(menu().of_this_computer(row, once, false), start);
+        }
     }
 }
