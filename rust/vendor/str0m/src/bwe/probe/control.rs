@@ -398,7 +398,10 @@ impl ProbeControl {
         // Periodic ALR probe at 2× desired (capped by queue_probe to 2× desired anyway).
         // Using desired rather than estimate allows discovering higher capacity when
         // the app wants more bandwidth than currently estimated.
-        let target = desired * self.config.further_exponential_probe_scale;
+        // Wire: and of the estimate. Here the wish is many times what a weak line carries, and at 2x of it alone a probe was
+        // 100 KB, which held up a call for two seconds.
+        let wish = self.last_estimate.map_or(desired, |estimate| desired.min(estimate));
+        let target = wish * self.config.further_exponential_probe_scale;
         self.queue_probe(target, ProbeKind::PeriodicAlr, desired, now);
         true
     }
@@ -546,9 +549,16 @@ impl ProbeControl {
 
         let cluster_id = self.next_cluster_id.inc();
 
+        // Wire: at the beginning nobody knows the line, and after a large drop it may carry little now, so those stay small.
+        let shortest = self.config.min_probe_duration;
+        let duration = if matches!(kind, ProbeKind::Initial | ProbeKind::LargeDrop) {
+            shortest
+        } else {
+            super::bursts::duration(bitrate, shortest)
+        };
         let config = ProbeClusterConfig::new(cluster_id, bitrate, kind)
             .with_min_packet_count(self.config.min_probe_packets_sent)
-            .with_duration(self.config.min_probe_duration)
+            .with_duration(duration)
             .with_min_probe_delta(self.config.min_probe_delta);
 
         // Threshold for further exponential probing (probe_bitrate * 0.7).
@@ -1121,5 +1131,29 @@ mod test {
             probe.is_some(),
             "Should continue periodic probing in ALR even when estimate >= max_bitrate"
         );
+    }
+}
+
+#[cfg(test)]
+mod wire_test {
+    use super::*;
+    use crate::rtp_::DataSize;
+
+    #[test]
+    fn a_probe_without_need_stays_near_the_estimate_whatever_is_wished() {
+        let mut control = ProbeControl::new();
+        control.enable(true);
+        let now = Instant::now();
+        control.set_desired_bitrate(Bitrate::mbps(27));
+        control.set_estimated_bitrate(Bitrate::kbps(400), BandwidthLimitedCause::DelayBasedLimited);
+        let first = control.handle_timeout(now).unwrap();
+        assert!(first.target_bytes() < DataSize::bytes(3_000), "small on a line nobody knows");
+        let _ = control.handle_timeout(now);
+        assert!(control.handle_timeout(now + Duration::from_secs(2)).is_none());
+        control.set_alr_start_time(now + Duration::from_secs(2));
+        assert!(control.handle_timeout(now + Duration::from_secs(2)).is_none());
+        let probe = control.handle_timeout(now + Duration::from_secs(7)).unwrap();
+        assert!(probe.is_alr_probe());
+        assert_eq!(probe.target_bitrate(), Bitrate::kbps(800));
     }
 }

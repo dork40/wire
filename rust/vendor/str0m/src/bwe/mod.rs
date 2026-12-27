@@ -43,7 +43,7 @@ use smoother::EstimateSmoother;
 pub(crate) use macros::{log_pacer_media_debt, log_pacer_padding_debt};
 #[cfg(test)]
 pub(crate) use probe::ProbeKind;
-pub(crate) use probe::{BandwidthLimitedCause, ProbeEstimator};
+pub(crate) use probe::{BandwidthLimitedCause, LowProbe, ProbeEstimator};
 pub(crate) use probe::{ProbeClusterState, ProbeControl};
 
 #[cfg(feature = "_internal_test_exports")]
@@ -140,6 +140,8 @@ struct SendSideBandwidthEstimator {
     acked_bitrate_estimator: AckedBitrateEstimator,
     probe_control: ProbeControl,
     probe_estimator: ProbeEstimator,
+    /// Wire: see `probe/bursts.rs`.
+    low_probe: LowProbe,
     // First nonempty transport feedback; starts loss estimation and enables ALR probing.
     started_at: Option<Instant>,
     alr_detector: AlrDetector,
@@ -164,6 +166,7 @@ impl SendSideBandwidthEstimator {
             ),
             probe_control: ProbeControl::new(),
             probe_estimator: ProbeEstimator::new(),
+            low_probe: LowProbe::default(),
             started_at: None,
             alr_detector,
             link_capacity_estimator: LinkCapacityEstimator::new(),
@@ -198,7 +201,9 @@ impl SendSideBandwidthEstimator {
         // Feed records to probe estimator for analysis and process any new probe results
         let mut latest_probe_result = None;
         for (config, bitrate) in self.probe_estimator.update(send_records.iter().copied()) {
-            latest_probe_result = Some(bitrate);
+            let estimate = latest_probe_result.or(self.delay_controller.last_estimate());
+            latest_probe_result =
+                self.low_probe.believe(config.cluster(), bitrate, estimate, now).or(latest_probe_result);
 
             // Update link capacity estimator for every successful ALR probe, not just the latest.
             // The estimator internally takes the max of all probe results, building up knowledge
