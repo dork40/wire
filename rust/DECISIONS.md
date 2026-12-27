@@ -605,3 +605,31 @@ What is left is what was on its way when the line broke down: 0.25 Mbit/s need 2
   when its settings come back over the server it is put in again if push-to-talk was chosen here, or if "open" became "ptt" there. Somebody who chose push-to-talk in 1.x with F12 cannot be told
   apart and gets an open microphone, with the line saying so. `voice_mode` itself is not rewritten, so a computer with 1.x keeps its behaviour.
 - **Muting** ends with the call. While somebody asked during it may still answer it stays, or they would hear who has just muted themselves.
+
+## 25. A share that stayed small on a good mobile line (2026-12-27, `vendor/str0m/src/bwe/probe/bursts.rs`, `rate.rs`)
+
+On real mobile data one of two rounds sat at 640x360 and 0.25 Mbit/s for 25 s, on a line that carried 7 Mbit/s by plain download just before and after. The call beside it was fine.
+
+- **Not the processor.** A starved sender leaves another trace in the lab: steps of 30 pictures/s, a bitrate that stays above 1.2 Mbit/s, never "packets wait too long". The real log had 15 pictures/s and a falling
+  estimate, and the game that was suspected had ended before that round.
+- **Probes too short for a cell.** It sends in bursts, 5 to 40 ms apart. Five packets in 15 ms arrive as one lump, which is refused as impossible, or on both sides of a pause, which reads as a tenth of the line and was
+  believed at once. With much being sent the probes are larger and work, so this only shows after a dip. The estimate cannot grow far without probes, as it stays below 1.5 times what is sent.
+- Now a probe lasts up to 100 ms, but has no more than 15 KB because of that. The first two and the one after a large drop stay small. A result below the estimate counts when a second probe says so too, and then the better one.
+- The probe without need went to twice the wish, up to 100 KB. It fires more often now that the estimate is right, and held up a call for 2 s once. Now it goes to twice the estimate at most.
+- `Rate` waited 4 to 6 s per step after a dip, as if going up had been a mistake. While the estimate allows three times the present bitrate it is 1 s.
+
+Made-up lines with bursts, a call beside the share, before and after (each number one run, 35 s):
+
+| line | before | now |
+|---|---|---|
+| 0.4 Mbit/s for 6 s, then 7: seconds until 2 Mbit/s are used again | 16, 18, 25, 16, once never | 5, 7, 11, 9, 9 |
+| the same, Mbit/s used after that | 0.86 to 2.05 | 2.17 to 3.48 |
+| the same, call later than 400 ms | 0.5 to 0.7 s of it | 0.4 to 0.7 s |
+| 7 Mbit/s, two dips of half a second | 3.4 to 4.4 | 3.5 to 4.5: no difference |
+| 7 Mbit/s steady; Wi-Fi | 4.1 to 4.4; 5.5 | 4.1 to 4.4; 5.5 |
+| 5, then 0.4, then 2: call later than 400 ms | 3.0 to 3.1 s | 2.2 to 3.1 s |
+| 3, 0.25 for 3 s, 3, 0.5 for 6 s, 3: the same | 2.7 s | 2.7 to 3.4 s |
+| 1 Mbit/s with 1 % loss | 0.56 to 0.69 | 0.50 to 0.56, as many pictures |
+
+Worse, and accepted: in the second dip of the last but one line the call is up to 0.7 s late, because the share uses the line again by then; before, it was still at 0.2 Mbit/s. On a very weak line with loss the longer probes cost
+about 17 % of the bitrate. Probes of 10 KB did not, but then the call was late more often on a jumping line. Not measured on a real mobile line yet.

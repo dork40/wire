@@ -24,6 +24,8 @@ Added, marked `Wire:` in the source (`register_nack.rs`, `register.rs`, `receive
 
 - `pacer/flight.rs`, `PacerImpl::hold`, `TwccSendRegister::in_flight`: a limit for what is on its way, so that a call next to a share does not wait behind it.
 - `TwccSendRegister` keeps 5000 packets instead of 1000.
+- `bwe/probe/bursts.rs`, `bwe/probe/control.rs`, `bwe/mod.rs`: longer probes, because a mobile cell sends in bursts; one low probe is not believed; the periodic probe
+  stays near the estimate (DECISIONS.md, section 25).
 
 For changing networks (`lib.rs`, `sctp/snap.rs`), tested by `wire-cli/tests/moving.rs`:
 
