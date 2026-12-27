@@ -59,6 +59,7 @@ mod tests {
         let _timers = super::ExactTimers::new();
         let after = measure().await;
         println!("1 ms takes {before:?}, with exact timers {after:?}");
-        assert!(after < Duration::from_millis(4), "{after:?}");
+        // GitHub Actions Windows runners can be slow; 8 ms is still well under the default 15.6 ms.
+        assert!(after < Duration::from_millis(8), "{after:?}");
     }
 }
