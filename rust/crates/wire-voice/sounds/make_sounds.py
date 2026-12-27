@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 RATE = 48000
-RING = 0.4      # ringtones 8 dB below full: a ring goes on for a while, a ping is over at once
+RING = 0.2      # ringtones 14 dB below full: a ring goes on for a while, a ping is over at once
 NAMES = {n: i for i, n in enumerate("C C# D D# E F F# G G# A A# B".split())}
 
 
