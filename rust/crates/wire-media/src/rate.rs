@@ -21,6 +21,10 @@ const CONGESTED: f64 = 0.25;
 const SHARE_WHILE_FALLING: f64 = 0.4;
 const PAUSE_DOWN: Duration = Duration::from_millis(500);
 const PAUSE_UP: Duration = Duration::from_secs(2);
+/// When the network has shown that it carries this many times the present bitrate, a short dip was the reason to go down, not
+/// too much on a line that carries little. Then the steps up come this fast, however often the bitrate had to go down.
+const FAR_BELOW: f64 = 3.0;
+const PAUSE_FAR_BELOW: Duration = Duration::from_secs(1);
 /// Until something was too much for the first time.
 const FIRST_PAUSE_UP: Duration = Duration::from_millis(700);
 const FIRST_STEADY: Duration = Duration::from_millis(300);
@@ -125,6 +129,8 @@ impl Rate {
             self.down(bitrate, now);
             return Some(bitrate);
         }
+        let far_below = wanted(steady) >= current * FAR_BELOW;
+        let pause_up = if far_below { pause_up.min(PAUSE_FAR_BELOW) } else { pause_up };
         let better = wanted(steady).min(self.next_step(now));
         let worth_it = better > current * UP || better >= f64::from(self.highest) && self.current < self.highest;
         if !(worth_it && held && believe && since >= pause_up) {
@@ -247,6 +253,24 @@ mod tests {
         rate.estimate(10 * M, after(3100));
         assert_eq!(rate.decide(after(6900)), None);
         assert_eq!(rate.decide(after(7000)), Some(8_000_000));
+    }
+
+    #[test]
+    fn after_a_short_dip_the_way_up_is_quick_even_when_going_up_was_a_mistake_before() {
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let mut rate = Rate::new(20_000_000);
+        rate.estimate(5 * M, start);
+        rate.estimate(10 * M, after(100));
+        assert_eq!(rate.decide(after(2000)), Some(8_000_000));
+        assert_eq!(rate.estimate(M / 2, after(3000)), Some(400_000), "the pause is 4 s now");
+        rate.estimate(7 * M, after(4500));
+        let up: Vec<_> = (45..120).filter_map(|n| Some((n, rate.decide(after(n * 100))?))).collect();
+        assert_eq!(
+            up,
+            [(55, 800_000), (65, 1_600_000), (75, 3_200_000), (115, 5_600_000)],
+            "slower once it comes near"
+        );
     }
 
     #[test]
