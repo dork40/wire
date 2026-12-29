@@ -25,7 +25,7 @@ get() {
 # In a function, so that a download of this script that breaks off does nothing.
 main() {
   BIN=${WIRE_BIN:-"$HOME/.local/bin"}
-  [ "$(uname -s)" = Linux ] || fail 'This installer is for Linux. The one for Windows is install-wire.ps1.'
+  [ "$(uname -s)" = Linux ] || fail 'This installer is for Linux. For Windows see https://github.com/dork40/wire#install'
   [ "$(uname -m)" = x86_64 ] || fail "There is no wire for $(uname -m) yet."
   if ldd --version 2>&1 | grep -qi musl; then fail 'wire needs glibc; this system uses musl.'; fi
 
@@ -37,9 +37,11 @@ main() {
 
   FROM=${1:-}
   if [ -z "$FROM" ]; then
-    get "https://raw.githubusercontent.com/$REPO/main/release-manifest.json" "$NEW/manifest" || fail 'Could not reach GitHub.'
+    get "https://raw.githubusercontent.com/$REPO/main/release-manifest-2.json" "$NEW/manifest" || fail 'Could not reach GitHub.'
     RELEASE=$(sed -n 's/.*"version": *"\([0-9][0-9.]*\)".*/\1/p' "$NEW/manifest")
     [ -n "$RELEASE" ] || fail 'The release information cannot be read.'
+    case $RELEASE in 1.*) fail "Wire 2 is out, but not signed with wire's release key yet, and this installer only takes signed files.
+Nothing was changed. How to install it until then: https://github.com/dork40/wire#install" ;; esac
     FROM=https://github.com/$REPO/releases/download/v$RELEASE
   fi
   for part in SHA256SUMS SHA256SUMS.sig $FILE; do

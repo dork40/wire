@@ -64,6 +64,32 @@ impl DataDir {
         path.ok_or(Error::Invalid("no home folder is set"))
     }
 
+    /// Wire 1.x and 2 use the same files. Before 2 changes anything of 1.x for the first time, everything is copied next to it, as
+    /// the installers do. Returns where, if there is a new copy.
+    pub fn copy_from_before(&self) -> Result<Option<PathBuf>> {
+        let mark = self.0.join("wire-2");
+        if mark.exists() {
+            return Ok(None);
+        }
+        let name = |end: &str| {
+            let mut name = self.0.clone().into_os_string();
+            name.push(end);
+            PathBuf::from(name)
+        };
+        let copy = name("-before-2.0");
+        let needed = self.0.join("users.json").exists() && !copy.exists();
+        if needed {
+            // Under another name until it is complete.
+            let part = name(&format!("-before-2.0.{}.part", hex::encode(crypto::random::<8>()?)));
+            if let Err(error) = copy_folder(&self.0, &part).and_then(|()| fs::rename(&part, &copy)) {
+                let _ = fs::remove_dir_all(&part);
+                return Err(error.into());
+            }
+        }
+        write_private(&mark, b"Wire 2 has used this folder.\n")?;
+        Ok(needed.then_some(copy))
+    }
+
     pub fn accounts(&self) -> Result<BTreeMap<String, Account>> {
         self.read_json("users.json").map(Option::unwrap_or_default)
     }
@@ -274,6 +300,35 @@ fn read_optional(path: &Path) -> Result<Option<String>> {
 }
 
 /// Owner-only, and never half written: a new file replaces the old one.
+/// Only for its owner from the first moment on: there are keys in it.
+fn copy_folder(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[allow(unused_mut)]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        // The key that signs releases, on the computer of whoever makes them, is not data of Wire.
+        if entry.file_name() == "release-signing-key" {
+            continue;
+        }
+        let target = to.join(entry.file_name());
+        let copied = match fs::metadata(entry.path()) {
+            Ok(kind) if kind.is_dir() => copy_folder(&entry.path(), &target),
+            Ok(kind) if kind.is_file() => fs::copy(entry.path(), &target).map(drop),
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        };
+        match copied {
+            // A temporary file of a Wire that is still running.
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            other => other?,
+        }
+    }
+    Ok(())
+}
+
 fn write_private(target: &Path, data: &[u8]) -> Result<()> {
     let folder = target.parent().ok_or(Error::Invalid("invalid data path"))?;
     let mut builder = fs::DirBuilder::new();
@@ -477,6 +532,44 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let data = DataDir::new(folder.path().join("wire"));
         (folder, data, Vault::new(&[1; 32]))
+    }
+
+    #[test]
+    fn what_1_x_left_is_copied_once_before_anything_changes() {
+        let (folder, data, _) = setup();
+        let (home, copy) = (folder.path().join("wire"), folder.path().join("wire-before-2.0"));
+        fs::create_dir_all(home.join("history")).unwrap();
+        for (file, text) in [("users.json", "{}"), ("history/a", "old"), ("release-signing-key", "no")] {
+            fs::write(home.join(file), text).unwrap();
+        }
+        assert_eq!(data.copy_from_before().unwrap(), Some(copy.clone()));
+        assert_eq!(fs::read_to_string(copy.join("history/a")).unwrap(), "old");
+        assert!(!copy.join("release-signing-key").exists() && !copy.join("wire-2").exists());
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&copy).unwrap().permissions()) & 0o777, 0o700);
+        // Later changes stay out of it, and it may be deleted.
+        fs::write(home.join("history/a"), "new").unwrap();
+        assert_eq!(data.copy_from_before().unwrap(), None);
+        assert_eq!(fs::read_to_string(copy.join("history/a")).unwrap(), "old");
+        fs::remove_dir_all(&copy).unwrap();
+        assert_eq!(data.copy_from_before().unwrap(), None);
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1, "nothing is left");
+    }
+
+    #[test]
+    fn a_new_account_and_the_copy_of_an_installer_are_left_alone() {
+        let (folder, data, _) = setup();
+        assert_eq!(data.copy_from_before().unwrap(), None);
+        fs::write(folder.path().join("wire/users.json"), "{}").unwrap();
+        assert_eq!(data.copy_from_before().unwrap(), None, "made by Wire 2");
+
+        let (folder, data, _) = setup();
+        for (file, text) in [("wire", "now"), ("wire-before-2.0", "then")] {
+            fs::create_dir(folder.path().join(file)).unwrap();
+            fs::write(folder.path().join(file).join("users.json"), text).unwrap();
+        }
+        assert_eq!(data.copy_from_before().unwrap(), None);
+        assert_eq!(fs::read_to_string(folder.path().join("wire-before-2.0/users.json")).unwrap(), "then");
     }
 
     #[test]

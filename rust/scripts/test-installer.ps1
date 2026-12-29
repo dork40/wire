@@ -2,7 +2,7 @@
 # For the CI job. It changes nothing outside of that folder.
 param([Parameter(Mandatory)][string]$Program)
 $ErrorActionPreference = 'Stop'
-$installer = Join-Path $PSScriptRoot '..\..\install-wire.ps1'
+$installer = Join-Path $PSScriptRoot 'install-windows.ps1'
 $work = Join-Path ([IO.Path]::GetTempPath()) ('wire-installer-' + [Guid]::NewGuid().ToString('N'))
 $bin = Join-Path $work 'a folder with spaces'
 New-Item -ItemType Directory -Force -Path $bin | Out-Null

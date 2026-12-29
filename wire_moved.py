@@ -1,4 +1,6 @@
-"""Wire 2 is one program without Python. This is what `/update` and pipx of Wire 1.x get: it fetches the real one.
+"""For later, when Wire 2 is there for Windows too. NOT part of the package now: pipx still installs 1.9.0 from here.
+
+Wire 2 is one program without Python. This is what `/update` and pipx of Wire 1.x will get then: it fetches the real one.
 
 Wire 1.x installs a commit that the release key has signed. So nothing unsigned may run from here either: the installers are part
 of this package, and the program is only handed to them after its signature has been checked."""
@@ -14,11 +16,11 @@ import urllib.request
 from pathlib import Path
 
 RELEASE_KEY = "BRO0YhoJwdmaB3ezYutx7VVbaSI205xR2x0pjS+H53M="
-MANIFEST = "https://api.github.com/repos/dork40/wire/contents/release-manifest.json?ref=main"
+MANIFEST = "https://api.github.com/repos/dork40/wire/contents/release-manifest-2.json?ref=main"
 FILES = "https://github.com/dork40/wire/releases/download/v{version}/{name}"
 WINDOWS = os.name == "nt"
 PROGRAM = "wire-windows-x86_64.exe" if WINDOWS else "wire-linux-x86_64"
-INSTALLER = "install-wire.ps1" if WINDOWS else "install-wire.sh"
+INSTALLER = "install-windows.ps1" if WINDOWS else "install-wire.sh"
 
 
 def get(address: str, limit: int) -> bytes:
@@ -70,7 +72,7 @@ def main() -> int:
     if WINDOWS:
         # This program cannot be replaced while it runs, so the installer waits for its end, in a window of its own.
         script = ("Wait-Process -Id $env:WIRE_OLD -ErrorAction SilentlyContinue; "
-                  "& (Join-Path $env:WIRE_NEW 'install-wire.ps1') $env:WIRE_NEW; "
+                  "& (Join-Path $env:WIRE_NEW 'install-windows.ps1') $env:WIRE_NEW; "
                   "Remove-Item -LiteralPath $env:WIRE_NEW -Recurse -Force; Read-Host 'Press Enter to close this window'")
         subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
                          env={**os.environ, "WIRE_OLD": str(os.getpid()), "WIRE_NEW": str(folder)},

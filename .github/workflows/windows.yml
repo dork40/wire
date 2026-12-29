@@ -1,4 +1,4 @@
-# wire on Windows, as far as that goes without a screen, a camera and sound devices.
+# wire 2 on Windows, as far as that goes without a screen, a camera and sound devices. It is not released there yet.
 name: Windows
 
 on:
@@ -7,7 +7,6 @@ on:
     paths:
       - 'rust/**'
       - 'wire-server.py'
-      - 'install-wire.ps1'
       - '.github/workflows/windows.yml'
   pull_request:
   workflow_dispatch:
@@ -52,7 +51,7 @@ jobs:
         run: |
           export WIRE_TEST_PYTHON="$(python -c 'import sys; print(sys.executable)')"
           cargo test --workspace --no-fail-fast -- --include-ignored --skip python
-      - name: The program for the release page
+      - name: The program, as it would be released
         shell: bash
         env:
           # No folders of the build machine in it.

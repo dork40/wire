@@ -1,4 +1,4 @@
-"""What Wire 1.x gets when it updates to Wire 2."""
+"""What Wire 1.x gets when it updates to Wire 2, once that is there for Windows."""
 import base64
 import hashlib
 import os
@@ -39,7 +39,7 @@ class MovedTests(unittest.TestCase):
             packed = Path(home, "site")
             (packed / "wire_installers").mkdir(parents=True)
             (packed / "wire_installers/install-wire.sh").write_bytes((ROOT / "install-wire.sh").read_bytes())
-            answers = {"release-manifest.json": b'{"version": "2.0.0"}', "SHA256SUMS": self.sums,
+            answers = {"release-manifest-2.json": b'{"version": "2.0.0"}', "SHA256SUMS": self.sums,
                        "SHA256SUMS.sig": self.signature, wire_moved.PROGRAM: self.program}
             get = lambda address, _: answers[address.split("?")[0].split("/")[-1]]
             real = subprocess.call

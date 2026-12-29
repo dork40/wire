@@ -1,0 +1,32 @@
+# Maintainer: dork40 <213346863+dork40@users.noreply.github.com>
+# The program from the release page, unchanged: GitHub builds it from the tagged source (.github/workflows/linux.yml).
+pkgname=wire-messenger
+pkgver=2.0.0
+pkgrel=1
+pkgdesc="Encrypted terminal chat with rooms, groups, files, voice calls and screen sharing"
+arch=('x86_64')
+url="https://github.com/dork40/wire"
+license=('MIT')
+depends=('glibc' 'gcc-libs')
+optdepends=('libnotify: notifications'
+            'ffmpeg: video on the graphics card')
+install=wire-messenger.install
+options=('!strip' '!debug')
+_from="$url/releases/download/v$pkgver"
+source=("wire-linux-x86_64-$pkgver::$_from/wire-linux-x86_64"
+        "SHA256SUMS-$pkgver::$_from/SHA256SUMS"
+        "LICENSE-$pkgver::https://raw.githubusercontent.com/dork40/wire/v$pkgver/LICENSE")
+# The program is checked against the list of its release below.
+sha256sums=('SKIP' 'SKIP' 'SKIP')
+
+prepare() {
+  local sum
+  sum=$(sha256sum "wire-linux-x86_64-$pkgver" | cut -d ' ' -f 1)
+  grep -qx "wire $pkgver" "SHA256SUMS-$pkgver"
+  grep -qx "$sum  wire-linux-x86_64" "SHA256SUMS-$pkgver"
+}
+
+package() {
+  install -Dm755 "wire-linux-x86_64-$pkgver" "$pkgdir/usr/bin/wire"
+  install -Dm644 "LICENSE-$pkgver" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

@@ -42,9 +42,9 @@ Test files are in `crates/wire-cli/tests/`. This table is about Linux; other sys
 | /diagnose [network] | done | commands.rs; network part without STUN and TURN there, the search itself with both in nat.rs |
 | notifications, /testnotify | done | commands.rs, terminal.rs with a stand-in for notify-send |
 | /checkupdate | written | only the signature check is tested; no request was made |
-| /update | different | tells people to run the installer again |
+| /update | done | takes the signed program of a release; a wire in /usr is left to the package manager |
 | /listen, /connect | not done | not in Python's /help; a direct TCP link without the directory |
-| installer | done | install-wire.sh over a made-up Wire 1.x: scripts/test-installer.sh in five distributions |
+| installer | done | install-wire.sh over a made-up Wire 1.x: scripts/test-installer.sh in five distributions; Arch package: packaging/arch |
 
 ## Systems (2026-12-22)
 
@@ -59,7 +59,7 @@ run there, without real devices. *compiled* = nobody has run it.
 | watch a share | real | not tried | not tried | **not possible yet** | real, up to 1440p60 and 1080p120 (2026-12-22) |
 | camera | real | same code | same code | same code | real (2026-12-22) |
 | voice | virtual devices | same code | same code | same code | real devices (2026-12-22) |
-| installer | five distributions in containers | | | | CI: install-wire.ps1 under PowerShell 5 and 7 |
+| installer | five distributions in containers | | | | CI: scripts/install-windows.ps1 under PowerShell 5 and 7 |
 
 ## Open after 2.0.0
 
@@ -67,7 +67,9 @@ run there, without real devices. *compiled* = nobody has run it.
 - Watching a share on X11; GNOME and KDE on real computers, watching there not even in a container.
 - Windows: sound of a share, notifications, ringing and the message sound with a real desktop (compiled and without a screen in CI).
 - `turns:` and `/public` with the 2.0 program against the real server; the download and `/update` against a real release, which only exists after the first one.
-- The Windows installer checks the checksum but not the signature: PowerShell has no Ed25519. `/update` does.
+- Wire 2 for Windows is not released. When it is: `release-manifest.json`, which every 1.x reads, may then name a 2.x, `wire_moved.py`
+  has to become the package in `pyproject.toml`, and `scripts/install-windows.ps1` the `install-wire.ps1` for users.
+- That Windows installer checks the checksum but not the signature: PowerShell has no Ed25519. `/update` does.
 - Large images are sent as they are, not as WebP. `/preview` for videos was never run.
 - A second caller during a call only shows up as text.
 - A long call judged by ear, echo with loudspeakers, old computers.

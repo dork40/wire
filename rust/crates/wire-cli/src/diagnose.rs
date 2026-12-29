@@ -69,12 +69,23 @@ fn system() -> String {
     if kernel.is_empty() { name } else { format!("{name}, kernel {}", kernel.trim()) }
 }
 
+/// Installed by pacman or the like, which then also brings the updates. /usr/local belongs to the user.
+fn from_a_package(program: &Path) -> bool {
+    cfg!(unix) && program.starts_with("/usr") && !program.starts_with("/usr/local")
+}
+
+fn this_program() -> Result<std::path::PathBuf> {
+    Ok(std::env::current_exe()?.canonicalize()?)
+}
+
 /// `quiet` says something only when there is a newer version.
 pub fn check_for_update(quiet: bool) {
     let current = env!("CARGO_PKG_VERSION");
     match newest_version() {
         Ok(newest) if update::is_newer(&newest, current) => {
-            say!("update available: {current} -> {newest}. Type /update to install it.");
+            let packaged = this_program().is_ok_and(|program| from_a_package(&program));
+            let how = if packaged { "It comes with your system's updates." } else { "Type /update to install it." };
+            say!("update available: {current} -> {newest}. {how}");
         }
         Ok(_) if !quiet => say!("Wire is up to date ({current})"),
         Err(error) if !quiet => say!("update check unavailable: {error}"),
@@ -103,6 +114,11 @@ const PROGRAM: &str = if cfg!(windows) { "wire-windows-x86_64.exe" } else { "wir
 
 /// `/update`. The newest version, if there is one, takes the place of this program and starts the next time.
 pub fn install_update() -> Result<()> {
+    let program = this_program()?;
+    if from_a_package(&program) {
+        say!("This Wire was installed as a package, so your system updates it. On Arch: sudo pacman -Syu");
+        return Ok(());
+    }
     let current = env!("CARGO_PKG_VERSION");
     let newest = newest_version()?;
     if !update::is_newer(&newest, current) {
@@ -120,7 +136,7 @@ pub fn install_update() -> Result<()> {
     let files = update::Files::signed(&text("SHA256SUMS")?, &text("SHA256SUMS.sig")?, &newest)?;
     let data = get(&update::address(&newest, PROGRAM), 256 << 20, Duration::from_secs(900))?;
     files.check(PROGRAM, &data)?;
-    replace(&std::env::current_exe()?.canonicalize()?, &data, &format!("wire {newest}"))?;
+    replace(&program, &data, &format!("wire {newest}"))?;
     say!("Wire {newest} is installed. Close Wire and start it again to use it.");
     Ok(())
 }
@@ -169,6 +185,14 @@ pub fn look_for_update() {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_of_a_package_manager_are_not_touched() {
+        assert!(from_a_package(Path::new("/usr/bin/wire")));
+        for own in ["/home/kai/.local/bin/wire", "/usr/local/bin/wire", "/opt/wire"] {
+            assert!(!from_a_package(Path::new(own)), "{own}");
+        }
+    }
 
     #[test]
     fn a_program_is_only_replaced_by_one_that_starts() {

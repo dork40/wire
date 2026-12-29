@@ -28,6 +28,7 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
           TAG_COMMIT: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           import json
           import os
@@ -56,6 +57,15 @@ jobs:
               instructions = "Refresh the TrueNAS app catalog and use Update for Wire. Existing state and backup volumes are preserved."
           elif tag.startswith("v"):
               version = tag.removeprefix("v")
+              if not version.startswith("1."):
+                  # Wire 2 comes with programs, so its release page is made with them in one step, before anybody sees it.
+                  import subprocess
+                  if subprocess.run(["gh", "release", "view", tag]).returncode:
+                      raise SystemExit(f"{tag} has no release page with its programs")
+                  cargo = tomllib.loads(Path("rust/Cargo.toml").read_text(encoding="utf-8"))
+                  if cargo["workspace"]["package"]["version"] != version:
+                      raise SystemExit(f"{tag} does not match rust/Cargo.toml")
+                  raise SystemExit(0)
               with Path("pyproject.toml").open("rb") as source:
                   actual = tomllib.load(source)["project"]["version"]
               # Client tags point at the exact source commit authorized by the
@@ -68,7 +78,7 @@ jobs:
               if str(manifest.get("commit", "")).lower() != tag_commit:
                   raise SystemExit("client tag does not point to the commit authorized by the signed release manifest")
               title = f"Wire v{version}"
-              instructions = "Type /update in Wire 2, or run the install command from the README again."
+              instructions = "On Windows type /update in Wire, or run the install command from the README again."
           else:
               raise SystemExit(f"unsupported release tag: {tag}")
 
@@ -83,6 +93,7 @@ jobs:
               stream.write("WIRE_RELEASE_EOF\n")
 
       - name: Publish GitHub release and generated change list
+        if: steps.details.outputs.title != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

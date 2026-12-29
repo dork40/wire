@@ -1,47 +1,65 @@
 # wire
 
 ![Written in Rust](https://img.shields.io/badge/Rust-1.91+-b7410e?logo=rust&logoColor=white)
-![Linux and Windows](https://img.shields.io/badge/Linux_%7C_Windows-x86--64-444)
+![Linux](https://img.shields.io/badge/Linux-x86--64-444)
 [![MIT license](https://img.shields.io/badge/license-MIT-444)](LICENSE)
 
 Encrypted chat for the terminal: usernames, rooms, groups, file transfer, voice and screen sharing, sent directly between computers.
 
 ## Install
 
-One program, no Python and no other packages needed. The same command updates it.
+wire 2 is for Linux for now: one program, no Python and no other packages needed.
 
-**Linux** (Arch, Ubuntu, Debian, Fedora and others with glibc 2.28 or newer):
+**Arch Linux** (also EndeavourOS, CachyOS, Manjaro), from my [pacman repo](https://github.com/dork40/arch-repo), which checks a signature:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/dork40/wire/main/install-wire.sh | sh
+curl -fsSL https://raw.githubusercontent.com/dork40/arch-repo/main/setup.sh | bash
+sudo pacman -S wire-messenger
 ```
 
-**Windows** 10 or 11, in PowerShell:
+Updates come with your normal `sudo pacman -Syu`.
+
+<!-- other Linux: begin (replaced when the release is signed) -->
+**Ubuntu, Debian, Fedora and others** with glibc 2.28 or newer:
+
+```sh
+cd "$(mktemp -d)"
+curl -fLO https://github.com/dork40/wire/releases/download/v2.0.0/wire-linux-x86_64
+curl -fLO https://github.com/dork40/wire/releases/download/v2.0.0/SHA256SUMS
+grep wire-linux SHA256SUMS | sha256sum -c && install -D wire-linux-x86_64 ~/.local/bin/wire
+```
+
+This checks the download for damage. These files are **not yet signed with wire's release key**, so nothing proves where they come from
+except GitHub itself. The signature is added later, for the same files. Until then `install-wire.sh` stops and says so, and
+`/checkupdate` in wire knows of nothing newer.
+<!-- other Linux: end -->
+
+If `wire` is not found afterwards, open a new terminal. `~/.local/bin` has to be in your `PATH`.
+
+**Windows:** there is no wire 2 yet. The newest version is 1.9.0, the Python one, and it talks to wire 2. This installs it, in PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/dork40/wire/main/install-wire.ps1 | iex
 ```
 
-From a plain Command Prompt:
-`powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/dork40/wire/main/install-wire.ps1 | iex"`
-
-Like to read a script before running it? [install-wire.sh](install-wire.sh) and [install-wire.ps1](install-wire.ps1) are short and
-commented. They put `wire` into `~/.local/bin` (`%USERPROFILE%\.local\bin`) and check its checksum. The list of checksums is signed
-with wire's release key: the Linux installer checks that where OpenSSL 3 is installed, and `/update` inside wire always does. The files are
-on the [release page](https://github.com/dork40/wire/releases) too.
+It gets Python with winget if you have none. If you have 1.9.0 already, there is nothing to do.
 
 On the first screen share wire downloads Cisco's H.264 encoder (less than 2 MB) from Cisco and checks it.
 
-### Coming from wire 1.x
+### Coming from wire 1.x on Linux
 
-The commands above replace the Python version. Your account, contacts, history and settings stay where they are. A copy is made
-first, next to them: `~/.local/share/wire-before-2.0`, on Windows `%LOCALAPPDATA%\Wire-before-2.0`. It holds your keys, so delete
-it when you no longer need it.
+wire 1.9.0 does not tell you about wire 2. Close it and remove it, then install wire 2 as above:
 
-To go back to 1.9.0, close wire and install that version with [pipx](https://pipx.pypa.io/):
-`pipx install --force https://github.com/dork40/wire/archive/refs/tags/v1.9.0.zip`
-(on Linux delete `~/.local/bin/wire` before, on Windows `%USERPROFILE%\.local\bin\wire.exe`). It reads the same data. If something is wrong
-with that, put the copy back in its place.
+```sh
+pipx uninstall wire-messenger
+```
+
+Your account, contacts, history and settings are not part of that and stay. When wire 2 starts for the first time it copies them to
+`~/.local/share/wire-before-2.0` before it changes anything. The copy holds your keys, so delete it when you no longer need it.
+
+To go back to 1.9.0, close wire, remove it (`sudo pacman -R wire-messenger`, or delete `~/.local/bin/wire`), and install that version with
+[pipx](https://pipx.pypa.io/): `pipx install https://github.com/dork40/wire/archive/refs/tags/v1.9.0.zip`. It needs PortAudio for
+calls (`portaudio`, on Ubuntu and Debian `libportaudio2`). It reads the same data. If something is wrong with that, put the copy back in its place.
 
 ## Getting started
 
@@ -82,7 +100,7 @@ configure.
 - You can share from an X11 desktop but not watch there. GNOME and KDE were only tried in containers.
 - Voice calls were judged mostly by measurements, not by many ears.
 - Push-to-talk (`/voice mode ptt`) has no key of its own: type `/voice talk on` and `off`, or bind `wire talk toggle` to a key in your desktop.
-- x86-64 only. No macOS.
+- Linux on x86-64 only. Windows stays on wire 1.9.0 for now, and there is no macOS version.
 
 ## Privacy & security
 
@@ -97,7 +115,8 @@ configure.
   can compare in person or on a call. Peer and directory identities are pinned after first
   contact, and wire tells you if one ever changes.
 - **Signed updates.** `/checkupdate` only believes a version note signed with the wire release key (Ed25519). `/update` checks the
-  signature and checksum of the new program before it replaces the old one. Nothing is installed without you asking.
+  signature and checksum of the new program before it replaces the old one. pacman checks the signature of its package. Nothing is
+  installed without you asking.
 - **Nobody opens a room with you, or switches your microphone on, unless you asked or accepted.** It goes on when a call
   you started or accepted connects, and off when that ends.
 
@@ -132,7 +151,7 @@ unless you do it yourself.
 
 ## Requirements
 
-- Linux with glibc, or Windows 10 and newer, on x86-64
+- Linux with glibc 2.28 or newer, on x86-64
 - For notifications on Linux: `notify-send` (libnotify)
 - Video on the graphics card on Linux needs FFmpeg 9 at run time. Without it the processor does the work.
 - It talks to wire 1.6 and newer, and to wire for Android.
@@ -162,8 +181,8 @@ XDG_DATA_HOME=~/wire-test ./target/release/wire
 The last line gives it an empty data folder. Leave `XDG_DATA_HOME` out to use your real account.
 
 Most other distributions don't have FFmpeg 9 yet. [build-linux.sh](rust/scripts/build-linux.sh) builds in a
-container instead (it needs podman), and the program it makes runs without FFmpeg. Windows is built and
-tested by [this workflow](.github/workflows/windows.yml).
+container instead (it needs podman), and the program it makes runs without FFmpeg. The code for Windows is built and
+tested by [this workflow](.github/workflows/windows.yml), but not released.
 
 The tests for the protocol, the encryption and the files on disk:
 
@@ -187,7 +206,7 @@ crates allow it in a few small modules around system libraries.
 [PROTOCOL.md](rust/PROTOCOL.md) describes the protocol, [DECISIONS.md](rust/DECISIONS.md) explains why things
 are the way they are, and [PARITY.md](rust/PARITY.md) lists every command and how it was tested. The directory
 server is Python (`wire-server.py`). The Python client of wire 1.x has its own branch, [`python`](https://github.com/dork40/wire/tree/python); its files
-are still here because the tests make both versions talk to each other.
+are still here because the tests make both versions talk to each other, and because Windows installs it.
 
 ## License
 

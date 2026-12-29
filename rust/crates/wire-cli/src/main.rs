@@ -144,12 +144,29 @@ async fn told_to_stop() {
 }
 
 async fn run() {
+    let copy = match data().and_then(|data| data.copy_from_before()) {
+        Ok(copy) => copy,
+        Err(error) => {
+            eprintln!(
+                "Your data from Wire 1.x could not be copied, so nothing was changed: {error}\nMake room for it, or copy the \
+                 folder {} yourself to the same name with -before-2.0 at the end. Then start Wire again.",
+                DataDir::default_path().map_or_else(|_| "wire".into(), |path| path.display().to_string())
+            );
+            std::process::exit(1);
+        }
+    };
     share::use_codec_setting();
     let (shares, news) = Shares::new();
     let (calls, call_news) = Calls::new();
     calls.listen_for_keys();
     let (lines, _restore) = Lines::new();
     say!("Wire {}\ntype /help", env!("CARGO_PKG_VERSION"));
+    if let Some(copy) = copy {
+        say!(
+            "Your account, contacts, history and settings from Wire 1.x are used on. A copy of how they were: {}",
+            copy.display()
+        );
+    }
     if data().and_then(|data| data.accounts()).is_ok_and(|accounts| accounts.is_empty()) {
         say!(
             "New here? Type /signup and a name to create an account on this computer. It asks for a password, and nobody can \

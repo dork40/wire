@@ -5,7 +5,9 @@ use sha2::{Digest, Sha256};
 use crate::crypto::{self, unb64, unb64_array};
 use crate::{Error, Result};
 
-pub const MANIFEST: &str = "https://api.github.com/repos/dork40/wire/contents/release-manifest.json?ref=main";
+/// Wire 1.x reads `release-manifest.json`, on every system. As long as Wire 2 is not there for Windows it has a note of its own, so
+/// that nobody is offered something that does not run on their computer.
+pub const MANIFEST: &str = "https://api.github.com/repos/dork40/wire/contents/release-manifest-2.json?ref=main";
 const SIGNED_BY: &str = "BRO0YhoJwdmaB3ezYutx7VVbaSI205xR2x0pjS+H53M=";
 
 /// The newest version, if the note is signed with Wire's release key. Where it came from proves nothing.
@@ -75,7 +77,7 @@ mod tests {
 
     #[test]
     fn only_the_signed_note_counts() {
-        let real: Value = serde_json::from_str(include_str!("../../../../release-manifest.json")).unwrap();
+        let real: Value = serde_json::from_str(include_str!("../../../../release-manifest-2.json")).unwrap();
         assert_eq!(newest(&real).unwrap(), real["version"]);
         for (field, value) in
             [("version", "9.9.9"), ("version", "1.x.0"), ("commit", &"0".repeat(40)), ("signature", "AAAA")]

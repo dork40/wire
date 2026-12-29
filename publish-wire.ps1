@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidatePattern('^\d+\.\d+\.\d+$')]
+    [ValidatePattern('^1\.\d+\.\d+$')] # only Wire 1.x: every 1.x on Windows installs what this signs
     [string]$Version,
     [Parameter(Mandatory = $true)]
     [string]$Message
