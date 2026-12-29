@@ -94,6 +94,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          Remove-Item Env:PIPX_* -ErrorAction SilentlyContinue
           $python = Join-Path (python -m pipx environment --value PIPX_LOCAL_VENVS) 'wire-messenger\Scripts\python.exe'
           python tests/one_nine.py update $python $env:COMMIT
           if ($LASTEXITCODE) { exit 1 }
@@ -103,8 +104,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update && sudo apt-get install -y libportaudio2
+          unset PIPX_HOME PIPX_BIN_DIR PIPX_MAN_DIR # GitHub's own places
           for from in refs/tags/v1.9.0 "$COMMIT"; do
-            pipx install --force "https://github.com/dork40/wire/archive/$from.zip"
+            # The Python of the system: pipx mistrusts the ones in /opt, which everybody can change.
+            pipx install --force --python /usr/bin/python3 "https://github.com/dork40/wire/archive/$from.zip"
             [ "$(~/.local/bin/wire --version)" = 'Wire v1.9.0' ]
             python tests/one_nine.py quiet "$(pipx environment --value PIPX_LOCAL_VENVS)/wire-messenger/bin/python"
           done

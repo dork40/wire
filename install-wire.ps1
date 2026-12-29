@@ -18,10 +18,21 @@ param([string]$Source = 'https://github.com/dork40/wire/archive/refs/tags/v1.9.0
 
     # The newest Python may be too new for the packages wire 1.9.0 needs.
     function Find-Python {
-        if (-not (Get-Command py -ErrorAction SilentlyContinue)) { return }
-        $list = (py -0) -join "`n"
-        foreach ($version in '3.13', '3.14', '3.12', '3.11') {
-            if ($list -match ([regex]::Escape($version) + '(?![\d]|-32|-arm)')) { return $version }
+        $versions = '3.13', '3.14', '3.12', '3.11'
+        if (Get-Command py -ErrorAction SilentlyContinue) {
+            $list = (py -0) -join "`n"
+            foreach ($version in $versions) {
+                if ($list -match ([regex]::Escape($version) + '(?![\d]|-32|-arm)')) {
+                    return "$(py "-$version" -c 'import sys; print(sys.executable)')"
+                }
+            }
+        }
+        # Where it is without the launcher.
+        foreach ($folder in "$env:LOCALAPPDATA\Programs\Python", $env:ProgramFiles) {
+            foreach ($version in $versions) {
+                $program = Join-Path $folder "Python$($version -replace '\.')\python.exe"
+                if (Test-Path -LiteralPath $program) { return $program }
+            }
         }
     }
     $python = Find-Python
@@ -39,13 +50,13 @@ param([string]$Source = 'https://github.com/dork40/wire/archive/refs/tags/v1.9.0
     } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
     $env:PIPX_DEFAULT_BACKEND = 'pip'
-    py "-$python" -m pip install --user --upgrade --quiet pipx
+    & $python -m pip install --user --upgrade --quiet pipx
     if ($LASTEXITCODE) { throw 'Could not install pipx.' }
-    py "-$python" -m pipx ensurepath | Out-Null
-    # Update $wire to the actual pipx bin directory (not always .local\bin on all systems).
-    $pipxBin = py "-$python" -m pipx environment --value PIPX_BIN_DIR
-    if ($pipxBin) { $wire = Join-Path $pipxBin 'wire.exe' }
-    py "-$python" -m pipx install --force $Source
+    & $python -m pipx ensurepath | Out-Null
+    # pipx can be told to put its commands somewhere else.
+    $bin = & $python -m pipx environment --value PIPX_BIN_DIR
+    if ($bin) { $wire = Join-Path $bin 'wire.exe' }
+    & $python -m pipx install --force $Source
     if ($LASTEXITCODE) { throw 'wire did not install; see the messages above.' }
     if (Test-Path -LiteralPath $wire) { Write-Output "Installed $(& $wire --version). Open a new terminal and run: wire" }
     else { Write-Output 'wire is installed. Open a new terminal and run: wire' }

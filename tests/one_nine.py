@@ -56,6 +56,7 @@ class Wire:
                        "TRIAL_NOTE": str(note), "TRIAL_ASKED": str(self.asked), "TRIAL_KEY": key}
         if os.name == "nt":  # where pipx is, although the data is elsewhere
             environment["PIPX_HOME"] = str(Path(python).parents[3])
+            environment["PY_PYTHON"] = "3.13"  # /update takes the usual Python of `py`, which has to be the one with pipx
         self.process = subprocess.Popen([python, str(Path(__file__).resolve()), "client"], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment, cwd=home)
         self.said = ""
@@ -126,7 +127,7 @@ def update(python: str, home: Path, port: int, commit: str) -> None:
     wire.send("/update")
     wire.process.wait(30)
     environment = Path(python).parents[1]
-    end = time.monotonic() + 600
+    end = time.monotonic() + 300
     while not any(commit in file.read_text() for file in environment.glob("Lib/site-packages/wire_messenger-*/direct_url.json")):
         if time.monotonic() > end:
             raise SystemExit(f"FAILED: /update did not install {commit}; left: {sorted(environment.glob('*'))}")
