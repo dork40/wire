@@ -1,3 +1,5 @@
+# Wire 1.x, the Python client. Wire 2 is in rust/ and is not installed with pipx. Whoever installs or updates 1.x from here gets a
+# working 1.9.0, so this has to stay a complete package of it.
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"

@@ -1,4 +1,4 @@
-name: Wire tests
+name: Server and Python tests
 
 on:
   push:
@@ -21,7 +21,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libportaudio2
       - run: python -m pip install --upgrade pip
-      - run: python -m pip install .
+      - run: python -m pip install -r tests/requirements.txt
       - run: python -m unittest discover -s tests -v
       - if: runner.os == 'Linux' && matrix.python-version == '3.14'
         name: Validate TrueNAS Community App package
@@ -68,3 +68,57 @@ jobs:
                   time.sleep(1)
           PY
           docker logs wire-turn-test
+
+  one-nine:
+    name: Wire 1.9.0 is left alone (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      # What would be merged is not on GitHub as an archive, the commit of the branch is.
+      COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: python -m pip install cryptography==51.0.1 pipx
+      - name: The installer for Windows, new and again
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./tests/try-install-windows.ps1
+      - name: It stays quiet, and even an update to this commit by mistake leaves a working 1.9.0
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Remove-Item Env:PIPX_* -ErrorAction SilentlyContinue
+          $python = Join-Path (python -m pipx environment --value PIPX_LOCAL_VENVS) 'wire-messenger\Scripts\python.exe'
+          python tests/one_nine.py update $python $env:COMMIT
+          if ($LASTEXITCODE) { exit 1 }
+          $said = & "$HOME\.local\bin\wire.exe" --version
+          if ($said -ne 'Wire v1.9.0') { throw "the wire command says $said" }
+      - name: The same on Linux, with 1.9.0 from its tag and then from this commit
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y libportaudio2
+          unset PIPX_HOME PIPX_BIN_DIR PIPX_MAN_DIR # GitHub's own places
+          for from in refs/tags/v1.9.0 "$COMMIT"; do
+            # The Python of the system: pipx mistrusts the ones in /opt, which everybody can change.
+            pipx install --force --python /usr/bin/python3 "https://github.com/dork40/wire/archive/$from.zip"
+            [ "$(~/.local/bin/wire --version)" = 'Wire v1.9.0' ]
+            python tests/one_nine.py quiet "$(pipx environment --value PIPX_LOCAL_VENVS)/wire-messenger/bin/python"
+          done
+      - name: The installer for Linux says what is missing and changes nothing
+        if: runner.os == 'Linux'
+        run: |
+          before=$(sha256sum ~/.local/bin/wire)
+          # As it is after the merge: the note of Wire 2 from this checkout.
+          mkdir stand-in
+          printf '#!/bin/sh\nfor last; do :; done\nwhile [ "$1" != -o ]; do shift; done\ncase $last in */main/release-manifest-2.json) cp release-manifest-2.json "$2" ;; *) exit 22 ;; esac\n' > stand-in/curl
+          chmod +x stand-in/curl
+          if PATH="$PWD/stand-in:$PATH" sh install-wire.sh 2> said; then echo 'it installed something'; exit 1; fi
+          cat said; grep -q 'not signed with' said
+          [ "$(sha256sum ~/.local/bin/wire)" = "$before" ]

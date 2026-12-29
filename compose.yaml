@@ -24,7 +24,7 @@ services:
     environment:
       WIRE_STATE: /data
       WIRE_BACKUP_DIR: /backups
-      WIRE_TURN_PROBE_HOST: ${WIRE_PRIVATE_IP:-192.168.1.199}
+      WIRE_TURN_PROBE_HOST: ${WIRE_PRIVATE_IP:?set WIRE_PRIVATE_IP to the LAN address of this computer}
       WIRE_TURN_PROBE_PORT: 3478
     ports:
       - "8097:8097/tcp"
@@ -40,9 +40,9 @@ services:
       - --use-auth-secret
       - --static-auth-secret=${WIRE_TURN_SECRET:?set WIRE_TURN_SECRET}
       - --realm=wirecmd.ddns.net
-      - --listening-ip=${WIRE_PRIVATE_IP:-192.168.1.199}
-      - --relay-ip=${WIRE_PRIVATE_IP:-192.168.1.199}
-      - --external-ip=${WIRE_PUBLIC_IP:?set WIRE_PUBLIC_IP}/${WIRE_PRIVATE_IP:-192.168.1.199}
+      - --listening-ip=${WIRE_PRIVATE_IP:?set WIRE_PRIVATE_IP to the LAN address of this computer}
+      - --relay-ip=${WIRE_PRIVATE_IP:?set WIRE_PRIVATE_IP to the LAN address of this computer}
+      - --external-ip=${WIRE_PUBLIC_IP:?set WIRE_PUBLIC_IP}/${WIRE_PRIVATE_IP:?set WIRE_PRIVATE_IP to the LAN address of this computer}
       - --min-port=49160
       - --max-port=49200
       - --no-tls

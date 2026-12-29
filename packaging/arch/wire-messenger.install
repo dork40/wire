@@ -1,0 +1,7 @@
+post_install() {
+  cat <<'END'
+wire 1.x from pipx is a separate installation. If you have it, remove it, or it may still be the one that starts:
+    pipx uninstall wire-messenger
+Your account, contacts, history and settings stay. wire 2 copies them before it uses them for the first time.
+END
+}

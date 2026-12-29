@@ -433,11 +433,10 @@ class TransportTests(unittest.TestCase):
         self.assertNotIn("irm {INSTALL_SCRIPT_URL} | iex", source)
         self.assertIn("wire/archive/{commit}.zip", source)
         root = Path(__file__).parents[1]
-        cmd_installer = (root / "install-wire.cmd").read_text(encoding="utf-8").lower()
-        linux_installer = (root / "install-wire.sh").read_text(encoding="utf-8")
-        self.assertNotIn("invoke-expression", cmd_installer)
-        self.assertNotIn("executionpolicy bypass", cmd_installer)
-        self.assertNotIn("pacman -Sy ", linux_installer)
+        # What it installs from Wire 2 on brings the installers along, and runs nothing it has not checked.
+        moved = (root / "wire_moved.py").read_text(encoding="utf-8")
+        self.assertNotIn("iex", moved)
+        self.assertNotIn("raw.githubusercontent.com", moved)
 
     def test_current_identity_backup_format_is_accepted_by_server(self):
         server = load_server_module()

@@ -9,16 +9,16 @@ Registry and the official Coturn image. It does not embed the server source code
 - `compose.yaml` provides the same two-service layout for ordinary Docker Compose.
 - `make-truenas-yaml.ps1` creates a fresh shared TURN secret each time.
 
-On Windows, run this to copy a ready-to-paste Custom App YAML file to the clipboard:
+On Windows, run this with the LAN address of your NAS to copy a ready-to-paste Custom App YAML file to the clipboard:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\make-truenas-yaml.ps1 | Set-Clipboard
+powershell -ExecutionPolicy Bypass -File .\make-truenas-yaml.ps1 192.168.1.10 | Set-Clipboard
 ```
 
 In TrueNAS, go to **Apps → Discover → more menu → Install via YAML**, name the app `wire`, paste the clipboard contents, and save. The deployment keeps its server data in `/mnt/nvme/wire`.
 
-After it starts, open Wire at `http://192.168.1.199:8097`. TrueNAS remains
-available independently at `https://192.168.1.199`.
+After it starts, open Wire at `http://192.168.1.10:8097`. TrueNAS remains
+available independently at `https://192.168.1.10`.
 The Wire app card also provides a **Wire Web UI** portal button that opens this
 address without requiring it to be typed manually.
 
@@ -38,7 +38,7 @@ The deployment runs both the Wire directory and an authenticated Coturn relay. T
 directory issues one-hour TURN credentials after a signed Wire login; the permanent
 TURN secret stays inside the two TrueNAS containers.
 
-Forward these router ports to `192.168.1.199`:
+Forward these router ports to `192.168.1.10`:
 
 - TCP 47666 for the Wire directory.
 - UDP and TCP 3478 for TURN negotiation.
