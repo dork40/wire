@@ -7,7 +7,7 @@ pkgdesc="Encrypted terminal chat with rooms, groups, files, voice calls and scre
 arch=('x86_64')
 url="https://github.com/dork40/wire"
 license=('MIT')
-depends=('glibc' 'gcc-libs')
+depends=('glibc' 'libgcc')
 optdepends=('libnotify: notifications'
             'ffmpeg: video on the graphics card')
 install=wire-messenger.install
