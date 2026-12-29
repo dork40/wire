@@ -42,6 +42,9 @@ param([string]$Source = 'https://github.com/dork40/wire/archive/refs/tags/v1.9.0
     py "-$python" -m pip install --user --upgrade --quiet pipx
     if ($LASTEXITCODE) { throw 'Could not install pipx.' }
     py "-$python" -m pipx ensurepath | Out-Null
+    # Update $wire to the actual pipx bin directory (not always .local\bin on all systems).
+    $pipxBin = py "-$python" -m pipx environment --value PIPX_BIN_DIR
+    if ($pipxBin) { $wire = Join-Path $pipxBin 'wire.exe' }
     py "-$python" -m pipx install --force $Source
     if ($LASTEXITCODE) { throw 'wire did not install; see the messages above.' }
     if (Test-Path -LiteralPath $wire) { Write-Output "Installed $(& $wire --version). Open a new terminal and run: wire" }
