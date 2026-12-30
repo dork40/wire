@@ -65,6 +65,11 @@ class OneNineStays(TestCase):
         self.assertEqual(re.findall(r"https://github\.com\S+?\.zip", text), [f"https://github.com/dork40/wire/archive/refs/tags/v{NOTE['version']}.zip"])
         self.assertNotIn("x86_64.exe", text)
 
+    def test_the_windows_installer_names_the_source_for_winget(self):
+        # On a new Windows 11 the store source fails with a certificate error; winget then installs nothing unless told where from.
+        text = (ROOT / "install-wire.ps1").read_text(encoding="utf-8")
+        self.assertIn("--id Python.Python.3.13 --source winget ", text)
+
 
 if __name__ == "__main__":
     main()

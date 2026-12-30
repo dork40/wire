@@ -38,7 +38,7 @@ param([string]$Source = 'https://github.com/dork40/wire/archive/refs/tags/v1.9.0
     $python = Find-Python
     if (-not $python -and (Get-Command winget -ErrorAction SilentlyContinue)) {
         Write-Output 'Installing Python 3.13 with winget...'
-        winget install -e --id Python.Python.3.13 --scope user --accept-source-agreements --accept-package-agreements
+        winget install -e --id Python.Python.3.13 --source winget --scope user --accept-source-agreements --accept-package-agreements
         $env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + [Environment]::GetEnvironmentVariable('Path', 'Machine')
         $python = Find-Python
     }
